@@ -4,7 +4,8 @@
 //! 各协议在 [`crate::dial`] 建立的传输层之上叠加自己的握手；
 //! WireGuard / TUIC 目前只完成配置解析，拨号会明确报「不支持」。
 //!
-//! UDP 目前由 VLESS、VMess 与 Hysteria2 实现了隧道（[`connect_udp`]），其它协议会明确报「不支持」。
+//! UDP 由 VLESS、VMess、Hysteria2 与 SS-2022 实现了隧道（[`connect_udp`]），其它协议会明确报「不支持」。
+//! 注意 Shadowsocks 只有 2022 系列加密支持 UDP（SIP022），旧版 AEAD 会明确报「不支持」。
 //!
 //! VLESS 的连接顺序（自底向上）：
 //!
@@ -167,14 +168,16 @@ async fn connect_vless(
 }
 
 /// UDP 隧道的内部实现：VLESS 用 2 字节长度前缀承载报文，VMess 用一个载荷块一条报文，
-/// Hysteria2 走 QUIC Unreliable Datagram 会话。
+/// Hysteria2 走 QUIC Unreliable Datagram 会话，SS-2022 走独立加密的 UDP 报文。
 enum UdpInner {
     Vless(LazyHeaderStream),
     Vmess(Box<crate::protocol::vmess_stream::VmessUdpStream<BoxStream>>),
     Hysteria2(crate::protocol::hysteria2::Hy2UdpSession),
+    Shadowsocks(crate::protocol::shadowsocks::Ss2022UdpSession),
 }
 
-/// UDP 会话：一条 TCP 隧道承载发往单个目标地址的 UDP 报文。
+/// UDP 会话：承载发往单个目标地址的 UDP 报文（VLESS/VMess 走 TCP 隧道，
+/// Hysteria2 走 QUIC 数据报，SS-2022 走独立加密的 UDP socket）。
 ///
 /// 每条报文按协议规范加帧（VLESS：2 字节大端长度前缀；VMess：恰好一个
 /// 分块 AEAD 载荷块）；目标地址由请求头固定。
@@ -210,6 +213,7 @@ impl UdpStream {
                 .await
                 .map_err(|e| Error::Io(e).context("VMess UDP packet send")),
             UdpInner::Hysteria2(session) => session.send(payload).await,
+            UdpInner::Shadowsocks(session) => session.send(payload).await,
         }
     }
 
@@ -240,15 +244,18 @@ impl UdpStream {
                 .await
                 .map_err(|e| Error::Io(e).context("VMess UDP packet recv")),
             UdpInner::Hysteria2(session) => session.recv().await,
+            UdpInner::Shadowsocks(session) => session.recv().await.map(Some),
         }
     }
 }
 
-/// 经 `node` 建立到一个 UDP 目标的隧道（VLESS `Command=UDP` 或 VMess 经典 UDP）。
+/// 经 `node` 建立到一个 UDP 目标的隧道（VLESS `Command=UDP`、VMess 经典 UDP、
+/// Hysteria2 QUIC 数据报或 SS-2022 UDP 会话）。
 ///
 /// 注意：VLESS 不携带 Vision flow（Xray 服务端明确拒绝 `xtls-rprx-vision` + UDP），
 /// 但 VLESS 服务端仍接受该连接并把它转发为 UDP；VMess 走经典
-/// `Command=UDP`（每条报文一个载荷块，上限 8174 字节）。
+/// `Command=UDP`（每条报文一个载荷块，上限 8174 字节）；Shadowsocks 仅
+/// 2022 系列加密支持 UDP（SIP022），旧版 AEAD 明确报「不支持」。
 ///
 /// 其余协议明确报「不支持」，不会退化成 TCP 隧道或静默丢弃报文。
 pub async fn connect_udp(
@@ -314,8 +321,15 @@ pub async fn connect_udp(
                 inner: UdpInner::Hysteria2(session),
             })
         }
+        ProtocolKind::Shadowsocks => {
+            let session =
+                crate::protocol::shadowsocks::connect_udp(node, address, port, timeout).await?;
+            Ok(UdpStream {
+                inner: UdpInner::Shadowsocks(session),
+            })
+        }
         other => Err(Error::unsupported(format!(
-            "udp over {} is not supported (only vless/vmess/hysteria2 udp is implemented)",
+            "udp over {} is not supported (only vless/vmess/hysteria2/shadowsocks-2022 udp is implemented)",
             other.as_str()
         ))),
     }
@@ -1009,13 +1023,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_over_unsupported_protocol_fails_fast() {
+    async fn udp_over_legacy_shadowsocks_fails_fast() {
         let node = NodeConfig {
             name: "test".to_string(),
             server: "example.com".to_string(),
             port: 443,
             protocol: ProtocolKind::Shadowsocks,
             auth: crate::config::ProtocolAuth::Shadowsocks {
+                // 旧版 AEAD 没有 UDP 隧道（SIP022 只覆盖 2022 系列加密）。
                 method: "aes-256-gcm".to_string(),
                 password: "secret".to_string(),
             },
@@ -1032,7 +1047,7 @@ mod tests {
         .await
         {
             Err(error) => error,
-            Ok(_) => panic!("udp over shadowsocks should be rejected"),
+            Ok(_) => panic!("udp over legacy shadowsocks should be rejected"),
         };
         assert!(matches!(error, Error::Unsupported(_)));
     }

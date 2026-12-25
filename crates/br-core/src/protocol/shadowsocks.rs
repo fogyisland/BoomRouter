@@ -8,7 +8,13 @@
 //!   子密钥由 `blake3::derive_key("shadowsocks 2022 session subkey", psk || salt)` 得到，
 //!   请求流带两个独立的加密头块，响应流另用服务端 salt 派生的子密钥。
 //!
-//! UDP 目前只支持旧版 AEAD（2022 版的 UDP 会话协议差异较大，暂未实现）。
+//! UDP（SIP022）：仅 2022 系列加密支持。每个报文独立加密——AES 方法用
+//! `blake3::derive_key("shadowsocks 2022 session subkey", psk || session_id)` 派生子密钥，
+//! 明文头 `session_id || packet_id`（16B）先做 AEAD 的 nonce 来源（取 `[4..16]`），
+//! 整体加密后再对头部整块 AES-ECB(PSK) 加密（参考 shadowsocks-rust
+//! `encrypt_message` 的顺序）；ChaCha 方法直接用 PSK 加密、12 字节随机 nonce 前置。
+//! 服务端回包用 `psk || server_session_id` 重新派生密钥并校验会话、时间戳与
+//! 目标地址；旧版 AEAD 不实现 UDP（`outbound::connect_udp` 明确报「不支持」）。
 
 use std::io;
 use std::pin::Pin;
@@ -661,6 +667,404 @@ fn unix_timestamp() -> u64 {
         .unwrap_or_default()
 }
 
+/// SS-2022 UDP 报文时间戳最大偏差（秒）。
+const UDP_TIMESTAMP_MAX_DIFF: u64 = 30;
+/// UDP 报文总长上限（IPv4 UDP 载荷理论上限 65507）。
+const UDP_DATAGRAM_MAX: usize = 65507;
+/// SS-2022 UDP 明文类型：客户端报文。
+const UDP_TYPE_CLIENT: u8 = 0;
+/// SS-2022 UDP 明文类型：服务端报文。
+const UDP_TYPE_SERVER: u8 = 1;
+
+/// 用 PSK 做 AES-ECB 加密单个 16 字节块（SS-2022 UDP 会话头）。
+fn ecb_encrypt_block(psk: &[u8], block: &[u8; 16]) -> [u8; 16] {
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    let mut out = *block;
+    match psk.len() {
+        16 => aes::Aes128::new_from_slice(psk)
+            .expect("ss-2022 psk must be 16 bytes")
+            .encrypt_block(GenericArray::from_mut_slice(&mut out)),
+        32 => aes::Aes256::new_from_slice(psk)
+            .expect("ss-2022 psk must be 32 bytes")
+            .encrypt_block(GenericArray::from_mut_slice(&mut out)),
+        other => unreachable!("ss-2022 psk must be 16 or 32 bytes, got {other}"),
+    }
+    out
+}
+
+/// 用 PSK 做 AES-ECB 解密单个 16 字节块。
+fn ecb_decrypt_block(psk: &[u8], block: &[u8; 16]) -> [u8; 16] {
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockDecrypt, KeyInit};
+    let mut out = *block;
+    match psk.len() {
+        16 => aes::Aes128::new_from_slice(psk)
+            .expect("ss-2022 psk must be 16 bytes")
+            .decrypt_block(GenericArray::from_mut_slice(&mut out)),
+        32 => aes::Aes256::new_from_slice(psk)
+            .expect("ss-2022 psk must be 32 bytes")
+            .decrypt_block(GenericArray::from_mut_slice(&mut out)),
+        other => unreachable!("ss-2022 psk must be 16 or 32 bytes, got {other}"),
+    }
+    out
+}
+
+/// 2022 版 UDP：由 PSK 与 `session_id` 派生会话子密钥。
+///
+/// 与 TCP 不同（TCP 的材料是 `psk || salt`），UDP 没有 salt，材料为
+/// `psk || session_id`（大端），上下文字符串与 TCP 一致。
+fn udp_session_subkey(method: Method, psk: &[u8], session_id: u64) -> Result<Vec<u8>> {
+    let mut material = Vec::with_capacity(psk.len() + 8);
+    material.extend_from_slice(psk);
+    material.extend_from_slice(&session_id.to_be_bytes());
+    let key = blake3::derive_key(SESSION_SUBKEY_CONTEXT, &material);
+    Ok(key[..method.key_len()].to_vec())
+}
+
+/// 用显式 nonce 加密（密文就地扩展 tag）。
+fn seal_with_nonce(key: &LessSafeKey, nonce: [u8; 12], plaintext: &mut Vec<u8>) -> Result<()> {
+    let tag = key
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::empty(),
+            plaintext,
+        )
+        .map_err(|_| Error::internal("shadowsocks udp encryption failed"))?;
+    plaintext.extend_from_slice(tag.as_ref());
+    Ok(())
+}
+
+/// 用显式 nonce 解密（数据 = 密文 + tag）。
+fn open_with_nonce(key: &LessSafeKey, nonce: [u8; 12], data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() < TAG_LEN {
+        return Err(Error::protocol("shadowsocks udp packet is too short"));
+    }
+    let (ciphertext, tag) = data.split_at(data.len() - TAG_LEN);
+    let mut buffer = ciphertext.to_vec();
+    let tag = ring::aead::Tag::try_from(tag)
+        .map_err(|_| Error::protocol("shadowsocks udp packet tag is malformed"))?;
+    key.open_in_place_separate_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::empty(),
+        tag,
+        &mut buffer,
+        0..,
+    )
+    .map_err(|_| Error::protocol("shadowsocks udp packet authentication failed"))?;
+    Ok(buffer)
+}
+
+/// 构造 Client → Server 的 SS-2022 UDP 报文。
+///
+/// `target` 是目标的线格式（ATYP + 地址 + 端口），每个报文都要携带；
+/// SIP022 要求载荷为空时必须有非零 padding。
+fn build_client_udp_packet(
+    method: Method,
+    psk: &[u8],
+    session_id: u64,
+    packet_id: u64,
+    target: &[u8],
+    timestamp: u64,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let padding_size = if payload.is_empty() {
+        let raw = random_bytes(2)?;
+        1 + (u16::from_be_bytes([raw[0], raw[1]]) as usize % MAX_PADDING)
+    } else {
+        0
+    };
+
+    let mut body = Vec::with_capacity(11 + padding_size + target.len() + payload.len());
+    body.push(UDP_TYPE_CLIENT);
+    body.extend_from_slice(&timestamp.to_be_bytes());
+    body.extend_from_slice(&(padding_size as u16).to_be_bytes());
+    if padding_size > 0 {
+        body.extend_from_slice(&random_bytes(padding_size)?);
+    }
+    body.extend_from_slice(target);
+    body.extend_from_slice(payload);
+
+    match method {
+        Method::Aes128Gcm2022 | Method::Aes256Gcm2022 => {
+            // 明文头 16B = session_id || packet_id；nonce 取「明文头」的 [4..16]
+            // （参考 shadowsocks-rust `encrypt_message`：先 AEAD 再对头部做 ECB）；
+            // 载荷用 psk||session_id 派生的子密钥。
+            let mut header = [0u8; 16];
+            header[..8].copy_from_slice(&session_id.to_be_bytes());
+            header[8..].copy_from_slice(&packet_id.to_be_bytes());
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&header[4..16]);
+            let subkey = udp_session_subkey(method, psk, session_id)?;
+            let key = method.key(&subkey)?;
+            seal_with_nonce(&key, nonce, &mut body)?;
+            let ecb_block = ecb_encrypt_block(psk, &header);
+            let mut packet = Vec::with_capacity(16 + body.len());
+            packet.extend_from_slice(&ecb_block);
+            packet.extend_from_slice(&body);
+            Ok(packet)
+        }
+        Method::ChaCha20Poly13052022 => {
+            // ChaCha 直接用 PSK 加密，12 字节随机 nonce 前置，
+            // session_id || packet_id 位于 AEAD 明文头部。
+            let nonce_bytes = random_bytes(12)?;
+            let mut plaintext = Vec::with_capacity(16 + body.len());
+            plaintext.extend_from_slice(&session_id.to_be_bytes());
+            plaintext.extend_from_slice(&packet_id.to_be_bytes());
+            plaintext.extend_from_slice(&body);
+            let key = method.key(psk)?;
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&nonce_bytes);
+            seal_with_nonce(&key, nonce, &mut plaintext)?;
+            let mut packet = Vec::with_capacity(12 + plaintext.len());
+            packet.extend_from_slice(&nonce_bytes);
+            packet.extend_from_slice(&plaintext);
+            Ok(packet)
+        }
+        other => Err(Error::internal(format!(
+            "ss-2022 udp requires a 2022 cipher, got {other:?}"
+        ))),
+    }
+}
+
+/// 解析 Server → Client 的 SS-2022 UDP 报文，返回载荷。
+///
+/// 校验 `server_session_id == session_id`、时间戳偏差、
+/// `client_session_id` 回显与目标地址一致性。
+fn parse_server_udp_packet(
+    method: Method,
+    psk: &[u8],
+    session_id: u64,
+    target: &[u8],
+    data: &[u8],
+    now: u64,
+) -> Result<Vec<u8>> {
+    let body = match method {
+        Method::Aes128Gcm2022 | Method::Aes256Gcm2022 => {
+            if data.len() < 16 + TAG_LEN {
+                return Err(Error::protocol(
+                    "shadowsocks 2022 udp reply is too short",
+                ));
+            }
+            let mut block = [0u8; 16];
+            block.copy_from_slice(&data[..16]);
+            let header = ecb_decrypt_block(psk, &block);
+            let server_session_id = u64::from_be_bytes(header[..8].try_into().expect("8 bytes"));
+            if server_session_id != session_id {
+                return Err(Error::protocol(
+                    "shadowsocks 2022 udp reply server session id mismatch",
+                ));
+            }
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&header[4..16]);
+            let subkey = udp_session_subkey(method, psk, server_session_id)?;
+            let key = method.key(&subkey)?;
+            open_with_nonce(&key, nonce, &data[16..])?
+        }
+        Method::ChaCha20Poly13052022 => {
+            // 明文 = server_session_id(8) || packet_id(8) || 报文体。
+            if data.len() < 12 + TAG_LEN + 16 {
+                return Err(Error::protocol(
+                    "shadowsocks 2022 udp reply is too short",
+                ));
+            }
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&data[..12]);
+            let key = method.key(psk)?;
+            let plaintext = open_with_nonce(&key, nonce, &data[12..])?;
+            let server_session_id =
+                u64::from_be_bytes(plaintext[..8].try_into().expect("8 bytes"));
+            if server_session_id != session_id {
+                return Err(Error::protocol(
+                    "shadowsocks 2022 udp reply server session id mismatch",
+                ));
+            }
+            plaintext[16..].to_vec()
+        }
+        other => {
+            return Err(Error::internal(format!(
+                "ss-2022 udp requires a 2022 cipher, got {other:?}"
+            )))
+        }
+    };
+
+    // body = type(1) || timestamp(8) || client_session_id(8) || padding_size(2)
+    //        || padding || target || payload
+    if body.len() < 1 + 8 + 8 + 2 {
+        return Err(Error::protocol("shadowsocks 2022 udp reply is truncated"));
+    }
+    if body[0] != UDP_TYPE_SERVER {
+        return Err(Error::protocol(format!(
+            "shadowsocks 2022 udp reply has invalid socket type {}",
+            body[0]
+        )));
+    }
+    let timestamp = u64::from_be_bytes(body[1..9].try_into().expect("8 bytes"));
+    if now.abs_diff(timestamp) > UDP_TIMESTAMP_MAX_DIFF {
+        return Err(Error::protocol(
+            "shadowsocks 2022 udp reply timestamp drifted",
+        ));
+    }
+    let client_session_id = u64::from_be_bytes(body[9..17].try_into().expect("8 bytes"));
+    if client_session_id != session_id {
+        return Err(Error::protocol(
+            "shadowsocks 2022 udp reply session id mismatch",
+        ));
+    }
+    let padding_size = usize::from(u16::from_be_bytes(body[17..19].try_into().expect("2 bytes")));
+    let rest = &body[19..];
+    if rest.len() < padding_size + target.len() {
+        return Err(Error::protocol("shadowsocks 2022 udp reply is truncated"));
+    }
+    if &rest[padding_size..padding_size + target.len()] != target {
+        return Err(Error::protocol(
+            "shadowsocks 2022 udp reply targets a different address",
+        ));
+    }
+    Ok(rest[padding_size + target.len()..].to_vec())
+}
+
+/// SS-2022 UDP 会话：一条 UDP socket 承载发往单个目标地址的报文。
+///
+/// 与 TCP 不同，SS-2022 UDP 没有流式分块：每个报文独立加密
+/// （AES 方法用 `psk||session_id` 派生密钥 + ECB 会话头做 nonce；
+/// ChaCha 方法直接用 PSK 加密、随机 nonce 前置），报文间通过
+/// `session_id` + `packet_id` 关联。
+pub struct Ss2022UdpSession {
+    socket: tokio::net::UdpSocket,
+    method: Method,
+    psk: Vec<u8>,
+    /// 本端会话标识（随机生成，服务端回包必须原样带回）。
+    session_id: u64,
+    next_packet_id: u64,
+    /// 目标地址线格式（ATYP + 地址 + 端口），每个报文都要携带。
+    target: Vec<u8>,
+}
+
+impl Ss2022UdpSession {
+    /// 发送一条 UDP 报文。
+    pub async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        let packet_id = self.next_packet_id;
+        self.next_packet_id = self.next_packet_id.wrapping_add(1);
+        let packet = build_client_udp_packet(
+            self.method,
+            &self.psk,
+            self.session_id,
+            packet_id,
+            &self.target,
+            unix_timestamp(),
+            payload,
+        )?;
+        if packet.len() > UDP_DATAGRAM_MAX {
+            return Err(Error::protocol(format!(
+                "shadowsocks udp datagram too large: {} bytes (max {})",
+                packet.len(),
+                UDP_DATAGRAM_MAX
+            )));
+        }
+        self.socket
+            .send(&packet)
+            .await
+            .map_err(|e| Error::Io(e).context("shadowsocks udp packet send"))?;
+        Ok(())
+    }
+
+    /// 接收一条 UDP 报文（自动校验会话、时间戳与目标地址）。
+    pub async fn recv(&mut self) -> Result<Vec<u8>> {
+        let mut buffer = vec![0u8; UDP_DATAGRAM_MAX];
+        let size = self
+            .socket
+            .recv(&mut buffer)
+            .await
+            .map_err(|e| Error::Io(e).context("shadowsocks udp packet recv"))?;
+        parse_server_udp_packet(
+            self.method,
+            &self.psk,
+            self.session_id,
+            &self.target,
+            &buffer[..size],
+            unix_timestamp(),
+        )
+    }
+}
+
+/// 经 SS-2022 节点建立 UDP 会话（旧版 AEAD 不支持 UDP）。
+pub async fn connect_udp(
+    node: &NodeConfig,
+    address: &Address,
+    port: u16,
+    timeout: Duration,
+) -> Result<Ss2022UdpSession> {
+    let (method, password) = match &node.auth {
+        ProtocolAuth::Shadowsocks { method, password } => {
+            (Method::parse(method)?, password.clone())
+        }
+        _ => return Err(Error::internal("shadowsocks node without credentials")),
+    };
+    if !method.is_2022() {
+        return Err(Error::unsupported(format!(
+            "udp over shadowsocks {} is not supported (only 2022 ciphers implement udp relay)",
+            match method {
+                Method::Aes128Gcm2022 => "2022-blake3-aes-128-gcm",
+                Method::Aes256Gcm2022 => "2022-blake3-aes-256-gcm",
+                Method::ChaCha20Poly13052022 => "2022-blake3-chacha20-poly1305",
+                other => return Err(Error::unsupported(format!(
+                    "udp over shadowsocks {other:?} is not supported (only 2022 ciphers implement udp relay)"
+                ))),
+            }
+        )));
+    }
+    let psk = parse_psk(method, &password)?;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let remote = timeout_at(
+        deadline,
+        async {
+            tokio::net::lookup_host((node.server.as_str(), node.port))
+                .await
+                .map_err(|e| Error::Io(e).context("shadowsocks udp resolve"))?
+                .next()
+                .ok_or_else(|| {
+                    Error::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "shadowsocks udp resolve returned no address",
+                    ))
+                })
+        },
+        "shadowsocks udp resolve",
+    )
+    .await?;
+    let bind_addr = if remote.is_ipv4() {
+        std::net::SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        std::net::SocketAddr::from(([0u16; 8], 0))
+    };
+    let socket = tokio::net::UdpSocket::bind(bind_addr)
+        .await
+        .map_err(|e| Error::Io(e).context("shadowsocks udp bind"))?;
+    socket
+        .connect(remote)
+        .await
+        .map_err(|e| Error::Io(e).context("shadowsocks udp connect"))?;
+
+    let session_id = {
+        let bytes = random_bytes(8)?;
+        u64::from_be_bytes(bytes.as_slice().try_into().expect("8 bytes"))
+    };
+    let mut target = Vec::new();
+    address.encode(&mut target)?;
+    target.extend_from_slice(&port.to_be_bytes());
+
+    Ok(Ss2022UdpSession {
+        socket,
+        method,
+        psk,
+        session_id,
+        next_packet_id: 0,
+        target,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +1119,264 @@ mod tests {
         let psk = base64::engine::general_purpose::STANDARD.encode([0x33u8; 16]);
         assert!(parse_psk(Method::Aes128Gcm2022, &psk).is_ok());
         assert!(parse_psk(Method::Aes256Gcm2022, &psk).is_err());
+    }
+
+    /// 按服务端语义解析客户端 UDP 报文，返回
+    /// `(session_id, packet_id, timestamp, padding_size, target+payload)`。
+    #[allow(clippy::type_complexity)]
+    fn parse_client_udp_packet(
+        method: Method,
+        psk: &[u8],
+        data: &[u8],
+        now: u64,
+    ) -> Result<(u64, u64, u64, usize, Vec<u8>)> {
+        let (session_id, packet_id, body) = match method {
+            Method::Aes128Gcm2022 | Method::Aes256Gcm2022 => {
+                let mut block = [0u8; 16];
+                block.copy_from_slice(&data[..16]);
+                let header = ecb_decrypt_block(psk, &block);
+                let session_id = u64::from_be_bytes(header[..8].try_into().expect("8 bytes"));
+                let packet_id = u64::from_be_bytes(header[8..].try_into().expect("8 bytes"));
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&header[4..16]);
+                let subkey = udp_session_subkey(method, psk, session_id)?;
+                let key = method.key(&subkey)?;
+                let body = open_with_nonce(&key, nonce, &data[16..])?;
+                (session_id, packet_id, body)
+            }
+            Method::ChaCha20Poly13052022 => {
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&data[..12]);
+                let key = method.key(psk)?;
+                let plaintext = open_with_nonce(&key, nonce, &data[12..])?;
+                let session_id =
+                    u64::from_be_bytes(plaintext[..8].try_into().expect("8 bytes"));
+                let packet_id =
+                    u64::from_be_bytes(plaintext[8..16].try_into().expect("8 bytes"));
+                (session_id, packet_id, plaintext[16..].to_vec())
+            }
+            other => unreachable!("non-2022 method {other:?}"),
+        };
+        // body = type(1) || timestamp(8) || padding_size(2) || padding || target || payload
+        if body.len() < 11 {
+            return Err(Error::protocol("client packet is truncated"));
+        }
+        if body[0] != UDP_TYPE_CLIENT {
+            return Err(Error::protocol("client packet has bad socket type"));
+        }
+        let timestamp = u64::from_be_bytes(body[1..9].try_into().expect("8 bytes"));
+        if now.abs_diff(timestamp) > UDP_TIMESTAMP_MAX_DIFF {
+            return Err(Error::protocol("client packet timestamp drifted"));
+        }
+        let padding_size = usize::from(u16::from_be_bytes(body[9..11].try_into().expect("2 bytes")));
+        Ok((
+            session_id,
+            packet_id,
+            timestamp,
+            padding_size,
+            body[11 + padding_size..].to_vec(),
+        ))
+    }
+
+    /// 按服务端语义构造回包（验证客户端解析与 shadowsocks-rust 一致）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_server_udp_packet(
+        method: Method,
+        psk: &[u8],
+        server_session_id: u64,
+        packet_id: u64,
+        client_session_id: u64,
+        target: &[u8],
+        timestamp: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        body.push(UDP_TYPE_SERVER);
+        body.extend_from_slice(&timestamp.to_be_bytes());
+        body.extend_from_slice(&client_session_id.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(target);
+        body.extend_from_slice(payload);
+        match method {
+            Method::Aes128Gcm2022 | Method::Aes256Gcm2022 => {
+                let mut header = [0u8; 16];
+                header[..8].copy_from_slice(&server_session_id.to_be_bytes());
+                header[8..].copy_from_slice(&packet_id.to_be_bytes());
+                // nonce 取明文头的 [4..16]，ECB 加密在 AEAD 之后（同上）。
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&header[4..16]);
+                let subkey = udp_session_subkey(method, psk, server_session_id)?;
+                let key = method.key(&subkey)?;
+                seal_with_nonce(&key, nonce, &mut body)?;
+                let ecb_block = ecb_encrypt_block(psk, &header);
+                let mut packet = Vec::with_capacity(16 + body.len());
+                packet.extend_from_slice(&ecb_block);
+                packet.extend_from_slice(&body);
+                Ok(packet)
+            }
+            Method::ChaCha20Poly13052022 => {
+                let nonce_bytes = random_bytes(12)?;
+                let mut plaintext = Vec::with_capacity(16 + body.len());
+                plaintext.extend_from_slice(&server_session_id.to_be_bytes());
+                plaintext.extend_from_slice(&packet_id.to_be_bytes());
+                plaintext.extend_from_slice(&body);
+                let key = method.key(psk)?;
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&nonce_bytes);
+                seal_with_nonce(&key, nonce, &mut plaintext)?;
+                let mut packet = Vec::with_capacity(12 + plaintext.len());
+                packet.extend_from_slice(&nonce_bytes);
+                packet.extend_from_slice(&plaintext);
+                Ok(packet)
+            }
+            other => unreachable!("non-2022 method {other:?}"),
+        }
+    }
+
+    fn udp_test_target() -> Vec<u8> {
+        let mut target = Vec::new();
+        Address::Domain("dns.example.com".to_string())
+            .encode(&mut target)
+            .unwrap();
+        target.extend_from_slice(&53u16.to_be_bytes());
+        target
+    }
+
+    #[test]
+    fn ss2022_udp_client_packet_round_trips_for_all_2022_methods() {
+        for method in [
+            Method::Aes128Gcm2022,
+            Method::Aes256Gcm2022,
+            Method::ChaCha20Poly13052022,
+        ] {
+            let psk = vec![0x44u8; method.key_len()];
+            let session_id = 0x0102_0304_0506_0708;
+            let packet_id = 42;
+            let target = udp_test_target();
+            let payload = b"hello udp";
+            let timestamp = 1_700_000_000;
+
+            let packet =
+                build_client_udp_packet(method, &psk, session_id, packet_id, &target, timestamp, payload)
+                    .unwrap();
+            let (sid, pid, ts, padding, body) =
+                parse_client_udp_packet(method, &psk, &packet, timestamp).unwrap();
+            assert_eq!(sid, session_id);
+            assert_eq!(pid, packet_id);
+            assert_eq!(ts, timestamp);
+            assert_eq!(padding, 0, "non-empty payload must not carry padding");
+            assert_eq!(&body[..target.len()], &target[..]);
+            assert_eq!(&body[target.len()..], payload);
+        }
+    }
+
+    #[test]
+    fn ss2022_udp_client_empty_payload_carries_padding() {
+        for method in [Method::Aes128Gcm2022, Method::ChaCha20Poly13052022] {
+            let psk = vec![0x55u8; method.key_len()];
+            let session_id = 0x1122_3344_5566_7788;
+            let target = udp_test_target();
+            let packet =
+                build_client_udp_packet(method, &psk, session_id, 0, &target, 1_700_000_000, b"")
+                    .unwrap();
+            let (_, _, _, padding, body) =
+                parse_client_udp_packet(method, &psk, &packet, 1_700_000_000).unwrap();
+            assert!(
+                (1..=MAX_PADDING).contains(&padding),
+                "empty payload must carry 1..={MAX_PADDING} padding, got {padding}"
+            );
+            assert_eq!(body, target, "empty payload carries only the target");
+        }
+    }
+
+    #[test]
+    fn ss2022_udp_server_packet_round_trips() {
+        for method in [
+            Method::Aes128Gcm2022,
+            Method::Aes256Gcm2022,
+            Method::ChaCha20Poly13052022,
+        ] {
+            let psk = vec![0x66u8; method.key_len()];
+            let session_id = 0x0fed_cba9_8765_4321;
+            let target = udp_test_target();
+            let payload = b"answer bytes";
+            let timestamp = 1_700_000_123;
+
+            let packet = build_server_udp_packet(
+                method, &psk, session_id, 7, session_id, &target, timestamp, payload,
+            )
+            .unwrap();
+            let out =
+                parse_server_udp_packet(method, &psk, session_id, &target, &packet, timestamp)
+                    .unwrap();
+            assert_eq!(out, payload);
+        }
+    }
+
+    #[test]
+    fn ss2022_udp_server_rejects_stale_timestamp() {
+        let method = Method::Aes256Gcm2022;
+        let psk = vec![0x77u8; method.key_len()];
+        let session_id = 0x0a0b_0c0d_0e0f_1011;
+        let target = udp_test_target();
+        let packet = build_server_udp_packet(
+            method, &psk, session_id, 1, session_id, &target, 1_000_000_000, b"late",
+        )
+        .unwrap();
+        let now = 1_000_000_100;
+        assert!(
+            parse_server_udp_packet(method, &psk, session_id, &target, &packet, now).is_err(),
+            "timestamp drift beyond {UDP_TIMESTAMP_MAX_DIFF}s must be rejected"
+        );
+    }
+
+    #[test]
+    fn ss2022_udp_server_rejects_foreign_session() {
+        let method = Method::Aes256Gcm2022;
+        let psk = vec![0x88u8; method.key_len()];
+        let session_id = 0x1a1b_1c1d_1e1f_2021;
+        let foreign = 0x2a2b_2c2d_2e2f_3031;
+        let target = udp_test_target();
+        let packet = build_server_udp_packet(
+            method, &psk, foreign, 1, session_id, &target, 1_700_000_000, b"spoofed",
+        )
+        .unwrap();
+        assert!(
+            parse_server_udp_packet(method, &psk, session_id, &target, &packet, 1_700_000_000)
+                .is_err(),
+            "replies with a mismatched server session id must be rejected"
+        );
+    }
+
+    #[test]
+    fn ss2022_udp_server_rejects_wrong_target() {
+        let method = Method::Aes256Gcm2022;
+        let psk = vec![0x99u8; method.key_len()];
+        let session_id = 0x3a3b_3c3d_3e3f_4041;
+        let target = udp_test_target();
+        let packet = build_server_udp_packet(
+            method,
+            &psk,
+            session_id,
+            1,
+            session_id,
+            &target,
+            1_700_000_000,
+            b"payload",
+        )
+        .unwrap();
+        let other = {
+            let mut bytes = Vec::new();
+            Address::Domain("elsewhere.example.com".to_string())
+                .encode(&mut bytes)
+                .unwrap();
+            bytes.extend_from_slice(&8080u16.to_be_bytes());
+            bytes
+        };
+        assert!(
+            parse_server_udp_packet(method, &psk, session_id, &other, &packet, 1_700_000_000)
+                .is_err(),
+            "replies for a different target address must be rejected"
+        );
     }
 }
