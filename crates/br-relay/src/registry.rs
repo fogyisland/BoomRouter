@@ -177,6 +177,11 @@ impl Registry {
         self.lock().get(agent_id).cloned()
     }
 
+    /// 心跳超时判定秒数（超过该时长未见心跳视为离线）。
+    pub fn heartbeat_timeout_secs(&self) -> u64 {
+        self.heartbeat_timeout
+    }
+
     /// 列出全部 agent（按负载从低到高排序）。
     pub fn list(&self) -> Vec<AgentEntry> {
         let mut entries: Vec<AgentEntry> = self.lock().values().cloned().collect();

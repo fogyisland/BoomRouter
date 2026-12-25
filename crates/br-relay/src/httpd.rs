@@ -113,6 +113,7 @@ async fn route(
         ("POST", "/agents/deregister") => deregister(state, headers, body),
         ("GET", "/relay/nodes") => nodes(state, headers),
         ("POST", "/relay/tickets") => issue_ticket(state, headers, body),
+        ("GET", "/admin/agents") => admin_agents(state, headers),
         _ => Response::error(404, "Not Found", "unknown endpoint"),
     }
     .tap(query)
@@ -284,6 +285,47 @@ fn issue_ticket(state: &Arc<ControlState>, headers: &[(String, String)], body: &
             expires_at,
             json::string(&agent_id),
             json::string(&state.tunnel_address)
+        ),
+    )
+}
+
+/// 管理端：注册表快照（面向 Web 控制台，Bearer agent_token）。
+fn admin_agents(state: &Arc<ControlState>, headers: &[(String, String)]) -> Response {
+    if !authorized(headers, &state.agent_token) {
+        return Response::error(401, "Unauthorized", "invalid agent token");
+    }
+    let now = now_secs() as i64;
+    let timeout = state.registry.heartbeat_timeout_secs() as i64;
+    let entries = state.registry.list();
+    let items: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            // 在线 = 最近心跳距现在不足一个心跳超时周期。
+            let online = now - entry.last_seen < timeout;
+            format!(
+                "{{\"agent_id\":{},\"name\":{},\"platform\":{},\"tunnel_connected\":{},\"active_conns\":{},\"last_seen\":{},\"online\":{},\"policy\":{{\"max_bandwidth_kbps\":{},\"max_conns\":{},\"daily_quota_mb\":{},\"blocked_ports\":[]}}}}",
+                json::string(&entry.agent_id),
+                json::string(&entry.name),
+                json::string(&entry.platform),
+                entry.tunnel_connected,
+                entry.active_conns,
+                entry.last_seen,
+                online,
+                entry.policy.max_bandwidth_kbps,
+                entry.policy.max_conns,
+                entry.policy.daily_quota_mb,
+            )
+        })
+        .collect();
+    Response::json(
+        200,
+        "OK",
+        format!(
+            "{{\"now\":{},\"heartbeat_timeout_secs\":{},\"tunnel\":{},\"agents\":[{}]}}",
+            now,
+            timeout,
+            json::string(&state.tunnel_address),
+            items.join(",")
         ),
     )
 }
@@ -479,5 +521,41 @@ mod tests {
         assert!(!authorized(&headers, "other"));
         assert!(!authorized(&headers, "secre"));
         assert!(!authorized(&[], "secret"));
+    }
+
+    #[test]
+    fn admin_agents_reports_snapshot_and_requires_token() {
+        let registry = Arc::new(Registry::new(None, 120, 8).unwrap());
+        let state = Arc::new(ControlState {
+            registry: registry.clone(),
+            tickets: Arc::new(TicketIssuer::new("0123456789abcdef")),
+            agent_token: "agent-secret".to_string(),
+            api_token: String::new(),
+            tunnel_address: "0.0.0.0:9443".to_string(),
+        });
+        registry
+            .register(
+                "phone-01",
+                "sess",
+                "书房手机",
+                "android",
+                PoolPolicy::default(),
+                now_secs() as i64,
+            )
+            .unwrap();
+
+        // 令牌错误直接 401。
+        let denied = admin_agents(&state, &[]);
+        assert_eq!(denied.status, 401);
+
+        // 正确令牌返回快照：在线判定、策略与隧道地址齐全。
+        let headers = vec![("Authorization".to_string(), "Bearer agent-secret".to_string())];
+        let ok = admin_agents(&state, &headers);
+        assert_eq!(ok.status, 200);
+        assert!(ok.body.contains("\"agent_id\":\"phone-01\""));
+        assert!(ok.body.contains("\"name\":\"书房手机\""));
+        assert!(ok.body.contains("\"online\":true"));
+        assert!(ok.body.contains("\"tunnel\":\"0.0.0.0:9443\""));
+        assert!(ok.body.contains("\"heartbeat_timeout_secs\":120"));
     }
 }

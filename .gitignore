@@ -31,5 +31,8 @@ android/app/src/main/jniLibs/
 br.conf
 launcher.conf
 
+# 节点池 Web 控制台本地配置（含令牌与口令，禁止入库）
+console/config.json
+
 # 本地数据库（daemon 在仓库根目录误建时产生）
 /br.db*

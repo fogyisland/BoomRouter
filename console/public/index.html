@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BoomingRouter 节点池控制台</title>
+<style>
+  :root {
+    --bg: #14161a; --card: #1d2026; --line: #2c3038;
+    --text: #e8eaed; --weak: #9aa0a8; --acc: #4f8cff;
+    --ok: #3fb96f; --warn: #d9a441; --bad: #e05252;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--weak); font-size: 12px; margin-bottom: 20px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 16px 18px; margin-bottom: 16px;
+  }
+  .card h2 { font-size: 15px; margin: 0 0 12px; }
+  .kv { display: flex; gap: 8px; flex-wrap: wrap; }
+  .kv span { color: var(--weak); }
+  .kv b { font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+  th { color: var(--weak); font-weight: 500; white-space: nowrap; }
+  tr:last-child td { border-bottom: none; }
+  .badge {
+    display: inline-block; padding: 1px 9px; border-radius: 999px;
+    font-size: 12px; color: #fff;
+  }
+  .on { background: var(--ok); } .off { background: var(--bad); }
+  .tunnel-on { color: var(--ok); } .tunnel-off { color: var(--weak); }
+  form { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; color: var(--weak); }
+  input {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--text); padding: 7px 10px; font: inherit; min-width: 180px;
+  }
+  button {
+    background: var(--acc); color: #fff; border: none; border-radius: 6px;
+    padding: 8px 18px; font: inherit; cursor: pointer;
+  }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .msg { margin-top: 10px; font-size: 13px; word-break: break-all; white-space: pre-wrap; }
+  .msg.ok { color: var(--ok); } .msg.err { color: var(--bad); }
+  .login { display: flex; gap: 10px; align-items: center; }
+  .hidden { display: none; }
+  .empty { color: var(--weak); font-size: 13px; }
+  code { color: var(--acc); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>BoomingRouter 节点池控制台</h1>
+  <div class="sub">云端部署 · 注册设备 / 查看成员 / 签发访问票据</div>
+
+  <!-- 登录（服务器启用 console_password 时显示） -->
+  <div class="card" id="login-card">
+    <div class="login">
+      <div class="field">
+        <label>控制台口令</label>
+        <input type="password" id="login-password" placeholder="config.console_password">
+      </div>
+      <button type="button" id="login-btn">进入</button>
+      <span class="msg err" id="login-msg"></span>
+    </div>
+  </div>
+
+  <div id="main" class="hidden">
+    <!-- 服务器状态 -->
+    <div class="card">
+      <h2>服务器状态</h2>
+      <div class="kv" id="server-kv"><span>加载中…</span></div>
+    </div>
+
+    <!-- 成员列表 -->
+    <div class="card">
+      <h2>注册成员</h2>
+      <table id="agents-table">
+        <thead>
+          <tr>
+            <th>名称</th><th>成员标识</th><th>平台</th><th>状态</th>
+            <th>隧道</th><th>活跃连接</th><th>最近心跳</th><th>限额</th>
+          </tr>
+        </thead>
+        <tbody id="agents-body"></tbody>
+      </table>
+      <div class="empty hidden" id="agents-empty">暂无注册成员——在设备端启用节点池，或在下方手动登记。</div>
+    </div>
+
+    <!-- 手动注册 -->
+    <div class="card">
+      <h2>登记设备（手动注册）</h2>
+      <div class="sub" style="margin-bottom:10px">
+        为尚未安装客户端的设备预登记；返回的 <code>session_token</code> 可用于该设备后续心跳。
+      </div>
+      <form id="register-form">
+        <div class="field">
+          <label>成员标识 agent_id</label>
+          <input id="reg-agent-id" placeholder="如 study-room-pc" required>
+        </div>
+        <div class="field">
+          <label>展示名称</label>
+          <input id="reg-name" placeholder="如 书房台式机">
+        </div>
+        <div class="field">
+          <label>平台</label>
+          <input id="reg-platform" placeholder="windows / android / linux">
+        </div>
+        <button type="submit" id="reg-btn">注册</button>
+      </form>
+      <div class="msg" id="register-msg"></div>
+    </div>
+
+    <!-- 票据签发 -->
+    <div class="card">
+      <h2>签发访问票据</h2>
+      <div class="sub" style="margin-bottom:10px">
+        端到端验证共享链路：为指定成员签发一张通往目标地址的短时票据。
+      </div>
+      <form id="ticket-form">
+        <div class="field">
+          <label>成员标识（留空 = 自动选择）</label>
+          <input id="ticket-agent" placeholder="agent_id">
+        </div>
+        <div class="field">
+          <label>目标地址</label>
+          <input id="ticket-target" placeholder="如 www.gstatic.com:80" required>
+        </div>
+        <button type="submit" id="ticket-btn">签发</button>
+      </form>
+      <div class="msg" id="ticket-msg"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+let password = sessionStorage.getItem('br-console-password') || '';
+
+function authHeaders() {
+  return password ? { 'x-console-password': password } : {};
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: { ...authHeaders(), ...(options.headers || {}) },
+  });
+  const payload = await response.json().catch(() => ({ error: 'invalid JSON response' }));
+  if (!response.ok) {
+    throw new Error(payload.error || `HTTP ${response.status}`);
+  }
+  return payload;
+}
+
+function fmtTime(unixSecs) {
+  if (!unixSecs) return '—';
+  const seconds = Math.floor(Date.now() / 1000) - unixSecs;
+  if (seconds < 60) return `${seconds}s 前`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m 前`;
+  return `${Math.floor(seconds / 3600)}h 前`;
+}
+
+function fmtLimits(policy) {
+  if (!policy) return '默认';
+  const parts = [];
+  if (policy.max_conns) parts.push(`并发 ${policy.max_conns}`);
+  if (policy.max_bandwidth_kbps) parts.push(`${policy.max_bandwidth_kbps} kbps`);
+  if (policy.daily_quota_mb) parts.push(`${policy.daily_quota_mb} MB/日`);
+  return parts.length ? parts.join(' · ') : '默认';
+}
+
+async function refresh() {
+  let snapshot;
+  try {
+    snapshot = await api('/api/agents');
+  } catch (error) {
+    $('server-kv').innerHTML = `<span>状态获取失败：${error.message}</span>`;
+    if (error.message.includes('password')) { showLogin(); }
+    return;
+  }
+
+  const agents = snapshot.agents || [];
+  $('server-kv').innerHTML =
+    `<span>成员</span><b>${agents.length}</b>` +
+    `<span>数据面</span><b>${snapshot.tunnel || '—'}</b>` +
+    `<span>在线判定</span><b>${snapshot.heartbeat_timeout_secs || '—'}s</b>` +
+    `<span>服务端时间</span><b>${snapshot.now ? new Date(snapshot.now * 1000).toLocaleTimeString() : '—'}</b>`;
+
+  const body = $('agents-body');
+  body.innerHTML = '';
+  for (const agent of agents) {
+    const row = document.createElement('tr');
+    const tunnel = agent.tunnel_connected
+      ? '<span class="tunnel-on">已连接</span>'
+      : '<span class="tunnel-off">未连接</span>';
+    row.innerHTML =
+      `<td>${escapeHtml(agent.name || agent.agent_id)}</td>` +
+      `<td><code>${escapeHtml(agent.agent_id)}</code></td>` +
+      `<td>${escapeHtml(agent.platform || '—')}</td>` +
+      `<td><span class="badge ${agent.online ? 'on' : 'off'}">${agent.online ? '在线' : '离线'}</span></td>` +
+      `<td>${tunnel}</td>` +
+      `<td>${agent.active_conns ?? 0}</td>` +
+      `<td>${fmtTime(agent.last_seen)}</td>` +
+      `<td>${fmtLimits(agent.policy)}</td>`;
+    body.appendChild(row);
+  }
+  $('agents-empty').classList.toggle('hidden', agents.length > 0);
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
+}
+
+function showLogin() {
+  $('login-card').classList.remove('hidden');
+  $('main').classList.add('hidden');
+}
+
+async function tryEnter(candidate) {
+  password = candidate;
+  sessionStorage.setItem('br-console-password', password);
+  await api('/api/agents');
+  $('login-card').classList.add('hidden');
+  $('main').classList.remove('hidden');
+  $('login-msg').textContent = '';
+  refresh();
+}
+
+$('login-btn').addEventListener('click', () => {
+  const candidate = $('login-password').value.trim();
+  if (!candidate) { $('login-msg').textContent = '请输入口令'; return; }
+  tryEnter(candidate).catch((error) => {
+    $('login-msg').textContent = `口令无效：${error.message}`;
+  });
+});
+$('login-password').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') { $('login-btn').click(); }
+});
+
+$('register-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = $('reg-btn');
+  button.disabled = true;
+  $('register-msg').className = 'msg';
+  $('register-msg').textContent = '提交中…';
+  try {
+    const result = await api('/api/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent_id: $('reg-agent-id').value.trim(),
+        name: $('reg-name').value.trim(),
+        platform: $('reg-platform').value.trim() || 'unknown',
+      }),
+    });
+    $('register-msg').className = 'msg ok';
+    $('register-msg').textContent =
+      `注册成功：${result.agent_id}\nsession_token: ${result.session_token}\n` +
+      `心跳间隔 ${result.heartbeat_interval_secs}s，有效期至 ${new Date(result.expires_at * 1000).toLocaleString()}`;
+    $('register-form').reset();
+    refresh();
+  } catch (error) {
+    $('register-msg').className = 'msg err';
+    $('register-msg').textContent = `注册失败：${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$('ticket-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = $('ticket-btn');
+  button.disabled = true;
+  $('ticket-msg').className = 'msg';
+  $('ticket-msg').textContent = '签发中…';
+  try {
+    const result = await api('/api/ticket', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent_id: $('ticket-agent').value.trim(),
+        target: $('ticket-target').value.trim(),
+      }),
+    });
+    $('ticket-msg').className = 'msg ok';
+    $('ticket-msg').textContent =
+      `票据已签发：${result.ticket}\n成员 ${result.agent_id || '(自动)'} · ` +
+      `有效至 ${new Date(result.expires_at * 1000).toLocaleTimeString()} · 隧道 ${result.relay?.url || '—'}`;
+  } catch (error) {
+    $('ticket-msg').className = 'msg err';
+    $('ticket-msg').textContent = `签发失败：${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+// 首次加载：先试一次无口令访问，401 则停留在登录框。
+tryEnter(password).catch(() => showLogin());
+setInterval(() => {
+  if (!$('main').classList.contains('hidden')) { refresh(); }
+}, 5000);
+</script>
+</body>
+</html>

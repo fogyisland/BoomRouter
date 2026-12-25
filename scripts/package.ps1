@@ -148,6 +148,17 @@ if (Test-Path $relayDeploy) {
     Write-Host '[package] bundled node pool relay samples'
 }
 
+# 节点池 Web 控制台（Node.js，零 npm 依赖；config.json 不入库也不打包）
+$consoleDir = Join-Path $root 'console'
+if (Test-Path $consoleDir) {
+    $consoleUp = Join-Path $upDir 'console'
+    New-Item -ItemType Directory -Force -Path $consoleUp | Out-Null
+    Copy-Item (Join-Path $consoleDir '*') -Destination $consoleUp -Recurse -Force
+    $consoleConfig = Join-Path $consoleUp 'config.json'
+    if (Test-Path $consoleConfig) { Remove-Item $consoleConfig -Force }
+    Write-Host '[package] bundled node pool web console'
+}
+
 # 路由器版本（WSL / Linux 交叉编译产物，见 scripts/build-router.sh）
 $routerDist = Join-Path $root 'dist\router'
 $routerDeploy = Join-Path $root 'deploy\router'

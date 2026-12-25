@@ -1,0 +1,18 @@
+[Unit]
+Description=BoomingRouter Pool Web Console
+After=network.target
+
+[Service]
+Type=simple
+# 按实际部署路径调整 WorkingDirectory 与 br-relay 的启动顺序。
+WorkingDirectory=/opt/br-console
+ExecStart=/usr/bin/node /opt/br-console/server.js
+Restart=on-failure
+RestartSec=3
+# 环境变量可覆盖 config.json（适合不想把令牌写进文件的场景）。
+#Environment=BR_RELAY_URL=http://127.0.0.1:9090
+#Environment=BR_AGENT_TOKEN=change-me
+#Environment=BR_CONSOLE_PASSWORD=change-me
+
+[Install]
+WantedBy=multi-user.target

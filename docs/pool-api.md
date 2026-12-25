@@ -96,6 +96,35 @@
 响应：`200`/`204` 视为成功；`404`/`410` 视为会话已失效（同样视为成功）。
 注销失败不致命，客户端只记录日志。
 
+### 2.4 `GET /admin/agents`（管理端，非本协议核心）
+
+面向 Web 控制台的注册表快照；鉴权使用 `Authorization: Bearer <agent_token>`（与服务端
+`agent_token` 配置一致），**不得**用 session_token 调用。
+
+响应 `200`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `now` | number | 服务端当前 Unix 秒 |
+| `heartbeat_timeout_secs` | number | 在线判定阈值（秒） |
+| `tunnel` | string | 数据面接入地址 |
+| `agents` | array | 注册表条目，按负载排序 |
+
+每个 `agents[]` 条目：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `agent_id` | string | 成员标识 |
+| `name` | string | 展示名称 |
+| `platform` | string | 平台标识 |
+| `tunnel_connected` | bool | 数据面是否已连接 |
+| `active_conns` | number | 当前活跃隧道数 |
+| `last_seen` | number | 最近心跳 Unix 秒 |
+| `online` | bool | `now - last_seen < heartbeat_timeout_secs` |
+| `policy` | object | 下发限流策略（`max_bandwidth_kbps` / `max_conns` / `daily_quota_mb` / `blocked_ports`） |
+
+该端点只读，不含 `session_token`；供部署在云端的 Node 控制台（`console/`）轮询展示。
+
 ## 3. 状态码与客户端行为
 
 | 状态码 | 客户端分类 | 行为 |
