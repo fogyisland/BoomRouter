@@ -1,0 +1,15 @@
+{
+  "name": "boomingrouter-pool-console",
+  "version": "0.1.0",
+  "private": true,
+  "description": "BoomingRouter 节点池 Web 控制台（零 npm 依赖，node server.js 或 npm start）",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "config": {
+    "port": 8089
+  }
+}

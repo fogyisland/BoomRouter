@@ -3,12 +3,15 @@
 部署在云端、面向浏览器的节点池注册与管理页面。**零 npm 依赖**，只需 Node.js >= 18。
 
 ```
-浏览器 ──HTTP──> console(server.js, :8088) ──HTTP──> br-relay 控制面(:9090)
+浏览器 ──HTTP──> console(server.js, :8089) ──HTTP──> br-relay 控制面(:9090)
 ```
 
 - `agent_token` 只保存在 console 服务端，浏览器永远不接触令牌；
 - 可选 `console_password`：页面访问需输口令（`x-console-password` 头，恒定时间比较）；
-- br-relay 数据面（`tunnel :9443`）与本控制台无关，浏览器只走控制面。
+- br-relay 数据面（`tunnel :9443`）与本控制台无关，浏览器只走控制面；
+- 默认端口 `8089` 定义在 `package.json`（`npm start` 或 `node server.js` 均生效），
+  可被 `config.json` 或环境变量 `BR_CONSOLE_PORT` 覆盖；
+- 生产环境建议 nginx 反代统一入口，见 `deploy/relay-server/nginx.sample.conf`。
 
 ## 功能
 
@@ -60,7 +63,7 @@
 | `api_token` | `BR_API_TOKEN` | 空 | 与 br-relay.conf `api_token` 一致（客户端接口令牌，可空） |
 | `console_password` | `BR_CONSOLE_PASSWORD` | 空 | 页面访问口令（公网部署必填） |
 | `host` | `BR_CONSOLE_HOST` | `0.0.0.0` | 监听地址 |
-| `port` | `BR_CONSOLE_PORT` | `8088` | 监听端口 |
+| `port` | `BR_CONSOLE_PORT` | `8089`（来自 package.json） | 监听端口 |
 
 ## API（console 自身）
 

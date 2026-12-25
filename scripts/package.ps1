@@ -179,10 +179,14 @@ if (Test-Path $consoleDir) {
     if (Test-Path $consoleConfig) { Remove-Item $consoleConfig -Force }
 }
 
-# 总部署指南。
+# 总部署指南与 nginx 统一入口样例。
 $relayServerDoc = Join-Path $root 'deploy\relay-server\README.md'
 if (Test-Path $relayServerDoc) {
     Copy-Item $relayServerDoc -Destination (Join-Path $relayServerUp 'README.md') -Force
+}
+$nginxSample = Join-Path $root 'deploy\relay-server\nginx.sample.conf'
+if (Test-Path $nginxSample) {
+    Copy-Item $nginxSample -Destination (Join-Path $relayServerUp 'nginx.sample.conf') -Force
 }
 Write-Host '[package] bundled RelayServer (br-relay + web console deployment kit)'
 

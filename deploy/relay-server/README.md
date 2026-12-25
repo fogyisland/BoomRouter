@@ -18,11 +18,14 @@
 | `linux-aarch64/br-relay` | Linux arm64 服务端 |
 | `br-relay.conf.sample` | 中继配置样例（生成正式 `br-relay.conf`） |
 | `br-relay.service` | br-relay 的 systemd 单元 |
-| `console/` | Web 控制台（`server.js` + `public/` + 配置样例 + systemd 单元） |
+| `nginx.sample.conf` | nginx 统一入口样例（TLS 终止，控制台 + 控制面 API） |
+| `console/` | Web 控制台（`package.json` 定义默认端口 8089 + `server.js` + `public/` + 配置样例 + systemd 单元） |
 
 ## 部署步骤（Linux VPS，1 核 512M 起步）
 
 以下假设部署到 `/opt/br-relay`（中继）与 `/opt/br-console`（控制台），按需调整。
+推荐最终形态：**nginx 统一入口（443）→ 控制台 8089 + br-relay 控制面 9090**，
+数据面 9443 直连（原生 TCP，不经 nginx）。
 
 ### 1. 上传与放置
 
@@ -57,51 +60,60 @@ cp config.sample.json config.json
 #   relay_url        → http://127.0.0.1:9090（与 br-relay 同机）
 #   agent_token      → 与上面 br-relay.conf 的 agent_token 一致
 #   console_password → 强口令（公网必填！）
+# 默认端口 8089 定义在 package.json（npm start / node server.js 均生效），
+# 可用 config.json 的 port 或环境变量 BR_CONSOLE_PORT 覆盖。
 chmod 600 config.json
 cp br-console.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now br-console
 ```
 
-### 4. 防火墙 / 安全组
+### 4. nginx 统一入口（推荐）
 
-| 端口 | 协议 | 用途 |
+`nginx.sample.conf` 是完整可用的样例：TLS 终止在 nginx，一个域名同时服务
+控制台与 br-relay 控制面 API——
+
+| 路径 | 转发到 | 说明 |
 | --- | --- | --- |
-| 9090/tcp | 控制面 | agent 注册/心跳（建议只对本机控制台或加 TLS 后公开） |
-| 9443/tcp | 数据面 | 反向隧道流量转发 |
-| 8088/tcp | Web 控制台 | 浏览器访问（建议反代加 HTTPS 后公开） |
+| `/`（含 `/api/*`） | `127.0.0.1:8089` | Web 控制台 |
+| `/agents/`、`/relay/`、`/health` | `127.0.0.1:9090` | br-relay 控制面（设备端 `pool_url` 可直接填 `https://pool.example.com`） |
+
+```bash
+apt install nginx          # 或 yum install nginx
+cp nginx.sample.conf /etc/nginx/sites-available/boomingrouter.conf
+ln -s /etc/nginx/sites-available/boomingrouter.conf /etc/nginx/sites-enabled/
+# 编辑 server_name 与证书路径（certbot 可自动签发并改写）
+certbot --nginx -d pool.example.com
+nginx -t && systemctl reload nginx
+```
+
+### 5. 防火墙 / 安全组
+
+| 端口 | 协议 | 用途 | 公网暴露 |
+| --- | --- | --- | --- |
+| 443/tcp | HTTPS | nginx 统一入口（控制台 + 控制面 API） | ✅ 唯一入口 |
+| 9443/tcp | TCP | br-relay 数据面（反向隧道流量） | ✅ 必须直连 |
+| 8089/tcp | HTTP | console 监听端口（package.json 默认） | ❌ 仅本机/内网 |
+| 9090/tcp | HTTP | br-relay 控制面 | ❌ 仅本机/内网 |
 
 ```bash
 # ufw 示例
+ufw allow 443/tcp
 ufw allow 9443/tcp
-ufw allow 8088/tcp
+# 8089 / 9090 不放行，只接受 nginx 与本机访问
 ```
 
-### 5. 验证
+### 6. 验证
 
-1. 浏览器打开 `http://服务器IP:8088`，输入 `console_password` 进入；
-2. 设备端（BoomingRouter 桌面/手机）节点池设置里填 `pool_url = http://服务器IP:9090`、
+1. 浏览器打开 `https://pool.example.com`（或临时 `http://服务器IP:8089`），输入 `console_password` 进入；
+2. 设备端（BoomingRouter 桌面/手机）节点池设置里填 `pool_url = https://pool.example.com`、
    `pool_token = agent_token`，WiFi 已连接时启用共享；
 3. 控制台成员列表出现该设备（在线徽章），即注册链路已通；
 4. 在控制台「签发访问票据」里填一个目标地址（如 `www.gstatic.com:80`）签发成功，
    说明整条链路就绪。
 
-### 6. HTTPS（强烈建议）
-
-明文 HTTP 下口令与令牌会过网。最简单用 Caddy 自动签证书：
-
-```
-# /etc/caddy/Caddyfile
-pool.example.com {
-    reverse_proxy 127.0.0.1:8088
-}
-```
-
-之后设备端 `pool_url` 可填 `https://pool.example.com`（br-relay 支持 https 上游），
-浏览器走 `https://pool.example.com` 访问控制台。
-
-## 安全清单
+### 7. 安全清单
 
 - [ ] `console_password` 已设置强口令
 - [ ] `agent_token` / `ticket_key` 均为随机值，`br-relay.conf` 与 `config.json` 权限 600
-- [ ] 9090 尽量不直接暴露公网（控制台同机访问即可），或整体套 TLS
+- [ ] 8089 / 9090 不直接暴露公网（nginx 统一入口，仅 443 对外）
 - [ ] 票据 5 分钟过期由服务端强制，无需额外配置

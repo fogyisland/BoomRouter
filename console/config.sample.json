@@ -4,5 +4,5 @@
   "api_token": "",
   "console_password": "替换为一个强口令",
   "host": "0.0.0.0",
-  "port": 8088
+  "port": 8089
 }

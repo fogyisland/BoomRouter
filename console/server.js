@@ -44,6 +44,10 @@ function loadConfig() {
     console.error('[console] copy config.sample.json to config.json first');
     process.exit(1);
   }
+  // Windows 记事本/PowerShell 写出的 UTF-8 带 BOM，JSON.parse 不认，先剥离。
+  if (raw.charCodeAt(0) === 0xfeff) {
+    raw = raw.slice(1);
+  }
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -61,8 +65,15 @@ function loadConfig() {
     api_token: String(process.env.BR_API_TOKEN || parsed.api_token || ''),
     // 控制台访问口令；未设置时页面无鉴权（仅建议本机调试使用）。
     console_password: String(process.env.BR_CONSOLE_PASSWORD || parsed.console_password || ''),
+    // 监听地址与端口；端口优先级：环境变量 > config.json > package.json
+    // 的 npm_package_config_port（npm start 注入）> 默认 8089。
     host: String(process.env.BR_CONSOLE_HOST || parsed.host || '0.0.0.0'),
-    port: Number(process.env.BR_CONSOLE_PORT || parsed.port || 8088),
+    port: Number(
+      process.env.BR_CONSOLE_PORT ||
+      parsed.port ||
+      process.env.npm_package_config_port ||
+      8089,
+    ),
   };
 
   if (!/^https?:\/\/.+/.test(config.relay_url)) {
