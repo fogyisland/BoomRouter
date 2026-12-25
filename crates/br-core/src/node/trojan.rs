@@ -117,6 +117,13 @@ pub fn to_uri(node: &NodeConfig) -> String {
             }
         }
         Security::Reality { .. } => uri.push_str("?security=reality"),
+        Security::ShadowTls { password, sni } => {
+            uri.push_str("?security=shadowtls");
+            uri.push_str("&sni=");
+            uri.push_str(&percent_encode(sni));
+            uri.push_str("&stlpass=");
+            uri.push_str(&percent_encode(password));
+        }
     }
     node.transport.push_query(&mut uri);
     if node.mux.is_some() {

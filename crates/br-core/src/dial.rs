@@ -33,6 +33,14 @@ pub async fn connect_transport(
         Security::Tls { .. } | Security::Reality { .. } => {
             Box::new(connect_tls(node, tcp, deadline).await?)
         }
+        Security::ShadowTls { password, sni } => Box::new(
+            timeout_at(
+                deadline,
+                crate::protocol::shadowtls::connect(tcp, password, sni),
+                "shadowtls handshake",
+            )
+            .await?,
+        ),
     };
     match &node.transport {
         Transport::Tcp => {}
@@ -168,6 +176,7 @@ pub fn tls_config_for(node: &NodeConfig) -> Result<TlsConfig> {
                     VerifyMode::Chain
                 },
                 reality: None,
+                shadowtls_password: None,
                 shuffle_extensions: true,
                 fingerprint: crate::tls::hello::Fingerprint::parse(fingerprint)?,
             })
@@ -184,12 +193,16 @@ pub fn tls_config_for(node: &NodeConfig) -> Result<TlsConfig> {
                 alpn: vec!["h2".to_string(), "http/1.1".to_string()],
                 verify: VerifyMode::Insecure,
                 reality: Some(auth),
+                shadowtls_password: None,
                 shuffle_extensions: true,
                 fingerprint: crate::tls::hello::Fingerprint::parse(fingerprint)?,
             })
         }
         Security::None => Err(Error::internal(
             "tls_config_for called on a node without tls/reality",
+        )),
+        Security::ShadowTls { .. } => Err(Error::internal(
+            "tls_config_for called on a shadowtls node",
         )),
     }
 }

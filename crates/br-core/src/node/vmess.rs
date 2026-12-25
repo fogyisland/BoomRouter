@@ -210,10 +210,11 @@ pub fn to_uri(node: &NodeConfig) -> String {
         Security::None => "none".to_string(),
         Security::Tls { .. } => "tls".to_string(),
         Security::Reality { .. } => "reality".to_string(),
+        Security::ShadowTls { .. } => "shadowtls".to_string(),
     };
     json.push_str(&format!("\"tls\":{},", crate::json::string(&tls)));
     let sni = match &node.security {
-        Security::Tls { sni, .. } | Security::Reality { sni, .. } => sni.clone(),
+        Security::Tls { sni, .. } | Security::Reality { sni, .. } | Security::ShadowTls { sni, .. } => sni.clone(),
         Security::None => String::new(),
     };
     json.push_str(&format!("\"sni\":{}", crate::json::string(&sni)));

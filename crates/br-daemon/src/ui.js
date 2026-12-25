@@ -871,6 +871,12 @@
   }
 
   async function enablePool() {
+    const url = state.status && state.status.pool_url ? String(state.status.pool_url).trim() : '';
+    if (!url) {
+      toast('请先填写云端地址与设备令牌并保存设置，再启用节点池', true);
+      $('pool-url').focus();
+      return;
+    }
     if (!window.confirm(POOL_RISK_TEXT)) return;
     await api('/pool/enable?ack=1', { method: 'POST' });
     toast('已启用：连接 WiFi 时将注册为跳板节点');

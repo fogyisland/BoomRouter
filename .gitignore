@@ -30,3 +30,6 @@ android/app/src/main/jniLibs/
 # 本地运行配置（可能含真实节点 / 订阅信息，禁止入库）
 br.conf
 launcher.conf
+
+# 本地数据库（daemon 在仓库根目录误建时产生）
+/br.db*

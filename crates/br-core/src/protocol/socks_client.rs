@@ -43,6 +43,14 @@ pub async fn connect_socks5(
                 "socks5 outbound does not support the reality security layer",
             ))
         }
+        crate::config::Security::ShadowTls { password, sni } => Box::new(
+            timeout_at(
+                deadline,
+                crate::protocol::shadowtls::connect(tcp, password, sni),
+                "shadowtls handshake",
+            )
+            .await?,
+        ),
     };
     let (username, password) = match &node.auth {
         ProtocolAuth::Socks5 { username, password } => (username.clone(), password.clone()),
@@ -253,6 +261,14 @@ pub async fn connect_http(
                 "http outbound does not support the reality security layer",
             ))
         }
+        crate::config::Security::ShadowTls { password, sni } => Box::new(
+            timeout_at(
+                deadline,
+                crate::protocol::shadowtls::connect(tcp, password, sni),
+                "shadowtls handshake",
+            )
+            .await?,
+        ),
     };
     let (username, password) = match &node.auth {
         ProtocolAuth::Http { username, password } => (username.clone(), password.clone()),

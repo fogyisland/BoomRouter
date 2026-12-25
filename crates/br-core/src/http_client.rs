@@ -242,6 +242,7 @@ async fn send_once(url: &Url, options: &RequestOptions<'_>) -> Result<HttpRespon
                 alpn: vec!["http/1.1".to_string()],
                 verify: VerifyMode::Chain,
                 reality: None,
+                shadowtls_password: None,
                 shuffle_extensions: true,
                 fingerprint: crate::tls::hello::Fingerprint::Chrome,
             };

@@ -118,6 +118,11 @@ async fn connect_vless(
                     "vision node passed validation without tls/reality",
                 ))
             }
+            Security::ShadowTls { .. } => {
+                return Err(Error::internal(
+                    "vision node passed validation without tls/reality",
+                ))
+            }
         };
         return connect_vision(node, tls_stream, address, port, deadline).await;
     }

@@ -3,6 +3,7 @@
 //! 这些结构被所有出站协议共用：VLESS / Trojan / VMess 走 TCP / WS / gRPC / XHTTP 传输，
 //! 外层可选 TLS 或 REALITY；Shadowsocks / SOCKS5 / HTTP 则只用其中一部分。
 
+use base64::Engine as _;
 use crate::error::{Error, Result};
 use crate::grpc::GrpcConfig;
 use crate::mux::MuxConfig;
@@ -124,6 +125,12 @@ pub enum Security {
         /// 浏览器指纹（chrome / edge / firefox / safari / ios / android / randomized）
         fingerprint: String,
     },
+    /// ShadowTLS v3：先与伪装站点完成真实 TLS 1.3 握手（sessionID 注入 HMAC 认证），
+    /// 之后在其数据通道上跑内层协议。本身不含加密，内层协议需自带加密（如 SS-2022）。
+    ShadowTls {
+        password: String,
+        sni: String,
+    },
 }
 
 impl Security {
@@ -132,6 +139,71 @@ impl Security {
             Security::None => "none",
             Security::Tls { .. } => "tls",
             Security::Reality { .. } => "reality",
+            Security::ShadowTls { .. } => "shadowtls",
+        }
+    }
+
+    /// 把安全层参数追加到链接查询串（各协议共用）。
+    pub fn push_query(&self, uri: &mut String) {
+        match self {
+            Security::None => {}
+            Security::Tls {
+                sni,
+                alpn,
+                allow_insecure,
+                fingerprint,
+            } => {
+                uri.push_str("&security=tls");
+                if !sni.is_empty() {
+                    uri.push_str("&sni=");
+                    uri.push_str(&crate::node::uri::percent_encode(sni));
+                }
+                if !alpn.is_empty() {
+                    uri.push_str("&alpn=");
+                    uri.push_str(&crate::node::uri::percent_encode(&alpn.join(",")));
+                }
+                if fingerprint != "chrome" && !fingerprint.is_empty() {
+                    uri.push_str("&fp=");
+                    uri.push_str(&crate::node::uri::percent_encode(fingerprint));
+                }
+                if *allow_insecure {
+                    uri.push_str("&allowInsecure=1");
+                }
+            }
+            Security::Reality {
+                sni,
+                public_key,
+                short_id,
+                fingerprint,
+            } => {
+                uri.push_str("&security=reality");
+                uri.push_str("&sni=");
+                uri.push_str(&crate::node::uri::percent_encode(sni));
+                uri.push_str("&fp=");
+                uri.push_str(&crate::node::uri::percent_encode(fingerprint));
+                uri.push_str("&pbk=");
+                uri.push_str(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key),
+                );
+                let short_len = short_id
+                    .iter()
+                    .rposition(|byte| *byte != 0)
+                    .map(|index| index + 1)
+                    .unwrap_or(0);
+                if short_len > 0 {
+                    uri.push_str("&sid=");
+                    for byte in &short_id[..short_len] {
+                        uri.push_str(&format!("{byte:02x}"));
+                    }
+                }
+            }
+            Security::ShadowTls { password, sni } => {
+                uri.push_str("&security=shadowtls");
+                uri.push_str("&sni=");
+                uri.push_str(&crate::node::uri::percent_encode(sni));
+                uri.push_str("&stlpass=");
+                uri.push_str(&crate::node::uri::percent_encode(password));
+            }
         }
     }
 }
@@ -169,6 +241,8 @@ pub struct Params {
     pub alter_id: Option<String>,
     /// VMess 传输加密方式
     pub vmess_security: Option<String>,
+    /// ShadowTLS v3 密码（`security=shadowtls` 时必填）
+    pub stl_password: Option<String>,
 }
 
 impl Params {
@@ -215,6 +289,9 @@ impl Params {
             "method" => self.method = Some(value.to_ascii_lowercase()),
             "alterid" => self.alter_id = Some(value),
             "vmess_security" | "scy" => self.vmess_security = Some(value.to_ascii_lowercase()),
+            "stlpass" | "shadowtlspassword" | "shadow-tls-password" => {
+                self.stl_password = Some(value)
+            }
             // 已知但本实现不使用的参数：spx / pqv 属于 REALITY 服务端侧配置，
             // packetEncoding 属于 XUDP，不影响 TCP 转发
             "spx" | "pqv" | "packetencoding" | "seed" => {}
@@ -273,6 +350,19 @@ impl Params {
                     short_id,
                     fingerprint,
                 })
+            }
+            "shadowtls" => {
+                let sni = self
+                    .sni
+                    .clone()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| Error::config("shadowtls link requires sni (disguise host)"))?;
+                let password = self
+                    .stl_password
+                    .clone()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| Error::config("shadowtls link requires stlpass"))?;
+                Ok(Security::ShadowTls { password, sni })
             }
             other => Err(Error::unsupported(format!(
                 "unsupported security layer {other:?}"

@@ -276,6 +276,20 @@ impl NodeConfig {
                     )));
                 }
             }
+            Security::ShadowTls { password, sni } => {
+                if password.is_empty() {
+                    return Err(Error::config(format!(
+                        "node {:?}: shadowtls requires a password",
+                        self.name
+                    )));
+                }
+                if sni.is_empty() {
+                    return Err(Error::config(format!(
+                        "node {:?}: shadowtls requires sni (disguise host)",
+                        self.name
+                    )));
+                }
+            }
         }
         match &self.auth {
             ProtocolAuth::Vless {
@@ -397,10 +411,14 @@ impl NodeConfig {
                         self.name
                     )));
                 }
-                if !matches!(self.security, Security::None) {
+                if !matches!(
+                    self.security,
+                    Security::None | Security::ShadowTls { .. }
+                ) {
                     return Err(Error::unsupported(format!(
-                        "node {:?}: shadowsocks does not support an outer tls layer",
-                        self.name
+                        "node {:?}: shadowsocks does not support an outer {} layer",
+                        self.name,
+                        self.security.as_str()
                     )));
                 }
             }

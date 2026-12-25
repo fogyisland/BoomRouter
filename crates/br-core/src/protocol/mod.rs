@@ -20,6 +20,7 @@ pub mod padding;
 pub mod qpack_static_table;
 pub mod relay_client;
 pub mod shadowsocks;
+pub mod shadowtls;
 pub mod socks_client;
 pub mod trojan;
 pub mod vless;

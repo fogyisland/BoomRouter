@@ -14,6 +14,7 @@
 
 pub mod cert;
 pub mod hello;
+pub mod hmac_sha1;
 pub mod split;
 pub mod wire;
 
@@ -51,6 +52,8 @@ const MAX_PLAINTEXT: usize = 16 * 1024;
 /// RFC 8446：密文记录长度不得超过 2^14 + 256
 const MAX_CIPHERTEXT: usize = MAX_PLAINTEXT + 256;
 const RECORD_HEADER_LEN: usize = 5;
+/// ShadowTLS v3 的 HMAC 截断长度（sing-shadowtls `hmacSize`）。
+const HMAC_LEN: usize = 4;
 const READ_CHUNK: usize = MAX_CIPHERTEXT + RECORD_HEADER_LEN;
 
 const CT_CHANGE_CIPHER_SPEC: u8 = 20;
@@ -274,12 +277,100 @@ impl RealityAuth {
     }
 }
 
+/// ShadowTLS v3 桥接层：握手期间，伪装站点发回的加密记录（外层 applicationData）
+/// 会被 ShadowTLS 服务端包装成 `[hmac4][XOR(体)]`，这里负责还原成标准 TLS 记录。
+///
+/// HMAC 与 XOR 语义对齐 sing-shadowtls `copyByFrameWithModification`：
+/// - HMAC 链初始输入为 serverRandom，每条记录 update XOR 后的记录体，取摘要前 4 字节比对；
+/// - XOR 密钥为 `SHA-256(password || serverRandom)`，按字节循环异或。
+pub struct ShadowTlsBridge {
+    password: String,
+    hmac_ctx: hmac_sha1::HmacSha1Chain,
+    xor_key: [u8; 32],
+    verified: bool,
+}
+
+impl ShadowTlsBridge {
+    pub fn new(password: &str, server_random: &[u8; 32]) -> Self {
+        let mut hmac_ctx = hmac_sha1::HmacSha1Chain::new(password.as_bytes());
+        hmac_ctx.update(server_random);
+        let mut hasher = digest::Context::new(&digest::SHA256);
+        hasher.update(password.as_bytes());
+        hasher.update(server_random);
+        let xor_key: [u8; 32] = hasher
+            .finish()
+            .as_ref()
+            .try_into()
+            .expect("sha256 output length");
+        Self {
+            password: password.to_string(),
+            hmac_ctx,
+            xor_key,
+            verified: false,
+        }
+    }
+
+    /// 握手期间是否成功还原过至少一条记录（false 表示流量被劫持或服务端不支持 v3）。
+    pub fn verified(&self) -> bool {
+        self.verified
+    }
+
+    fn xor_slice(data: &mut [u8], key: &[u8]) {
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte ^= key[index % key.len()];
+        }
+    }
+
+    /// 还原一条桥接记录。
+    ///
+    /// `header` 是外层 5 字节 TLS 记录头（内容类型恒为 applicationData），
+    /// `body` 为 `[hmac4][XOR(记录体)]`；返回还原后的完整 TLS 记录（重写的 5 字节头 + 原密文体），
+    /// 供上层按标准 TLS 记录继续解密。
+    pub(crate) fn unwrap_record(
+        &mut self,
+        header: &[u8; RECORD_HEADER_LEN],
+        body: &mut [u8],
+    ) -> Result<Vec<u8>> {
+        if body.len() < HMAC_LEN {
+            return Err(Error::tls(
+                "shadowtls: wrapped record shorter than hmac header",
+            ));
+        }
+        self.hmac_ctx.update(&body[HMAC_LEN..]);
+        let tag = self.hmac_ctx.tag();
+        if tag[..HMAC_LEN] != body[..HMAC_LEN] {
+            return Err(Error::tls(
+                "shadowtls: hmac mismatch, possible data corruption",
+            ));
+        }
+        Self::xor_slice(&mut body[HMAC_LEN..], &self.xor_key);
+        self.verified = true;
+        let mut restored = Vec::with_capacity(RECORD_HEADER_LEN + body.len() - HMAC_LEN);
+        restored.extend_from_slice(&header[..3]);
+        restored
+            .extend_from_slice(&((body.len() - HMAC_LEN) as u16).to_be_bytes());
+        restored.extend_from_slice(&body[HMAC_LEN..]);
+        Ok(restored)
+    }
+
+    /// 取走 HMAC 链的当前状态（握手结束后供数据通道吃掉迟到的桥接记录）。
+    pub(crate) fn take_hmac_state(&mut self) -> hmac_sha1::HmacSha1Chain {
+        std::mem::replace(
+            &mut self.hmac_ctx,
+            hmac_sha1::HmacSha1Chain::new(self.password.as_bytes()),
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TlsConfig {
     pub server_name: String,
     pub alpn: Vec<String>,
     pub verify: VerifyMode,
     pub reality: Option<RealityAuth>,
+    /// ShadowTLS v3：对 ClientHello 的 sessionID 注入 HMAC-SHA1(password)，
+    /// 服务端据此区分真实流量与 ShadowTLS 客户端。与 [`RealityAuth`] 互斥。
+    pub shadowtls_password: Option<String>,
     /// 是否像 Chrome 106+ 那样打乱扩展顺序
     pub shuffle_extensions: bool,
     /// ClientHello 指纹
@@ -293,6 +384,7 @@ impl TlsConfig {
             alpn: vec!["h2".to_string(), "http/1.1".to_string()],
             verify: VerifyMode::Chain,
             reality: None,
+            shadowtls_password: None,
             shuffle_extensions: true,
             fingerprint: hello::Fingerprint::Chrome,
         }
@@ -342,6 +434,10 @@ pub struct TlsStream<S> {
     read_secret: Vec<u8>,
     write_secret: Vec<u8>,
     info: HandshakeInfo,
+    /// ShadowTLS v3 桥接还原层（仅 `TlsConfig::shadowtls_password` 存在时启用）
+    shadowtls_bridge: Option<ShadowTlsBridge>,
+    /// ServerHello 中的服务端随机数（ShadowTLS v3 数据通道密钥派生需要）
+    server_random: Option<[u8; 32]>,
     eof: bool,
     close_notify_sent: bool,
 }
@@ -363,6 +459,8 @@ impl<S> TlsStream<S> {
             read_secret: Vec::new(),
             write_secret: Vec::new(),
             info: HandshakeInfo::default(),
+            shadowtls_bridge: None,
+            server_random: None,
             eof: false,
             close_notify_sent: false,
         }
@@ -572,17 +670,30 @@ impl<S: AsyncRead + Unpin> TlsStream<S> {
     fn take_record(&mut self, total: usize) -> Result<(u8, Vec<u8>)> {
         let start = self.raw_pos;
         let end = start + total;
+        let mut header = [0u8; RECORD_HEADER_LEN];
+        header.copy_from_slice(&self.raw[start..start + RECORD_HEADER_LEN]);
+
+        // ShadowTLS v3：伪装站点的加密记录被服务端包装成 [hmac4][XOR(体)]，先还原成标准 TLS 记录。
+        if self.shadowtls_bridge.is_some() && header[0] == CT_APPLICATION_DATA {
+            let bridge = self
+                .shadowtls_bridge
+                .as_mut()
+                .expect("shadowtls bridge presence checked");
+            let mut body = self.raw[start + RECORD_HEADER_LEN..end].to_vec();
+            let restored = bridge.unwrap_record(&header, &mut body)?;
+            self.raw_pos = end;
+            self.compact_raw();
+            return self.decrypt_restored(restored);
+        }
+
         let (content_type, data) = match self.read_cipher.as_mut() {
             None => {
-                let header = &self.raw[start..start + RECORD_HEADER_LEN];
                 if header[1] != 0x03 {
                     return Err(Error::tls("record: invalid legacy version"));
                 }
                 (header[0], self.raw[start + RECORD_HEADER_LEN..end].to_vec())
             }
             Some(cipher) => {
-                let mut header = [0u8; RECORD_HEADER_LEN];
-                header.copy_from_slice(&self.raw[start..start + RECORD_HEADER_LEN]);
                 if header[0] == CT_CHANGE_CIPHER_SPEC || header[0] == CT_ALERT {
                     // 密钥生效后仍会收到明文记录：中间盒兼容用的 CCS，以及未加密的告警
                     (header[0], self.raw[start + RECORD_HEADER_LEN..end].to_vec())
@@ -622,6 +733,43 @@ impl<S: AsyncRead + Unpin> TlsStream<S> {
         self.raw_pos = end;
         self.compact_raw();
         Ok((content_type, data))
+    }
+
+    /// 按标准 TLS 记录解密一条已还原的记录（完整字节：5 字节头 + 密文体）。
+    ///
+    /// 仅在 ShadowTLS 桥接还原后使用；调用方保证密钥已就绪。
+    fn decrypt_restored(&mut self, record: Vec<u8>) -> Result<(u8, Vec<u8>)> {
+        if record.len() < RECORD_HEADER_LEN {
+            return Err(Error::tls("record: restored record truncated"));
+        }
+        let mut header = [0u8; RECORD_HEADER_LEN];
+        header.copy_from_slice(&record[..RECORD_HEADER_LEN]);
+        let cipher = self.read_cipher.as_mut().ok_or_else(|| {
+            Error::tls("record: plaintext application data outside shadowtls unwrap")
+        })?;
+        let mut body = record[RECORD_HEADER_LEN..].to_vec();
+        let nonce = cipher.nonce();
+        cipher.advance()?;
+        let (content_type, new_len) = {
+            let plain = cipher
+                .key
+                .open_in_place(
+                    aead::Nonce::assume_unique_for_key(nonce),
+                    aead::Aad::from(&header[..]),
+                    &mut body,
+                )
+                .map_err(|_| Error::tls("record: decryption failed"))?;
+            let mut len = plain.len();
+            while len > 0 && plain[len - 1] == 0 {
+                len -= 1;
+            }
+            if len == 0 {
+                return Err(Error::tls("record: missing inner content type"));
+            }
+            (plain[len - 1], len - 1)
+        };
+        body.truncate(new_len);
+        Ok((content_type, body))
     }
 
     async fn next_record(&mut self) -> Result<(u8, Vec<u8>)> {
@@ -928,6 +1076,9 @@ pub async fn connect<S>(io: S, config: &TlsConfig) -> Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if config.reality.is_some() && config.shadowtls_password.is_some() {
+        return Err(Error::config("shadowtls cannot be combined with reality"));
+    }
     let mut stream = TlsStream::new(io);
     let rng = SystemRandom::new();
     let fill = |buffer: &mut [u8]| -> Result<()> {
@@ -1012,6 +1163,11 @@ where
         client_hello[SESSION_ID_OFFSET..SESSION_ID_OFFSET + SESSION_ID_LEN]
             .copy_from_slice(&sealed);
         session_id.copy_from_slice(&sealed);
+    } else if let Some(password) = &config.shadowtls_password {
+        // ShadowTLS v3：sessionID 前 28 字节保持随机，末 4 字节先按全零参与 HMAC 计算，
+        // 再回填 HMAC-SHA1(password) 的前 4 字节。服务端用相同规则重算校验（sing-shadowtls
+        // `generateSessionID` / `verifyClientHello`）。
+        inject_shadowtls_session_id(&mut client_hello, password, &mut session_id);
     }
 
     // 诊断：可通过 BR_TLS_DUMP 环境变量导出 ClientHello 字节，便于逐扩展比对。
@@ -1081,6 +1237,18 @@ where
                     }
                     if server_hello.session_id != session_id {
                         return Err(Error::tls("server hello session id mismatch"));
+                    }
+                    // ShadowTLS v3：从 ServerHello 提取服务端随机数并建立桥接还原层，
+                    // 之后伪装站点的加密握手记录（外层 applicationData）都带 [hmac][xor] 包装。
+                    if config.shadowtls_password.is_some() {
+                        stream.server_random = Some(server_hello.random);
+                        stream.shadowtls_bridge = Some(ShadowTlsBridge::new(
+                            config
+                                .shadowtls_password
+                                .as_deref()
+                                .expect("password checked above"),
+                            &server_hello.random,
+                        ));
                     }
                     let negotiated = Suite::from_id(server_hello.cipher_suite).ok_or_else(|| {
                         Error::tls(format!(
@@ -1358,7 +1526,120 @@ where
     client_handshake_secret.zeroize();
     server_handshake_secret.zeroize();
 
+    // ShadowTLS v3：握手期间至少成功还原过一条桥接记录，否则视为流量被劫持
+    //（对齐 sing-shadowtls 的 "traffic hijacked" 检查）。
+    if let Some(bridge) = &stream.shadowtls_bridge {
+        if !bridge.verified() {
+            return Err(Error::tls("shadowtls: traffic hijacked"));
+        }
+    }
+
     Ok(stream)
+}
+
+/// ShadowTLS v3：对已构建的 ClientHello 注入 HMAC 认证 sessionID。
+///
+/// 规则（对齐 sing-shadowtls `generateSessionID`）：sessionID 前 28 字节为随机数、
+/// 末 4 字节先按全零参与 HMAC 计算，再把 HMAC-SHA1(password) 摘要的前 4 字节回填；
+/// HMAC 输入为 `hello[:39] || sessionID || hello[71:]`。`session_id` 就地更新为注入后的值。
+fn inject_shadowtls_session_id(
+    client_hello: &mut [u8],
+    password: &str,
+    session_id: &mut [u8; SESSION_ID_LEN],
+) {
+    let mut sid = [0u8; SESSION_ID_LEN];
+    sid[..SESSION_ID_LEN - 4].copy_from_slice(&session_id[..SESSION_ID_LEN - 4]);
+    let mut ctx = hmac_sha1::HmacSha1Chain::new(password.as_bytes());
+    ctx.update(&client_hello[..SESSION_ID_OFFSET]);
+    ctx.update(&sid);
+    ctx.update(&client_hello[SESSION_ID_OFFSET + SESSION_ID_LEN..]);
+    let tag = ctx.tag();
+    sid[SESSION_ID_LEN - 4..].copy_from_slice(&tag[..4]);
+    client_hello[SESSION_ID_OFFSET..SESSION_ID_OFFSET + SESSION_ID_LEN].copy_from_slice(&sid);
+    *session_id = sid;
+}
+
+/// ShadowTLS v3 客户端握手产物：已拆掉 TLS 的裸流、服务端随机数与桥接 HMAC 状态。
+pub struct ShadowTlsHandshake<S> {
+    /// 底层裸流（含握手期间已读入、尚未消费的记录残留）。
+    pub raw: RawStream<S>,
+    /// ServerHello 中的服务端随机数。
+    pub server_random: [u8; 32],
+    /// 握手期间未消费完的桥接 HMAC 链（数据通道用它吃掉迟到的桥接记录）。
+    pub bridge_hmac: hmac_sha1::HmacSha1Chain,
+    /// ShadowTLS 密码（数据通道三条 HMAC 链的密钥材料）。
+    pub password: String,
+}
+
+/// 以 ShadowTLS v3 方式与 `server_name` 指定的伪装站点完成真实 TLS 1.3 握手
+///（ClientHello sessionID 注入 HMAC 认证），握手完成后拆掉 TLS 返回裸流。
+///
+/// 要求 `config.shadowtls_password` 已设置；伪装站点证书默认走系统信任链校验。
+pub async fn connect_shadowtls<S>(io: S, config: &TlsConfig) -> Result<ShadowTlsHandshake<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let password = config
+        .shadowtls_password
+        .clone()
+        .ok_or_else(|| Error::tls("shadowtls handshake requires shadowtls_password in tls config"))?;
+    let mut stream = connect(io, config).await?;
+    let mut bridge = stream
+        .shadowtls_bridge
+        .take()
+        .ok_or_else(|| Error::internal("shadowtls handshake did not initialize bridge"))?;
+    let server_random = stream
+        .server_random
+        .ok_or_else(|| Error::internal("shadowtls handshake did not capture server random"))?;
+    if !bridge.verified() {
+        return Err(Error::tls("shadowtls: traffic hijacked"));
+    }
+    let bridge_hmac = bridge.take_hmac_state();
+    let raw = stream.into_raw();
+    Ok(ShadowTlsHandshake {
+        raw,
+        server_random,
+        bridge_hmac,
+        password,
+    })
+}
+
+#[cfg(test)]
+impl<S> RawStream<S> {
+    pub(crate) fn new_for_test(io: S) -> Self {
+        Self {
+            io,
+            pending: Vec::new(),
+            pending_pos: 0,
+        }
+    }
+}
+
+/// 测试辅助：直接构造握手产物（绕过真实 TLS 握手），供协议层数据通道单测使用。
+#[cfg(test)]
+pub(crate) fn handshake_for_test<S>(
+    io: S,
+    server_random: [u8; 32],
+    password: &str,
+) -> ShadowTlsHandshake<S> {
+    let mut ctx = hmac_sha1::HmacSha1Chain::new(password.as_bytes());
+    ctx.update(&server_random);
+    ShadowTlsHandshake {
+        raw: RawStream::new_for_test(io),
+        server_random,
+        bridge_hmac: ctx,
+        password: password.to_string(),
+    }
+}
+
+/// 测试辅助：暴露 ClientHello 的 sessionID HMAC 注入。
+#[cfg(test)]
+pub(crate) fn inject_shadowtls_session_id_for_test(
+    hello: &mut [u8],
+    password: &str,
+    session_id: &mut [u8; SESSION_ID_LEN],
+) {
+    inject_shadowtls_session_id(hello, password, session_id);
 }
 
 #[cfg(test)]
