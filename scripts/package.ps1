@@ -139,25 +139,52 @@ probe_timeout 8
     $sample,
     (New-Object System.Text.UTF8Encoding($false)))
 
-# 云端节点池中继配置示例（服务端组件）
+# 公网服务器整包：br-relay（多架构）+ Web 控制台 + 总部署指南，自包含可直接上传。
+# 取代原先散放的 Up/relay 与 Up/console 两个目录。
 $relayDeploy = Join-Path $root 'deploy\relay'
+$consoleDir = Join-Path $root 'console'
+$relayServerUp = Join-Path $upDir 'RelayServer'
+New-Item -ItemType Directory -Force -Path $relayServerUp | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $relayServerUp 'console\public') | Out-Null
+
+# Windows 服务端 + 配置样例 + systemd 单元。
+Copy-Item (Join-Path $profileDir 'br-relay.exe') -Destination $relayServerUp -Force
 if (Test-Path $relayDeploy) {
-    $relayUp = Join-Path $upDir 'relay'
-    New-Item -ItemType Directory -Force -Path $relayUp | Out-Null
-    Copy-Item (Join-Path $relayDeploy '*') -Destination $relayUp -Recurse -Force
-    Write-Host '[package] bundled node pool relay samples'
+    Copy-Item (Join-Path $relayDeploy '*') -Destination $relayServerUp -Recurse -Force
 }
 
-# 节点池 Web 控制台（Node.js，零 npm 依赖；config.json 不入库也不打包）
-$consoleDir = Join-Path $root 'console'
-if (Test-Path $consoleDir) {
-    $consoleUp = Join-Path $upDir 'console'
-    New-Item -ItemType Directory -Force -Path $consoleUp | Out-Null
-    Copy-Item (Join-Path $consoleDir '*') -Destination $consoleUp -Recurse -Force
-    $consoleConfig = Join-Path $consoleUp 'config.json'
-    if (Test-Path $consoleConfig) { Remove-Item $consoleConfig -Force }
-    Write-Host '[package] bundled node pool web console'
+# Linux 交叉编译的 br-relay（复用 router 产物，缺哪个平台就跳过哪个）。
+$relayServerDist = Join-Path $root 'dist\router'
+$relayPlatforms = @(
+    @('x86_64-unknown-linux-musl', 'linux-x86_64'),
+    @('armv7-unknown-linux-musleabihf', 'linux-armv7'),
+    @('aarch64-unknown-linux-musl', 'linux-aarch64')
+)
+foreach ($platform in $relayPlatforms) {
+    $relayBinary = Join-Path $relayServerDist (Join-Path $platform[0] 'br-relay')
+    if (Test-Path $relayBinary) {
+        $platformDir = Join-Path $relayServerUp $platform[1]
+        New-Item -ItemType Directory -Force -Path $platformDir | Out-Null
+        Copy-Item $relayBinary -Destination (Join-Path $platformDir 'br-relay') -Force
+    }
+    else {
+        Write-Warning "[package] $relayBinary missing: skipped in RelayServer"
+    }
 }
+
+# Web 控制台（含配置样例与 systemd 单元；config.json 不打包）。
+if (Test-Path $consoleDir) {
+    Copy-Item (Join-Path $consoleDir '*') -Destination (Join-Path $relayServerUp 'console') -Recurse -Force
+    $consoleConfig = Join-Path $relayServerUp 'console\config.json'
+    if (Test-Path $consoleConfig) { Remove-Item $consoleConfig -Force }
+}
+
+# 总部署指南。
+$relayServerDoc = Join-Path $root 'deploy\relay-server\README.md'
+if (Test-Path $relayServerDoc) {
+    Copy-Item $relayServerDoc -Destination (Join-Path $relayServerUp 'README.md') -Force
+}
+Write-Host '[package] bundled RelayServer (br-relay + web console deployment kit)'
 
 # 路由器版本（WSL / Linux 交叉编译产物，见 scripts/build-router.sh）
 $routerDist = Join-Path $root 'dist\router'
