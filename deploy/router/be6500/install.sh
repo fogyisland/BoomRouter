@@ -94,12 +94,19 @@ chmod 755 "$BIN_DIR/br-daemon.new" "$BIN_DIR/br-cli.new"
 mv -f "$BIN_DIR/br-daemon.new" "$BIN_DIR/br-daemon"
 mv -f "$BIN_DIR/br-cli.new" "$BIN_DIR/br-cli"
 
-for name in ensure.sh uninstall.sh; do
+for name in ensure.sh uninstall.sh br; do
   if [ -f "$SCRIPT_DIR/$name" ]; then
     cp -f "$SCRIPT_DIR/$name" "$BASE/$name"
   fi
   chmod 755 "$BASE/$name" 2>/dev/null || true
 done
+if [ -f "$SCRIPT_DIR/br-china-domains.txt" ]; then
+  cp -f "$SCRIPT_DIR/br-china-domains.txt" "$BASE/br-china-domains.txt"
+fi
+# 尽力把 br 菜单挂进 PATH（/usr 在 ramfs，重启后失效，持久入口仍是 $BASE/br）
+if [ -w /usr/bin ] || mkdir -p /usr/bin 2>/dev/null; then
+  ln -sf "$BASE/br" /usr/bin/br 2>/dev/null || true
+fi
 if [ ! -f "$BASE/ensure.sh" ]; then
   echo "[install] 缺少 ensure.sh，请从部署包中完整复制脚本后重试" >&2
   exit 1
@@ -184,6 +191,7 @@ fi
 
 token=$(grep -E '^api_token ' "$CONF" 2>/dev/null | head -n 1 | cut -d' ' -f2- || true)
 echo "[install] 完成"
+echo "[install] 管理菜单：sh $BASE/br（交互式：启停/切换节点/测速/代理模式/订阅）"
 echo "[install] Web 面板：http://<路由器IP>:9090/ui?token=${token:-<未设置>}"
 echo "[install] 本地代理：<路由器IP>:10808（SOCKS5 + HTTP 混合端口）"
 echo "[install] 日志：$LOG_DIR/daemon.log"

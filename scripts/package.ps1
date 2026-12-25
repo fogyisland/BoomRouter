@@ -93,15 +93,21 @@ $upDir = Join-Path $root 'Up'
 if (Test-Path $upDir) {
     Remove-Item $upDir -Recurse -Force
 }
-New-Item -ItemType Directory -Path $upDir | Out-Null
+# 按内容分目录：Windows（桌面客户端）/ Android（APK）/ Linux（路由器 musl）/
+# RelayServer（公网服务器整包）；根目录只放 README。
+$windowsUp = Join-Path $upDir 'Windows'
+$androidUp = Join-Path $upDir 'Android'
+$linuxUp = Join-Path $upDir 'Linux'
+New-Item -ItemType Directory -Path $upDir, $windowsUp, $androidUp, $linuxUp | Out-Null
 
-$artifacts = @('br-daemon.exe', 'br-cli.exe', 'br-relay.exe', 'br-desktop.exe')
+# Windows 客户端二进制（br-relay.exe 服务端只在 RelayServer 整包中提供）。
+$artifacts = @('br-daemon.exe', 'br-cli.exe', 'br-desktop.exe')
 foreach ($artifact in $artifacts) {
     $source = Join-Path $profileDir $artifact
     if (-not (Test-Path $source)) {
         throw "[package] missing release artifact: $source"
     }
-    Copy-Item $source -Destination (Join-Path $upDir $artifact) -Force
+    Copy-Item $source -Destination (Join-Path $windowsUp $artifact) -Force
 }
 
 Copy-Item (Join-Path $root 'README.md') -Destination (Join-Path $upDir 'README.md') -Force
@@ -110,7 +116,7 @@ Copy-Item (Join-Path $root 'README.md') -Destination (Join-Path $upDir 'README.m
 # vendor\wintun.dll，就一起打包；否则提示使用者自行下载。
 $wintun = Join-Path $root 'vendor\wintun.dll'
 if (Test-Path $wintun) {
-    Copy-Item $wintun -Destination (Join-Path $upDir 'wintun.dll') -Force
+    Copy-Item $wintun -Destination (Join-Path $windowsUp 'wintun.dll') -Force
     Write-Host '[package] bundled wintun.dll'
 }
 else {
@@ -135,7 +141,7 @@ probe_timeout 8
 # rule process:chrome.exe direct
 '@
 [System.IO.File]::WriteAllText(
-    (Join-Path $upDir 'br.conf.sample'),
+    (Join-Path $windowsUp 'br.conf.sample'),
     $sample,
     (New-Object System.Text.UTF8Encoding($false)))
 
@@ -190,11 +196,11 @@ if (Test-Path $nginxSample) {
 }
 Write-Host '[package] bundled RelayServer (br-relay + web console deployment kit)'
 
-# 路由器版本（WSL / Linux 交叉编译产物，见 scripts/build-router.sh）
+# 路由器 / Linux 版本（WSL / Linux 交叉编译产物，见 scripts/build-router.sh）
 $routerDist = Join-Path $root 'dist\router'
 $routerDeploy = Join-Path $root 'deploy\router'
 if ((Test-Path $routerDist) -and (Test-Path $routerDeploy)) {
-    $routerUp = Join-Path $upDir 'router'
+    $routerUp = $linuxUp
     New-Item -ItemType Directory -Force -Path $routerUp | Out-Null
     Copy-Item (Join-Path $routerDist '*') -Destination $routerUp -Recurse -Force
     Copy-Item (Join-Path $routerDeploy '*') -Destination $routerUp -Recurse -Force
@@ -209,7 +215,7 @@ if ((Test-Path $routerDist) -and (Test-Path $routerDeploy)) {
             Remove-Item $bundleRoot -Recurse -Force
         }
         New-Item -ItemType Directory -Force -Path $stage | Out-Null
-        foreach ($name in @('install.sh', 'uninstall.sh', 'ensure.sh', 'br.conf.sample', 'README.md')) {
+        foreach ($name in @('install.sh', 'uninstall.sh', 'ensure.sh', 'br.conf.sample', 'README.md', 'br', 'br-china-domains.txt')) {
             $source = Join-Path $be6500Dir $name
             if (-not (Test-Path $source)) {
                 throw "[package] missing BE6500 deploy file: $source"
@@ -231,14 +237,14 @@ if ((Test-Path $routerDist) -and (Test-Path $routerDeploy)) {
     else {
         Write-Warning '[package] armv7 binaries or be6500 scripts missing: skipped boomingrouter-be6500.tar.gz'
     }
-    Write-Host '[package] bundled router binaries and install scripts'
+    Write-Host '[package] bundled Linux (router) binaries and install scripts'
 }
 else {
     Write-Warning '[package] dist\router not found: run scripts/build-router.sh in WSL to include router builds'
 }
 
 # Windows 桌面图形客户端（WPF）：scripts/build-wpf.ps1 会调用 dotnet publish 并复制
-# Up\br-daemon.exe / br-cli.exe / br.conf.sample，再把产物同步进 Up\wpf\。
+# Windows\ 里的 br-daemon.exe / br-cli.exe / br.conf.sample，再把产物同步进 Windows\wpf\。
 $wpfScript = Join-Path $root 'scripts\build-wpf.ps1'
 if (Test-Path $wpfScript) {
     Write-Host '[package] building WPF desktop client ...'
@@ -247,14 +253,14 @@ if (Test-Path $wpfScript) {
         throw '[package] build-wpf.ps1 failed'
     }
     $wpfApp = Join-Path $root 'dist\wpf\app'
-    $wpfUp = Join-Path $upDir 'wpf'
+    $wpfUp = Join-Path $windowsUp 'wpf'
     New-Item -ItemType Directory -Force -Path $wpfUp | Out-Null
     Copy-Item (Join-Path $wpfApp '*') -Destination $wpfUp -Recurse -Force
     $wpfZip = Join-Path $root 'dist\wpf\BoomingRouter-Windows.zip'
     if (Test-Path $wpfZip) {
-        Copy-Item $wpfZip -Destination (Join-Path $upDir 'BoomingRouter-Windows.zip') -Force
+        Copy-Item $wpfZip -Destination (Join-Path $windowsUp 'BoomingRouter-Windows.zip') -Force
     }
-    Write-Host '[package] bundled WPF desktop client (Up\wpf + BoomingRouter-Windows.zip)'
+    Write-Host '[package] bundled WPF desktop client (Windows\wpf + BoomingRouter-Windows.zip)'
 }
 else {
     Write-Warning '[package] scripts\build-wpf.ps1 not found: skipped WPF desktop client'
@@ -263,7 +269,7 @@ else {
 # Android APK（scripts/build-android.ps1 + package-apk.ps1 的产物）
 $apkSource = Join-Path $root 'dist\android\BoomingRouter.apk'
 if (Test-Path $apkSource) {
-    Copy-Item $apkSource -Destination (Join-Path $upDir 'BoomingRouter.apk') -Force
+    Copy-Item $apkSource -Destination (Join-Path $androidUp 'BoomingRouter.apk') -Force
     Write-Host '[package] bundled BoomingRouter.apk'
 }
 else {
@@ -275,5 +281,6 @@ $total = ($files | Measure-Object -Property Length -Sum).Sum
 Write-Host ("[package] Up/ ready: {0} files, {1:N1} MB, updated {2}" -f `
     $files.Count, ($total / 1MB), (Get-Item $upDir).LastWriteTime)
 foreach ($file in $files) {
-    Write-Host ("[package]   {0} ({1:N0} bytes)" -f $file.Name, $file.Length)
+    $relative = $file.FullName.Substring($upDir.Length + 1)
+    Write-Host ("[package]   {0} ({1:N0} bytes)" -f $relative, $file.Length)
 }

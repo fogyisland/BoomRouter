@@ -41,12 +41,12 @@ BE6500 原厂固件默认关闭 SSH，需要借助 Web 管理页的 `set_global_
 
 ## 2. 上传并安装
 
-`Up/router/` 里与 BE6500 相关的内容：
+`Up/Linux/` 里与 BE6500 相关的内容：
 
 ```
-router/
-  boomingrouter-be6500.tar.gz          # 推荐：脚本 + armv7 二进制，一个包
-  be6500/                              # 散件脚本（install.sh / ensure.sh / uninstall.sh / README.md / br.conf.sample）
+Linux/
+  boomingrouter-be6500.tar.gz          # 推荐：脚本 + armv7 二进制 + 管理菜单，一个包
+  be6500/                              # 散件脚本（install.sh / br / ensure.sh / uninstall.sh / README.md / br.conf.sample / br-china-domains.txt）
   armv7-unknown-linux-musleabihf/      # 散件二进制（br-daemon / br-cli）
 ```
 
@@ -55,7 +55,7 @@ router/
 ```bash
 # 在电脑上
 scp -P 2222 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa \
-    Up/router/boomingrouter-be6500.tar.gz root@192.168.31.1:/tmp/
+    Up/Linux/boomingrouter-be6500.tar.gz root@192.168.31.1:/tmp/
 
 # 在路由器上（ssh 登录后）
 cd /tmp
@@ -64,18 +64,59 @@ cd boomingrouter-be6500
 sh install.sh
 ```
 
-也可以不用压缩包，直接把 `Up/router` 整个目录传上去后执行 `sh be6500/install.sh`
+也可以不用压缩包，直接把 `Up/Linux` 整个目录传上去后执行 `sh be6500/install.sh`
 （脚本会自动在 `../armv7-unknown-linux-musleabihf` 找到二进制）。
 
 安装脚本会：
 
 1. 把 `br-daemon` / `br-cli` 复制到 `/data/boomingrouter/bin/`；
-2. 首次安装生成 `/data/boomingrouter/br.conf`（随机 `api_token`、`listen 0.0.0.0:10808`、
+2. 安装交互管理菜单 `br` 与「绕过大陆」域名表 `br-china-domains.txt`，
+   并尽力软链到 `/usr/bin/br`（重启后失效，持久入口是 `sh /data/boomingrouter/br`）；
+3. 首次安装生成 `/data/boomingrouter/br.conf`（随机 `api_token`、`listen 0.0.0.0:10808`、
    `api 0.0.0.0:9090`、`tun on`）；
-3. 在 `/etc/crontabs/root` 追加 `* * * * * /bin/sh /data/boomingrouter/ensure.sh`；
-4. 立即执行一次 `ensure.sh` 启动守护进程并打印面板地址（含 token）。
+4. 在 `/etc/crontabs/root` 追加 `* * * * * /bin/sh /data/boomingrouter/ensure.sh`；
+5. 立即执行一次 `ensure.sh` 启动守护进程并打印面板地址（含 token）。
 
-## 3. 验证
+## 3. 管理菜单（ShellCrash 风格）
+
+安装完成后日常操作不需要手改配置，SSH 登录后执行：
+
+```bash
+sh /data/boomingrouter/br        # 交互菜单
+# 或子命令：br start / br stop / br restart / br status
+```
+
+菜单能力：
+
+| 菜单项 | 说明 |
+| --- | --- |
+| 运行状态与流量 | pid、版本、节点数、当前节点、流量统计 |
+| 启动 / 停止 / 重启 | 停止时先 SIGTERM 让 TUN 策略路由回滚，超时才 SIGKILL |
+| 节点列表与切换 | 编号选择，写入配置并通知 daemon 生效 |
+| 全部测速 | 对所有节点做端到端延迟测试 |
+| 代理模式切换 | **全局代理 / 绕过大陆 / 白名单 / 仅直连**，热重载立即生效 |
+| 订阅管理 | 设置 / 立即更新 / 清除订阅 URL |
+| 添加节点 | 粘贴 `vless://` 链接（其他协议请走订阅） |
+| 查看日志 | 按行数查看 daemon 日志 |
+
+代理模式说明（TUN 透明代理下对局域网所有设备生效）：
+
+| 模式 | default | 托管直连规则 |
+| --- | --- | --- |
+| 全局代理 | `proxy` | 仅保留网段（局域网 / 链路本地 / 组播等 9 段） |
+| 绕过大陆 | `proxy` | 保留网段 + `br-china-domains.txt` 内置国内域名（可自行扩充） |
+| 白名单 | `direct` | 仅保留网段；想代理的站点用「自定义规则」加 `proxy` |
+| 仅直连 | `direct` | 相当于暂停分流，守护进程保持运行 |
+
+实现细节：
+
+- 模式状态存放在 `/data/boomingrouter/mode`（br-cli 保存配置时会重写整个文件、
+  丢弃注释，所以模式标记不能写进 br.conf）；
+- 托管规则按内容识别：保留网段固定 9 条 `rule ip:`，绕过大陆模式按域名表逐条
+  `rule domain:`；切换模式时只回收这些规则，**你自己添加的自定义规则永远原样保留**；
+- 切换模式后调用 `br-cli reload` 热重载；daemon 未运行时下次启动自动生效。
+
+## 4. 验证
 
 ```bash
 # 进程与日志
@@ -94,7 +135,7 @@ cat /proc/sys/net/ipv4/ip_forward
 面板：`http://192.168.31.1:9090/ui?token=<token>`（电脑或手机浏览器打开）。
 本地代理：`192.168.31.1:10808`，SOCKS5 与 HTTP 共用同一端口。
 
-## 4. 编辑配置与节点
+## 5. 编辑配置与节点
 
 ```bash
 vi /data/boomingrouter/br.conf        # 添加 node vless://... 或 subscription
@@ -111,7 +152,7 @@ sh /data/boomingrouter/ensure.sh
 `tun on` 下若 `/dev/net/tun` 不可用，日志里会出现 `tun disabled: ...` 警告，
 守护进程继续以本地代理模式运行，不影响 10808 端口使用。
 
-## 5. 故障排查
+## 6. 故障排查
 
 | 现象 | 排查方式 |
 | --- | --- |
@@ -122,7 +163,7 @@ sh /data/boomingrouter/ensure.sh
 | 局域网设备连不上 10808 | 确认 `listen 0.0.0.0:10808`；部分固件防火墙会拦截 LAN→路由器入站，需在防火墙放行 |
 | 升级/恢复出厂后失效 | `/data` 会被清空，需要重新解锁 SSH 并重跑 `install.sh` |
 
-## 6. 卸载
+## 7. 卸载
 
 ```bash
 sh /data/boomingrouter/uninstall.sh

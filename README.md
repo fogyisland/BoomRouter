@@ -9,7 +9,7 @@
   状态与流量卡片、节点切换、内嵌 WebView2 面板、托盘图标），底层是 `br-daemon.exe` + `br-cli.exe`
   （系统托盘、系统代理、开机自启、TUN）。另有纯 Rust 轻量客户端 `br-desktop.exe`
   （`crates/br-desktop/`，egui + Win32 托盘，节点列表/测速/切换/流量统计/系统代理三态）。
-- **路由器版**：`Up/router/` 下的 musl 静态二进制（x86_64 / aarch64 / armv7），
+- **路由器版**：`Up/Linux/` 下的 musl 静态二进制（x86_64 / aarch64 / armv7），
   带 `install.sh`、OpenWrt procd 与 systemd 服务脚本，见 `deploy/router/README.md`；
   小米 BE6500（MiWiFi 原厂固件）专用部署见 `deploy/router/be6500/README.md`。
 - **Android 版**：`BoomingRouter.apk`（`VpnService` + JNI 嵌入守护进程 + WebView 面板），
@@ -145,14 +145,26 @@ scripts/check-router.sh   在 WSL 中对 Linux 目标做 cargo check
 2. `cargo test`
 3. `cargo build --release`（输出到 `target/pkg/`）
 
-全部通过后才会生成部署包到 `Up/`，并打印文件数量与更新时间。任一步失败都不会产出部署包：
+全部通过后才会生成部署包到 `Up/`，并按平台分目录，打印文件数量与更新时间。
+任一步失败都不会产出部署包：
 
-- `Up/br-daemon.exe`、`Up/br-cli.exe`、`Up/br-desktop.exe`、`Up/br.conf.sample`、`Up/README.md`
-- `Up/wpf/`：WPF 图形客户端及其自带的 `br-daemon.exe` / `br-cli.exe` / `br.conf.sample`，
-  另有 `Up/BoomingRouter-Windows.zip` 便于分发
-- `Up/router/`：三架构 musl 二进制、通用安装脚本、`be6500/` 专用脚本与
-  `boomingrouter-be6500.tar.gz` 单文件部署包
-- `Up/BoomingRouter.apk`：Android 安装包
+```
+Up/
+├── README.md
+├── Windows/           # Windows 桌面端
+│   ├── br-daemon.exe / br-cli.exe / br-desktop.exe / br.conf.sample
+│   ├── wpf/           # WPF 图形客户端（内嵌 daemon / cli / WebView2 资源）
+│   └── BoomingRouter-Windows.zip   # wpf/ 的压缩包，便于分发
+├── Android/
+│   └── BoomingRouter.apk           # Android 安装包
+├── Linux/             # 路由器 / Linux 服务器
+│   ├── x86_64-unknown-linux-musl/ · aarch64-…/ · armv7-…/  # 三架构静态二进制
+│   ├── install.sh · br-daemon.service · br-daemon.init · br.conf.sample
+│   ├── be6500/        # 小米 BE6500 专用脚本
+│   └── boomingrouter-be6500.tar.gz
+└── RelayServer/       # 公网服务器整包：br-relay（Windows + Linux 三架构）
+                        # + Node Web 控制台 + nginx 样例 + 部署指南
+```
 
 `br-desktop.exe` 是纯 Rust（egui）桌面客户端：与 daemon 同目录放一份 `br.conf`
 （或位于 `%APPDATA%\BoomingRouter\br.conf`）即可运行，自动读取其中的 `api` 与

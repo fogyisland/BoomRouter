@@ -1,0 +1,404 @@
+#!/bin/sh
+# BoomingRouter 路由器版管理菜单（ShellCrash 风格交互）
+#
+# 用法（SSH 登录小米 BE6500 后）：
+#   sh /data/boomingrouter/br          # 打开交互菜单
+#   /data/boomingrouter/br start       # 子命令：start|stop|restart|status
+#
+# 依赖：busybox sh + awk + sed + grep + tail；不需要 opkg / iproute2。
+# 节点增删、订阅更新等配置写入仍由 br-cli 完成；本菜单负责：
+#   * 交互式状态 / 启停 / 节点切换 / 测速
+#   * 代理模式切换（全局 / 绕过大陆 / 白名单 / 仅直连）
+#   * 托管规则的写入与回收（用户自定义规则永远原样保留）
+#
+# 模式机制说明：br-cli 保存配置时会重写整个文件、丢弃注释，
+# 因此模式标记不放在 br.conf 里，而是存到 /data/boomingrouter/mode；
+# 托管规则按内容识别（保留网段 + 中国域名表），切模式时精准回收。
+
+# 部署根目录；测试时可用 BR_BASE 覆盖，路由器上保持默认值
+BASE=${BR_BASE:-/data/boomingrouter}
+BIN_DIR="$BASE/bin"
+DAEMON="$BIN_DIR/br-daemon"
+CLI="$BIN_DIR/br-cli"
+CONF="$BASE/br.conf"
+CHINA_LIST="$BASE/br-china-domains.txt"
+ENSURE="$BASE/ensure.sh"
+PIDFILE="$BASE/run/br-daemon.pid"
+LOG="$BASE/log/daemon.log"
+MODE_FILE="$BASE/mode"
+TMP_DIR="$BASE/run"
+
+# 所有模式下始终直连的保留网段（局域网 / 链路本地 / 组播等）
+RESERVED_CIDRS="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
+
+die() {
+  echo "[br] $1" >&2
+  exit 1
+}
+
+check_env() {
+  [ -f "$CLI" ] || die "未找到 $CLI；请先运行 install.sh 安装"
+  [ -f "$CONF" ] || die "未找到 $CONF；请先运行 install.sh 安装"
+}
+
+cli() {
+  "$CLI" --config "$CONF" "$@"
+}
+
+find_pid() {
+  if [ -f "$PIDFILE" ]; then
+    pid=$(cat "$PIDFILE" 2>/dev/null || true)
+    if [ -n "${pid:-}" ] && [ -d "/proc/$pid" ]; then
+      echo "$pid"
+      return 0
+    fi
+  fi
+  for dir in /proc/[0-9]*; do
+    pid=${dir#/proc/}
+    [ -r "$dir/cmdline" ] || continue
+    if tr '\0' ' ' < "$dir/cmdline" 2>/dev/null | grep -Fq "$DAEMON"; then
+      echo "$pid"
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_running() {
+  find_pid > /dev/null
+}
+
+current_mode() {
+  if [ -f "$MODE_FILE" ]; then
+    mode=$(cat "$MODE_FILE" 2>/dev/null || true)
+    case "$mode" in
+      global|china|whitelist|direct) echo "$mode"; return 0 ;;
+    esac
+  fi
+  echo "custom"
+}
+
+mode_label() {
+  case "$1" in
+    global)    echo "全局代理（全部走代理，仅保留网段直连）" ;;
+    china)     echo "绕过大陆（内置国内域名直连，其余走代理）" ;;
+    whitelist) echo "白名单（默认直连，仅你的 proxy 规则走代理）" ;;
+    direct)    echo "仅直连（相当于暂停分流，守护进程保持运行）" ;;
+    *)         echo "自定义（菜单外部修改过，切换模式时托管规则会被重写）" ;;
+  esac
+}
+
+# ---------- 启停 ----------
+
+do_start() {
+  if is_running; then
+    echo "[br] 守护进程已在运行（pid $(find_pid)）"
+    return 0
+  fi
+  sh "$ENSURE"
+  sleep 2
+  if is_running; then
+    echo "[br] 已启动（pid $(find_pid)）"
+  else
+    echo "[br] 启动失败，请查看 $LOG"
+    return 1
+  fi
+}
+
+do_stop() {
+  pid=$(find_pid) || {
+    echo "[br] 守护进程未在运行"
+    return 0
+  }
+  echo "[br] 停止守护进程（pid $pid，先 SIGTERM 让 TUN 路由回滚）"
+  kill "$pid" 2>/dev/null || true
+  waited=0
+  while [ "$waited" -lt 8 ] && [ -d "/proc/$pid" ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if [ -d "/proc/$pid" ]; then
+    echo "[br] 超时未退出，强制终止"
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  echo "[br] 已停止"
+}
+
+do_restart() {
+  do_stop
+  sleep 1
+  do_start
+}
+
+# ---------- 状态 ----------
+
+show_status() {
+  echo "=============================================="
+  if is_running; then
+    echo "状态      : 运行中（pid $(find_pid)）"
+    cli status || echo "状态      : 控制接口查询失败（daemon 刚启动？）"
+    echo "----- 流量统计 -----"
+    cli stats || true
+  else
+    echo "状态      : 未运行"
+  fi
+  echo "代理模式  : $(mode_label "$(current_mode)")"
+  echo "配置文件  : $CONF"
+  echo "日志文件  : $LOG"
+  echo "=============================================="
+}
+
+# ---------- 节点 ----------
+
+pick_node() {
+  tmp="$TMP_DIR/node-names.tmp"
+  : > "$tmp"
+  index=0
+  cli nodes list | while IFS= read -r line; do
+    case "$line" in
+      ""|"no nodes configured"*) continue ;;
+    esac
+    set -- $line
+    if [ "$1" = "*" ]; then
+      name=$2
+    else
+      name=$1
+    fi
+    index=$((index + 1))
+    echo "$name" >> "$tmp"
+    printf '%3d. %s\n' "$index" "$line"
+  done
+  count=$(wc -l < "$tmp" 2>/dev/null || echo 0)
+  if [ "${count:-0}" -eq 0 ]; then
+    rm -f "$tmp"
+    echo "[br] 没有可选节点；请先通过菜单 8 设置订阅，或菜单 9 手动添加"
+    return 1
+  fi
+  printf '输入节点编号(1-%s)，回车取消: ' "$count"
+  read choice
+  name=$(sed -n "${choice}p" "$tmp" 2>/dev/null)
+  rm -f "$tmp"
+  if [ -z "${name:-}" ]; then
+    echo "[br] 未选择"
+    return 1
+  fi
+  cli nodes select "$name" && echo "[br] 已切换到节点：$name"
+}
+
+# ---------- 模式切换 ----------
+
+# 生成托管规则（$1 = 模式），写入临时文件后由 rewrite_config 拼接
+emit_managed_rules() {
+  mode=$1
+  target=$TMP_DIR/mode-rules.tmp
+  : > "$target"
+  for cidr in $RESERVED_CIDRS; do
+    echo "rule ip:$cidr direct" >> "$target"
+  done
+  if [ "$mode" = "china" ]; then
+    if [ ! -f "$CHINA_LIST" ]; then
+      echo "[br] 警告：缺少 $CHINA_LIST，绕过大陆模式退化为仅保留网段直连" >&2
+      return 0
+    fi
+    while IFS= read -r domain; do
+      case "$domain" in
+        ""|\#*) continue ;;
+      esac
+      echo "rule domain:$domain direct" >> "$target"
+    done < "$CHINA_LIST"
+  fi
+}
+
+# 重写 br.conf：回收旧的托管规则（按内容识别）、替换 default 行
+# $1 = default 动作（proxy|direct），$2 = 托管规则临时文件
+rewrite_config() {
+  action=$1
+  managed=$2
+  tmp="$CONF.new.$$"
+  awk -v chinalist="$CHINA_LIST" '
+    BEGIN {
+      while ((getline line < chinalist) > 0) {
+        sub(/\r$/, "", line)
+        if (line != "" && line !~ /^#/) cn[line] = 1
+      }
+    }
+    {
+      sub(/\r$/, "")
+      if ($1 == "rule") {
+        spec = $2
+        if (spec ~ /^ip:/) {
+          cidr = substr(spec, 4)
+          if (cidr == "0.0.0.0/8" || cidr == "10.0.0.0/8" || cidr == "100.64.0.0/10" ||
+              cidr == "127.0.0.0/8" || cidr == "169.254.0.0/16" || cidr == "172.16.0.0/12" ||
+              cidr == "192.168.0.0/16" || cidr == "224.0.0.0/4" || cidr == "240.0.0.0/4") next
+        } else if (spec ~ /^domain:/) {
+          domain = substr(spec, 8)
+          if (domain in cn) next
+        }
+      }
+      print
+    }
+  ' "$CONF" > "$tmp" || { rm -f "$tmp"; return 1; }
+  # 替换 default 行（不存在则追加），托管规则放在配置末尾
+  awk -v action="$action" -v managed="$managed" '
+    { if ($1 == "default") { print "default " action; found = 1 } else print }
+    END {
+      if (!found) print "default " action
+      while ((getline line < managed) > 0) print line
+    }
+  ' "$tmp" > "$tmp.2" && mv -f "$tmp.2" "$tmp" || { rm -f "$tmp" "$tmp.2"; return 1; }
+  mv -f "$tmp" "$CONF"
+}
+
+set_mode() {
+  mode=$1
+  check_env
+  emit_managed_rules "$mode" || return 1
+  case "$mode" in
+    global|china) action="proxy" ;;
+    whitelist|direct) action="direct" ;;
+    *) echo "[br] 未知模式 $mode"; return 1 ;;
+  esac
+  rewrite_config "$action" "$TMP_DIR/mode-rules.tmp" || {
+    echo "[br] 配置重写失败，原配置未改动"
+    return 1
+  }
+  echo "$mode" > "$MODE_FILE"
+  if is_running; then
+    cli reload && echo "[br] 已切换为：$(mode_label "$mode")（配置已热重载）"
+  else
+    echo "[br] 已切换为：$(mode_label "$mode")（守护进程未运行，下次启动生效）"
+  fi
+}
+
+mode_menu() {
+  echo "当前模式：$(mode_label "$(current_mode)")"
+  echo " 1. 全局代理"
+  echo " 2. 绕过大陆"
+  echo " 3. 白名单"
+  echo " 4. 仅直连"
+  printf '选择模式(1-4)，回车返回: '
+  read choice
+  case "$choice" in
+    1) set_mode global ;;
+    2) set_mode china ;;
+    3) set_mode whitelist ;;
+    4) set_mode direct ;;
+    *) return 0 ;;
+  esac
+}
+
+# ---------- 订阅 ----------
+
+sub_menu() {
+  current=$(grep -E '^subscription ' "$CONF" 2>/dev/null | head -n 1 | cut -d' ' -f2)
+  echo "当前订阅：${current:-（未设置）}"
+  echo " 1. 设置订阅地址"
+  echo " 2. 立即更新订阅"
+  echo " 3. 清除订阅"
+  printf '选择(1-3)，回车返回: '
+  read choice
+  case "$choice" in
+    1)
+      printf '输入订阅 URL: '
+      read url
+      case "$url" in
+        http://*|https://*) cli sub set "$url" && echo "[br] 订阅已保存" ;;
+        *) echo "[br] 需要以 http:// 或 https:// 开头" ;;
+      esac
+      ;;
+    2) cli sub update && echo "[br] 订阅更新完成" ;;
+    3) cli sub clear && echo "[br] 订阅已清除" ;;
+    *) return 0 ;;
+  esac
+}
+
+add_node() {
+  printf '粘贴节点 URI（vless://...，回车取消）: '
+  read uri
+  case "$uri" in
+    vless://*) cli nodes add "$uri" ;;
+    "") echo "[br] 未输入" ;;
+    *) echo "[br] 暂只支持 vless:// 手动添加；其他协议请使用订阅" ;;
+  esac
+}
+
+view_logs() {
+  printf '显示最近多少行(默认 50): '
+  read lines
+  case "${lines:-50}" in
+    ''|*[!0-9]*) lines=50 ;;
+  esac
+  if [ ! -f "$LOG" ]; then
+    echo "[br] 日志文件不存在"
+    return 0
+  fi
+  tail -n "$lines" "$LOG"
+}
+
+do_uninstall() {
+  printf '确认卸载并删除 %s ？(输入 yes 确认): ' "$BASE"
+  read answer
+  if [ "$answer" = "yes" ]; then
+    sh "$BASE/uninstall.sh"
+    exit 0
+  fi
+  echo "[br] 已取消"
+}
+
+# ---------- 主菜单 ----------
+
+print_menu() {
+  running=$(is_running && echo "运行中" || echo "已停止")
+  echo ""
+  echo "======== BoomingRouter 路由器版 ========"
+  echo "服务：$running    模式：$(current_mode)"
+  echo "----------------------------------------"
+  echo " 1. 运行状态与流量"
+  echo " 2. 启动服务          3. 停止服务"
+  echo " 4. 重启服务          5. 节点列表与切换"
+  echo " 6. 全部测速          7. 代理模式切换"
+  echo " 8. 订阅管理          9. 添加节点"
+  echo "10. 查看日志         11. 卸载"
+  echo " 0. 退出"
+  echo "========================================"
+}
+
+main_loop() {
+  check_env
+  while true; do
+    print_menu
+    printf '请选择: '
+    read choice
+    case "$choice" in
+      1) show_status ;;
+      2) do_start ;;
+      3) do_stop ;;
+      4) do_restart ;;
+      5) pick_node ;;
+      6) cli test ;;
+      7) mode_menu ;;
+      8) sub_menu ;;
+      9) add_node ;;
+      10) view_logs ;;
+      11) do_uninstall ;;
+      0|q|"exit") exit 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+case "$1" in
+  start)   check_env; do_start ;;
+  stop)    check_env; do_stop ;;
+  restart) check_env; do_restart ;;
+  status)  check_env; show_status ;;
+  mode)    check_env
+           if [ -n "${2:-}" ]; then
+             set_mode "$2"
+           else
+             mode_menu
+           fi ;;
+  "")      main_loop ;;
+  *)       echo "用法: br [start|stop|restart|status|mode [global|china|whitelist|direct]]（无参数打开交互菜单）" ;;
+esac

@@ -68,8 +68,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed (exit=$LASTEXITCODE)"
 }
 
-# 复制守护进程与命令行工具（优先取 package.ps1 刚生成的 Up\ 产物，其次 target\release）
+# 复制守护进程与命令行工具（优先取 package.ps1 刚生成的 Up\Windows\ 产物，其次 target\release）
 $candidates = @(
+    (Join-Path $root 'Up\Windows\br-daemon.exe'),
     (Join-Path $root 'Up\br-daemon.exe'),
     (Join-Path $root 'target\release\br-daemon.exe'),
     (Join-Path $root 'target\pkg\x86_64-pc-windows-gnu\release\br-daemon.exe')
@@ -82,14 +83,20 @@ $daemonDir = Split-Path -Parent $daemon
 Invoke-WithRetry { Copy-Item $daemon -Destination (Join-Path $appDir 'br-daemon.exe') -Force }
 $cli = Join-Path $daemonDir 'br-cli.exe'
 if (-not (Test-Path $cli)) {
-    $cli = Join-Path $root 'Up\br-cli.exe'
+    $cli = Join-Path $root 'Up\Windows\br-cli.exe'
+    if (-not (Test-Path $cli)) {
+        $cli = Join-Path $root 'Up\br-cli.exe'
+    }
 }
 if (Test-Path $cli) {
     Invoke-WithRetry { Copy-Item $cli -Destination (Join-Path $appDir 'br-cli.exe') -Force }
 }
 $sample = Join-Path $root 'br.conf.sample'
 if (-not (Test-Path $sample)) {
-    $sample = Join-Path $root 'Up\br.conf.sample'
+    $sample = Join-Path $root 'Up\Windows\br.conf.sample'
+    if (-not (Test-Path $sample)) {
+        $sample = Join-Path $root 'Up\br.conf.sample'
+    }
 }
 if (Test-Path $sample) {
     Invoke-WithRetry { Copy-Item $sample -Destination (Join-Path $appDir 'br.conf.sample') -Force }
