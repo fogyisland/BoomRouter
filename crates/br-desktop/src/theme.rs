@@ -159,6 +159,16 @@ pub const LIGHT: Palette = Palette {
 /// 在窗口创建时与主题切换时调用。
 #[allow(clippy::field_reassign_with_default)] // 逐项覆盖默认样式，比整结构体构造更易读
 pub fn apply(ctx: &Context, mode: ThemeMode) {
+    let theme = match mode {
+        ThemeMode::Dark => egui::Theme::Dark,
+        ThemeMode::Light => egui::Theme::Light,
+    };
+    // egui 0.29 内部维护 dark/light 两套样式槽，并按 theme_preference 选用。
+    // 默认偏好是 System（跟随系统主题）：系统浅色时会选中 light_style 槽，
+    // 而 set_style 只写入当时选中的槽，结果整套自定义暗色样式失效、
+    // 界面混用「egui 默认浅色 + 显式 palette 暗色」。
+    // 这里固定偏好为指定主题，并把自定义样式写入对应槽位，系统主题变化不再影响界面。
+    ctx.set_theme(theme);
     let palette = palette(mode);
     let mut style = egui::Style::default();
     style.visuals = match mode {
@@ -193,7 +203,13 @@ pub fn apply(ctx: &Context, mode: ThemeMode) {
     }
     style.spacing.item_spacing = egui::vec2(8.0f32, 6.0f32);
     style.spacing.button_padding = egui::vec2(12.0f32, 5.0f32);
-    ctx.set_style(style);
+    ctx.set_style_of(theme, style);
+    // OS 窗口标题栏跟随应用主题（Windows 深浅色标题栏）。
+    let system_theme = match mode {
+        ThemeMode::Dark => egui::SystemTheme::Dark,
+        ThemeMode::Light => egui::SystemTheme::Light,
+    };
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme));
 }
 
 /// 延迟健康度配色。

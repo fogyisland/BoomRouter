@@ -253,19 +253,33 @@ impl DesktopApp {
     /// 左侧导航栏：品牌 + 页面导航 + 主题切换 + 运行信息。
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let palette = theme::palette(self.theme_mode);
-        // 品牌区。
+        // 品牌区：自绘 "BR" 徽标（对齐 Web 控制台 logo）。
+        // 不用文本图标：egui 默认字体缺 ◈ 等字形，会渲染成缺字形方块。
         ui.horizontal(|ui| {
-            ui.label(RichText::new("◈").color(palette.accent).size(18.0));
+            let (badge, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(badge, egui::Rounding::same(7.0), palette.accent);
+            ui.painter().text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                "BR",
+                egui::FontId::proportional(13.0),
+                Color32::WHITE,
+            );
             ui.label(RichText::new("BoomingRouter").strong().size(15.0));
         });
-        ui.add_space(2.0);
+        ui.add_space(4.0);
         match &self.status {
             Some(_) => theme::status_pill(ui, palette, true, "运行中"),
             None => theme::status_pill(ui, palette, false, "离线"),
         }
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
 
-        // 页面导航。
+        // 页面导航：自绘按钮，文字左对齐 + 悬停底色 + 选中指示条。
+        // 不用 egui::Button + add_sized：add_sized 居中布局会把文字挤到中间，
+        // 且显式透明 fill 会吞掉悬停态背景。
         ui.label(RichText::new("页面").small().color(palette.text_weak));
         for page in [
             Page::Nodes,
@@ -276,22 +290,38 @@ impl DesktopApp {
             Page::Config,
         ] {
             let is_current = self.page == page;
-            let text = RichText::new(page.label()).color(if is_current {
+            let (rect, response) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+            let background = if is_current {
+                palette.accent_soft
+            } else if response.hovered() {
+                palette.widget_hover
+            } else {
+                Color32::TRANSPARENT
+            };
+            let foreground = if is_current {
                 palette.accent
             } else {
                 palette.text
-            });
-            let button = egui::Button::new(text)
-                .fill(if is_current {
-                    palette.accent_soft
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .rounding(egui::Rounding::same(6.0));
-            if ui
-                .add_sized([ui.available_width(), 26.0], button)
-                .clicked()
-            {
+            };
+            ui.painter()
+                .rect_filled(rect, egui::Rounding::same(6.0), background);
+            ui.painter().text(
+                egui::pos2(rect.left() + 12.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                page.label(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                foreground,
+            );
+            if is_current {
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 4.0, rect.center().y - 7.0),
+                    egui::pos2(rect.left() + 7.0, rect.center().y + 7.0),
+                );
+                ui.painter()
+                    .rect_filled(bar, egui::Rounding::same(2.0), palette.accent);
+            }
+            if response.clicked() {
                 self.page = page;
             }
         }
