@@ -1,0 +1,32 @@
+# Rust 构建产物与本地环境
+/target
+/target-vm38
+/.toolchain
+/.cargo-home
+/Up
+
+# 打包下载物（WebView2 运行时等）
+/dist
+
+# 日志与系统文件
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# C# 构建产物（wpf 源工程）
+wpf/**/bin/
+wpf/**/obj/
+
+# Android 构建产物
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+# Rust 交叉编译生成的动态库（scripts/build-android.ps1 重新生成）
+android/app/src/main/jniLibs/
+
+# 本地运行配置（可能含真实节点 / 订阅信息，禁止入库）
+br.conf
+launcher.conf

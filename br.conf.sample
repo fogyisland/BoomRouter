@@ -1,0 +1,15 @@
+# BoomingRouter 示例配置：复制成 br.conf 后按需修改
+listen 127.0.0.1:10808
+api 127.0.0.1:9090
+default proxy
+strategy manual
+history_days 7
+probe_target www.gstatic.com:80
+probe_interval 60
+probe_timeout 8
+# sub_interval 3600
+# tray on
+# tun on
+# node vless://uuid@host:443?encryption=none&security=tls&sni=example.com&type=tcp#示例节点
+# rule domain:example.com direct
+# rule process:chrome.exe direct

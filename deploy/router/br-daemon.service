@@ -1,0 +1,14 @@
+[Unit]
+Description=BoomingRouter proxy daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/br-daemon --config /etc/boomingrouter/br.conf
+Restart=on-failure
+RestartSec=5
+Environment=BR_LOG_LEVEL=info
+
+[Install]
+WantedBy=multi-user.target

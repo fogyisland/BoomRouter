@@ -1,0 +1,55 @@
+package com.boomingrouter.app
+
+import android.content.Context
+import java.io.File
+
+/**
+ * 配置文件读写：配置存放在应用私有目录 `files/br.conf`。
+ *
+ * 首次启动时写入示例配置，用户可以在主界面「配置」里编辑节点与规则。
+ */
+object ConfigStore {
+    private const val FILE_NAME = "br.conf"
+
+    private val SAMPLE = """
+        # BoomingRouter Android 配置
+        # 本地混合入站（SOCKS5 + HTTP 代理）
+        listen 127.0.0.1:10808
+        # 本地控制接口（Web 面板 http://127.0.0.1:9090/ui）
+        api 127.0.0.1:9090
+        default proxy
+        strategy manual
+        history_days 7
+        probe_target www.gstatic.com:80
+        probe_interval 60
+        probe_timeout 8
+        # 在这里填入你的节点（去掉行首的 #），例如：
+        # node vless://uuid@host:443?encryption=none&security=tls&sni=example.com&type=tcp#示例节点
+        # 规则示例：
+        # rule domain:example.com direct
+    """.trimIndent() + "\n"
+
+    /** 配置文件对象。 */
+    fun configFile(context: Context): File = File(context.filesDir, FILE_NAME)
+
+    /** 确保配置文件存在；返回是否新建了文件。 */
+    fun ensureExists(context: Context): Boolean {
+        val file = configFile(context)
+        if (file.exists()) {
+            return false
+        }
+        file.writeText(SAMPLE, Charsets.UTF_8)
+        return true
+    }
+
+    /** 读取配置文本（不存在时返回示例配置）。 */
+    fun read(context: Context): String {
+        ensureExists(context)
+        return configFile(context).readText(Charsets.UTF_8)
+    }
+
+    /** 写入配置文本。 */
+    fun write(context: Context, text: String) {
+        configFile(context).writeText(text, Charsets.UTF_8)
+    }
+}

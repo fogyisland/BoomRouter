@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = ["crates/br-core", "crates/br-daemon", "crates/br-cli", "crates/br-android", "crates/br-relay", "crates/br-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+tokio = { version = "1", default-features = false }
+ring = "0.17"
+rustls-webpki = { version = "0.103", features = ["ring"] }
+rustls-pki-types = "1"
+webpki-roots = "1"
+x25519-dalek = "3"
+ml-kem = { version = "0.3", features = ["getrandom"] }
+zeroize = "1"
+base64 = "0.22"
+sha1 = "0.10"
+blake3 = "1"
+aes = "0.8"
+h2 = "0.4"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+http = "1"
+bytes = "1"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinInet",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+libc = "0.2"
+eframe = "0.29"
+egui = "0.29"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

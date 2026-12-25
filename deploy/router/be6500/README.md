@@ -1,0 +1,133 @@
+# BoomingRouter 路由器版 · 小米 BE6500（RN02）部署说明
+
+适用于 **小米 BE6500 标准版（型号 RN02，原厂 MiWiFi 固件，实测 1.0.64）**：
+
+| 项目 | 实测值 |
+| --- | --- |
+| SoC | IPQ5312，4×Cortex-A53 1.1GHz |
+| 内存 / 闪存 | 512MB RAM / 128MB flash |
+| 内核 | Linux 5.4.213，**armv7l**（32 位用户态） |
+| 根文件系统 | `/` 为只读 squashfs，`/etc` 为 ramfs（重启清空），`/data` 为 ubifs 持久分区 |
+| 软件环境 | 无 opkg，busybox + dropbear（2017.75），**不保证有 `ip` 命令** |
+
+因此路由器端使用 `armv7-unknown-linux-musleabihf` 静态二进制（无 libc 依赖），
+全部文件装在 `/data/boomingrouter/`，用 `/etc/crontabs/root` 每分钟调用
+`ensure.sh` 守护进程；TUN 的网络配置由 `br-daemon` 内部直接走 **rtnetlink**，
+不依赖 `ip`/`iproute2`。
+
+## 1. 解锁 SSH（一次性）
+
+BE6500 原厂固件默认关闭 SSH，需要借助 Web 管理页的 `set_global_enable` 接口注入命令，
+把 dropbear 拉起来。操作步骤和原理请看社区教程（仅针对 RN02 / 1.0.64 固件验证过）：
+
+- <https://github.com/Soraray/BE6500-SSH-Tutorial>
+- <https://github.com/Miki994/Xiaomi-BE6500>
+
+要点：
+
+1. 电脑与路由器处于同一 LAN，登录 Web 管理页拿到 `stok`，通过 `X-Cmd` 头执行命令；
+2. dropbear 监听在 LAN IP 的 **2222** 端口，且只支持 `ssh-rsa`，连接时需显式开启：
+
+   ```bash
+   ssh -p 2222 \
+       -o HostKeyAlgorithms=+ssh-rsa \
+       -o PubkeyAcceptedAlgorithms=+ssh-rsa \
+       root@192.168.31.1
+   ```
+
+3. 原厂固件重启后 SSH 会关闭。教程里的做法是把拉起 dropbear 的命令写入
+   `/etc/crontabs/root`（MiWiFi 上 `/etc/crontabs` 是持久绑定挂载）。本部署脚本
+   同样复用这份 crontab，注意**不要删除教程写入的行**，也不要把本项目的行覆盖掉它。
+
+## 2. 上传并安装
+
+`Up/router/` 里与 BE6500 相关的内容：
+
+```
+router/
+  boomingrouter-be6500.tar.gz          # 推荐：脚本 + armv7 二进制，一个包
+  be6500/                              # 散件脚本（install.sh / ensure.sh / uninstall.sh / README.md / br.conf.sample）
+  armv7-unknown-linux-musleabihf/      # 散件二进制（br-daemon / br-cli）
+```
+
+推荐用单包：
+
+```bash
+# 在电脑上
+scp -P 2222 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa \
+    Up/router/boomingrouter-be6500.tar.gz root@192.168.31.1:/tmp/
+
+# 在路由器上（ssh 登录后）
+cd /tmp
+tar -xzf boomingrouter-be6500.tar.gz
+cd boomingrouter-be6500
+sh install.sh
+```
+
+也可以不用压缩包，直接把 `Up/router` 整个目录传上去后执行 `sh be6500/install.sh`
+（脚本会自动在 `../armv7-unknown-linux-musleabihf` 找到二进制）。
+
+安装脚本会：
+
+1. 把 `br-daemon` / `br-cli` 复制到 `/data/boomingrouter/bin/`；
+2. 首次安装生成 `/data/boomingrouter/br.conf`（随机 `api_token`、`listen 0.0.0.0:10808`、
+   `api 0.0.0.0:9090`、`tun on`）；
+3. 在 `/etc/crontabs/root` 追加 `* * * * * /bin/sh /data/boomingrouter/ensure.sh`；
+4. 立即执行一次 `ensure.sh` 启动守护进程并打印面板地址（含 token）。
+
+## 3. 验证
+
+```bash
+# 进程与日志
+cat /data/boomingrouter/run/br-daemon.pid
+tail -n 50 /data/boomingrouter/log/daemon.log
+
+# 控制接口（把 <token> 换成 /data/boomingrouter/br.conf 里的 api_token）
+wget -qO- "http://127.0.0.1:9090/status?token=<token>"
+wget -qO- "http://127.0.0.1:9090/stats?token=<token>"
+
+# TUN 是否就绪（取决于固件内核是否启用 CONFIG_TUN）
+ls -l /dev/net/tun
+cat /proc/sys/net/ipv4/ip_forward
+```
+
+面板：`http://192.168.31.1:9090/ui?token=<token>`（电脑或手机浏览器打开）。
+本地代理：`192.168.31.1:10808`，SOCKS5 与 HTTP 共用同一端口。
+
+## 4. 编辑配置与节点
+
+```bash
+vi /data/boomingrouter/br.conf        # 添加 node vless://... 或 subscription
+wget -qO- --post-data='' "http://127.0.0.1:9090/reload?token=<token>"
+```
+
+修改 `listen` / `api` / `tun` 这类启动期参数后需要重启守护进程：
+
+```bash
+kill $(cat /data/boomingrouter/run/br-daemon.pid)
+sh /data/boomingrouter/ensure.sh
+```
+
+`tun on` 下若 `/dev/net/tun` 不可用，日志里会出现 `tun disabled: ...` 警告，
+守护进程继续以本地代理模式运行，不影响 10808 端口使用。
+
+## 5. 故障排查
+
+| 现象 | 排查方式 |
+| --- | --- |
+| 面板打不开 | `tail -n 50 /data/boomingrouter/log/daemon.log`；确认 `api` 没有被改成 `127.0.0.1` |
+| 返回 401 | 请求需携带 `?token=` 或 `Authorization: Bearer <token>`（面板 URL 自带 token） |
+| 守护进程反复重启 | 看日志里的配置解析错误；`/data` 是否已满（`df -h /data`） |
+| 日志出现 `tun disabled` / `failed to configure the tun interface` | 内核未启用 TUN 或缺少 CAP_NET_ADMIN；此时仅本地代理可用 |
+| 局域网设备连不上 10808 | 确认 `listen 0.0.0.0:10808`；部分固件防火墙会拦截 LAN→路由器入站，需在防火墙放行 |
+| 升级/恢复出厂后失效 | `/data` 会被清空，需要重新解锁 SSH 并重跑 `install.sh` |
+
+## 6. 卸载
+
+```bash
+sh /data/boomingrouter/uninstall.sh
+```
+
+会停止进程（先 SIGTERM 让守护进程回滚路由）、移除本项目的 cron 行并删除
+`/data/boomingrouter`。若进程被强杀导致策略路由残留，重启路由器即可清空
+（表 2022、规则优先级 2021/2022）。

@@ -1,0 +1,206 @@
+//! Windows 平台集成：系统代理、开机自启、桌面快捷方式、进程识别。
+//!
+//! 非 Windows 平台提供空实现，接口保持一致，便于跨平台编译。
+
+#[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
+mod process;
+#[cfg(windows)]
+mod shortcut;
+#[cfg(windows)]
+mod sysproxy;
+#[cfg(windows)]
+pub mod tray;
+
+#[cfg_attr(windows, allow(unused_imports))]
+use br_core::error::{Error, Result};
+
+/// 系统代理状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemProxyState {
+    /// 是否已开启系统代理（全局模式开启，或 PAC 模式有 AutoConfigURL）。
+    pub enabled: bool,
+    /// 当前配置的代理地址（`host:port`）。
+    pub server: Option<String>,
+    /// 不走代理的地址列表。
+    pub bypass: Option<String>,
+    /// 代理模式：`off` / `global` / `pac`。
+    pub mode: String,
+    /// PAC 模式下的自动配置脚本 URL。
+    pub pac_url: Option<String>,
+}
+
+/// 开启 PAC 模式系统代理（`pac_url` 指向控制接口的 `/pac` 端点）。
+pub fn enable_pac_system_proxy(pac_url: &str) -> Result<SystemProxyState> {
+    #[cfg(windows)]
+    {
+        sysproxy::enable_pac(pac_url)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pac_url;
+        Err(Error::unsupported(
+            "system proxy is only available on Windows",
+        ))
+    }
+}
+
+/// 开机自启状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutostartState {
+    /// 是否已注册开机自启。
+    pub enabled: bool,
+    /// 注册的命令行。
+    pub command: Option<String>,
+}
+
+/// 查询系统代理状态。
+pub fn system_proxy_state() -> Result<SystemProxyState> {
+    #[cfg(windows)]
+    {
+        sysproxy::state()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(Error::unsupported(
+            "system proxy is only available on Windows",
+        ))
+    }
+}
+
+/// 开启系统代理（全局模式；`host:port` 为本地监听地址）。
+///
+/// `bypass_extra` 是用户配置的代理例外（`;` 分隔），追加进 `ProxyOverride`。
+pub fn enable_system_proxy(server: &str, bypass_extra: &str) -> Result<SystemProxyState> {
+    #[cfg(windows)]
+    {
+        sysproxy::enable(server, bypass_extra)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (server, bypass_extra);
+        Err(Error::unsupported(
+            "system proxy is only available on Windows",
+        ))
+    }
+}
+
+/// 关闭系统代理。
+pub fn disable_system_proxy() -> Result<SystemProxyState> {
+    #[cfg(windows)]
+    {
+        sysproxy::disable()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(Error::unsupported(
+            "system proxy is only available on Windows",
+        ))
+    }
+}
+
+/// 查询开机自启状态。
+pub fn autostart_state() -> Result<AutostartState> {
+    #[cfg(windows)]
+    {
+        autostart::state()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(Error::unsupported("autostart is only available on Windows"))
+    }
+}
+
+/// 注册开机自启（`command` 为完整命令行）。
+pub fn enable_autostart(command: &str) -> Result<AutostartState> {
+    #[cfg(windows)]
+    {
+        autostart::enable(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+        Err(Error::unsupported("autostart is only available on Windows"))
+    }
+}
+
+/// 取消开机自启。
+pub fn disable_autostart() -> Result<AutostartState> {
+    #[cfg(windows)]
+    {
+        autostart::disable()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(Error::unsupported("autostart is only available on Windows"))
+    }
+}
+
+/// 用系统默认浏览器打开 URL。
+pub fn open_url(url: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let target = HSTRING::from(url);
+        let operation = HSTRING::from("open");
+        let result = unsafe {
+            ShellExecuteW(None, &operation, &target, None, None, SW_SHOWNORMAL)
+        };
+        if result.0 as isize <= 32 {
+            return Err(Error::internal(format!(
+                "failed to open {url:?} with the default browser"
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err(Error::unsupported(
+            "opening a browser is only available on Windows",
+        ))
+    }
+}
+
+/// 创建桌面快捷方式。
+pub fn create_desktop_shortcut(
+    link_path: &std::path::Path,
+    target: &std::path::Path,
+    arguments: &str,
+    description: &str,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        shortcut::create(link_path, target, arguments, description)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (link_path, target, arguments, description);
+        Err(Error::unsupported(
+            "desktop shortcut is only available on Windows",
+        ))
+    }
+}
+
+/// 通过本地套接字反查占用它的进程名（用于按应用分流）。
+///
+/// 返回小写的进程文件名（不含路径），例如 `chrome.exe`。
+pub fn process_name_for_socket(
+    local_ip: std::net::Ipv4Addr,
+    local_port: u16,
+    remote_ip: std::net::Ipv4Addr,
+    remote_port: u16,
+) -> Result<Option<String>> {
+    #[cfg(windows)]
+    {
+        process::name_for_connection(local_ip, local_port, remote_ip, remote_port)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (local_ip, local_port, remote_ip, remote_port);
+        Ok(None)
+    }
+}

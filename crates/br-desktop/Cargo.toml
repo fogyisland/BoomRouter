@@ -1,0 +1,25 @@
+[package]
+name = "br-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "br-desktop"
+path = "src/main.rs"
+
+[dependencies]
+br-core = { path = "../br-core" }
+eframe = { workspace = true }
+egui = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+
+[build-dependencies]
+winresource = "0.1"
+
+[package.metadata.notes]
+ui = "egui + Win32 托盘，连 daemon 控制接口"

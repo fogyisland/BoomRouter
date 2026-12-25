@@ -1,0 +1,1069 @@
+//! 运行期状态：当前配置、分流器、流量统计、历史数据库、节点健康与热重载。
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use br_core::config::{Config, NodeConfig, Strategy};
+use br_core::db::{self, Db};
+use br_core::error::{Error, Result};
+use br_core::http_client;
+use br_core::router::Router;
+use br_core::stats::{ConnMetrics, Traffic};
+
+use crate::pool::{PoolSnapshot, PoolSupervisor};
+
+/// 一份不可变的运行期快照。连接处理只需拿一次，避免配置在中途被替换。
+pub struct Runtime {
+    pub config: Config,
+    pub router: Router,
+    pub generation: u64,
+}
+
+impl Runtime {
+    pub fn selected_node(&self) -> Option<&NodeConfig> {
+        self.config.selected_node()
+    }
+}
+
+/// 重载结果摘要，用于日志与控制接口返回。
+pub struct ReloadInfo {
+    pub generation: u64,
+    pub nodes: usize,
+    pub rules: usize,
+    pub selected: Option<String>,
+}
+
+/// 单个节点的健康状态（来自后台测速与实际建连结果）。
+#[derive(Debug, Clone, Default)]
+pub struct NodeHealth {
+    pub latency_ms: Option<f64>,
+    pub ok: bool,
+    pub fail_streak: u32,
+    pub last_ok_ms: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+/// 订阅更新结果。
+#[derive(Debug, Clone)]
+pub struct SubUpdateInfo {
+    pub nodes: usize,
+    pub selected: Option<String>,
+    pub generation: u64,
+    pub from_cache: bool,
+}
+
+/// 一条活跃 TCP 连接的实时信息（供 `/connections` 与面板展示）。
+#[derive(Debug)]
+pub struct ConnectionEntry {
+    pub id: u64,
+    pub target: String,
+    pub action: String,
+    pub route: String,
+    pub process: Option<String>,
+    pub started_ms: i64,
+    pub metrics: Arc<ConnMetrics>,
+}
+
+/// 旁路探测（如 Gemini 连通性评估）的单标签结果汇总。
+#[derive(Debug, Clone, Default)]
+pub struct ExtraProbeSnapshot {
+    /// 探测标签（如 `gemini`）。
+    pub label: String,
+    /// 参与探测的节点数。
+    pub evaluated: usize,
+    /// 探测成功的节点数。
+    pub ok: usize,
+    /// 每个节点的结果。
+    pub nodes: HashMap<String, NodeHealth>,
+}
+
+/// 共享状态。
+pub struct AppState {
+    pub config_path: PathBuf,
+    runtime: RwLock<Arc<Runtime>>,
+    pub traffic: Arc<Traffic>,
+    pub started_at: Instant,
+    generation: AtomicU64,
+    pub db: Option<Arc<Db>>,
+    health: Mutex<HashMap<String, NodeHealth>>,
+    /// 旁路探测结果：标签 → 节点名 → 健康（不参与故障切换与主延迟展示）。
+    extra_health: Mutex<HashMap<String, HashMap<String, NodeHealth>>>,
+    /// 地区可用性探测结果（节点名 → 地区判定）。
+    region_health: Mutex<HashMap<String, crate::region::RegionInfo>>,
+    /// 订阅来源 → 该来源提供的节点名（用于展示节点归属）。
+    subscription_sources: Mutex<HashMap<String, Vec<String>>>,
+    connections: Mutex<HashMap<u64, Arc<ConnectionEntry>>>,
+    next_connection_id: AtomicU64,
+    shutdown_requested: AtomicBool,
+    shutdown_notify: tokio::sync::Notify,
+    /// 云端节点池 supervisor（注册/心跳状态机）。
+    pub pool: Arc<tokio::sync::Mutex<PoolSupervisor>>,
+    /// 节点池状态快照（供控制接口展示）。
+    pool_snapshot: Mutex<PoolSnapshot>,
+    /// 当前生效配置来自哪个 profile（空字符串表示默认配置）。
+    current_profile: Mutex<String>,
+    /// 程序代理启动器：pid → 被启动进程。
+    pub launcher: crate::launcher::LauncherRegistry,
+}
+
+impl AppState {
+    /// 加载初始配置；文件不存在时使用默认配置（首次运行）。
+    pub fn new(config_path: PathBuf) -> Result<Arc<Self>> {
+        let config = Config::load_or_default(&config_path)?;
+        let router = Router::new(config.rules.clone(), config.default_action);
+        let db_handle = open_database(&config, &config_path);
+        // 配置文件首部的 `# profile:` 注释（须在 config_path 被移动前读取）。
+        let current_profile = read_profile_marker(&config_path);
+        Ok(Arc::new(Self {
+            config_path,
+            runtime: RwLock::new(Arc::new(Runtime {
+                config,
+                router,
+                generation: 1,
+            })),
+            traffic: Arc::new(Traffic::new()),
+            started_at: Instant::now(),
+            generation: AtomicU64::new(1),
+            db: db_handle,
+            health: Mutex::new(HashMap::new()),
+            extra_health: Mutex::new(HashMap::new()),
+            region_health: Mutex::new(HashMap::new()),
+            subscription_sources: Mutex::new(HashMap::new()),
+            connections: Mutex::new(HashMap::new()),
+            next_connection_id: AtomicU64::new(0),
+            shutdown_requested: AtomicBool::new(false),
+            shutdown_notify: tokio::sync::Notify::new(),
+            pool: Arc::new(tokio::sync::Mutex::new(PoolSupervisor::new())),
+            pool_snapshot: Mutex::new(PoolSnapshot::default()),
+            current_profile: Mutex::new(current_profile),
+            launcher: crate::launcher::LauncherRegistry::default(),
+        }))
+    }
+
+    /// 当前生效配置来自哪个 profile（空字符串表示默认配置）。
+    pub fn current_profile(&self) -> String {
+        match self.current_profile.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// 记录当前生效的 profile 名。
+    pub fn set_current_profile(&self, name: &str) {
+        match self.current_profile.lock() {
+            Ok(mut guard) => *guard = name.to_string(),
+            Err(poisoned) => *poisoned.into_inner() = name.to_string(),
+        }
+    }
+
+    fn connections_lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<ConnectionEntry>>> {
+        match self.connections.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// 登记一条新连接，返回可共享的条目；连接结束时用 `unregister_connection` 移除。
+    pub fn register_connection(
+        &self,
+        target: String,
+        action: String,
+        route: String,
+        process: Option<String>,
+    ) -> Arc<ConnectionEntry> {
+        let id = self.next_connection_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let entry = Arc::new(ConnectionEntry {
+            id,
+            target,
+            action,
+            route,
+            process,
+            started_ms: db::now_ms(),
+            metrics: Arc::new(ConnMetrics::new()),
+        });
+        self.connections_lock().insert(id, entry.clone());
+        entry
+    }
+
+    pub fn unregister_connection(&self, id: u64) {
+        self.connections_lock().remove(&id);
+    }
+
+    /// 当前活跃连接快照，按 id 降序（最新的在前）。
+    pub fn connections_snapshot(&self) -> Vec<Arc<ConnectionEntry>> {
+        let mut entries: Vec<Arc<ConnectionEntry>> =
+            self.connections_lock().values().cloned().collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.id));
+        entries
+    }
+
+    pub fn runtime(&self) -> Arc<Runtime> {
+        match self.runtime.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 从磁盘重新加载配置并替换运行期快照。失败时保留旧配置。
+    pub fn reload(&self) -> Result<ReloadInfo> {
+        let config = Config::load_or_default(&self.config_path)?;
+        let router = Router::new(config.rules.clone(), config.default_action);
+        let mut guard = match self.runtime.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let generation = self.next_generation();
+        let info = ReloadInfo {
+            generation,
+            nodes: config.nodes.len(),
+            rules: config.rules.len(),
+            selected: config.selected.clone(),
+        };
+        *guard = Arc::new(Runtime {
+            config,
+            router,
+            generation,
+        });
+        Ok(info)
+    }
+
+    /// 切换选中节点：写回配置文件并立即生效。
+    pub fn select(&self, name: &str) -> Result<()> {
+        let mut guard = match self.runtime.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut config = guard.config.clone();
+        if config.find_node(name).is_none() {
+            return Err(Error::not_found(format!(
+                "node {name:?} does not exist"
+            )));
+        }
+        config.selected = Some(name.to_string());
+        config.validate()?;
+        config.save(&self.config_path)?;
+        let generation = self.next_generation();
+        let router = Router::new(config.rules.clone(), config.default_action);
+        *guard = Arc::new(Runtime {
+            config,
+            router,
+            generation,
+        });
+        Ok(())
+    }
+
+    /// 切换节点选择策略并写回配置文件。
+    pub fn set_strategy(&self, strategy: Strategy) -> Result<()> {
+        let mut guard = match self.runtime.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut config = guard.config.clone();
+        config.strategy = strategy;
+        config.validate()?;
+        config.save(&self.config_path)?;
+        let generation = self.next_generation();
+        let router = Router::new(config.rules.clone(), config.default_action);
+        *guard = Arc::new(Runtime {
+            config,
+            router,
+            generation,
+        });
+        Ok(())
+    }
+
+    /// 更新配置并写回配置文件（校验失败时不落盘、不替换运行期快照）。
+    ///
+    /// 用于控制接口修改设置（例如节点池开关），行为与 [`Self::select`] 一致：
+    /// 保存成功后立即替换运行期快照并推进配置代次。
+    pub fn update_config<F>(&self, mutator: F) -> Result<()>
+    where
+        F: FnOnce(&mut Config),
+    {
+        let mut guard = match self.runtime.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut config = guard.config.clone();
+        mutator(&mut config);
+        config.validate()?;
+        config.save(&self.config_path)?;
+        let generation = self.next_generation();
+        let router = Router::new(config.rules.clone(), config.default_action);
+        *guard = Arc::new(Runtime {
+            config,
+            router,
+            generation,
+        });
+        Ok(())
+    }
+
+    /// 记录节点池状态快照。
+    pub fn set_pool_snapshot(&self, snapshot: PoolSnapshot) {
+        match self.pool_snapshot.lock() {
+            Ok(mut guard) => *guard = snapshot,
+            Err(poisoned) => *poisoned.into_inner() = snapshot,
+        }
+    }
+
+    /// 读取节点池状态快照。
+    pub fn pool_snapshot(&self) -> PoolSnapshot {
+        match self.pool_snapshot.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// 当前配置文件的 (mtime, len) 指纹，用于检测外部修改。
+    pub fn file_stamp(&self) -> FileStamp {
+        FileStamp::read(&self.config_path)
+    }
+
+    // ---- 节点选择与健康 ----
+
+    fn health_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, NodeHealth>> {
+        match self.health.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub fn node_health(&self, name: &str) -> NodeHealth {
+        self.health_lock().get(name).cloned().unwrap_or_default()
+    }
+
+    pub fn health_snapshot(&self) -> HashMap<String, NodeHealth> {
+        self.health_lock().clone()
+    }
+
+    // ---- 旁路探测（Gemini 连通性评估等）----
+
+    fn extra_health_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, HashMap<String, NodeHealth>>> {
+        match self.extra_health.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// 记录一次旁路探测结果（仅内存，不写主健康表与数据库）。
+    pub fn record_extra_probe_result(
+        &self,
+        label: &str,
+        node: &str,
+        result: &Result<Duration>,
+    ) {
+        let mut extra = self.extra_health_lock();
+        let nodes = extra.entry(label.to_string()).or_default();
+        let entry = nodes.entry(node.to_string()).or_default();
+        match result {
+            Ok(elapsed) => {
+                entry.latency_ms = Some(elapsed.as_secs_f64() * 1000.0);
+                entry.ok = true;
+                entry.fail_streak = 0;
+                entry.last_ok_ms = Some(db::now_ms());
+                entry.last_error = None;
+            }
+            Err(error) => {
+                entry.ok = false;
+                entry.fail_streak = entry.fail_streak.saturating_add(1);
+                entry.last_error = Some(error.to_string());
+            }
+        }
+    }
+
+    /// 记录订阅来源与节点名的对应关系。
+    pub fn record_subscription_sources(&self, sources: HashMap<String, Vec<String>>) {
+        match self.subscription_sources.lock() {
+            Ok(mut guard) => *guard = sources,
+            Err(poisoned) => *poisoned.into_inner() = sources,
+        }
+    }
+
+    /// 查询节点所属的订阅来源（URL）。
+    pub fn subscription_source_of(&self, node: &str) -> Option<String> {
+        let guard = match self.subscription_sources.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .iter()
+            .find(|(_, names)| names.iter().any(|name| name == node))
+            .map(|(url, _)| url.clone())
+    }
+
+    /// 取全部订阅来源与节点名的对应关系。
+    pub fn subscription_sources_snapshot(&self) -> Vec<(String, Vec<String>)> {
+        match self.subscription_sources.lock() {
+            Ok(guard) => guard
+                .iter()
+                .map(|(url, names)| (url.clone(), names.clone()))
+                .collect(),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .iter()
+                .map(|(url, names)| (url.clone(), names.clone()))
+                .collect(),
+        }
+    }
+
+    /// 记录一次地区可用性判定结果（仅内存）。
+    pub fn record_region_result(&self, node: &str, info: &crate::region::RegionInfo) {
+        match self.region_health.lock() {
+            Ok(mut guard) => {
+                guard.insert(node.to_string(), info.clone());
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().insert(node.to_string(), info.clone());
+            }
+        }
+    }
+
+    /// 取全部节点的地区判定结果。
+    pub fn region_snapshot(&self) -> HashMap<String, crate::region::RegionInfo> {
+        match self.region_health.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// 取某个标签的旁路探测结果汇总。
+    pub fn extra_probe_snapshot(&self, label: &str) -> ExtraProbeSnapshot {
+        let extra = self.extra_health_lock();
+        let Some(nodes) = extra.get(label) else {
+            return ExtraProbeSnapshot {
+                label: label.to_string(),
+                ..Default::default()
+            };
+        };
+        ExtraProbeSnapshot {
+            label: label.to_string(),
+            evaluated: nodes.len(),
+            ok: nodes.values().filter(|entry| entry.ok).count(),
+            nodes: nodes.clone(),
+        }
+    }
+
+    /// 取全部标签的旁路探测结果（标签 → 节点结果）。
+    pub fn all_extra_probe_snapshots(&self) -> Vec<ExtraProbeSnapshot> {
+        let extra = self.extra_health_lock();
+        extra
+            .iter()
+            .map(|(label, nodes)| ExtraProbeSnapshot {
+                label: label.clone(),
+                evaluated: nodes.len(),
+                ok: nodes.values().filter(|entry| entry.ok).count(),
+                nodes: nodes.clone(),
+            })
+            .collect()
+    }
+
+    /// 实际生效的节点名：手动模式为配置的 selected；自动模式为延迟最低的健康节点。
+    pub fn effective_selected_name(&self, runtime: &Runtime) -> Option<String> {
+        let config = &runtime.config;
+        if config.strategy == Strategy::Auto {
+            if let Some((name, _)) = self.best_healthy_node(&config.nodes, &[]) {
+                return Some(name);
+            }
+        }
+        config.selected.clone()
+    }
+
+    fn best_healthy_node(
+        &self,
+        nodes: &[NodeConfig],
+        exclude: &[&str],
+    ) -> Option<(String, f64)> {
+        let health = self.health_lock();
+        let mut best: Option<(String, f64)> = None;
+        for node in nodes {
+            if exclude.contains(&node.name.as_str()) {
+                continue;
+            }
+            let entry = health.get(&node.name);
+            let Some(entry) = entry else { continue };
+            let Some(latency) = entry.latency_ms else { continue };
+            if !entry.ok || entry.fail_streak > 0 {
+                continue;
+            }
+            if best.as_ref().map(|(_, value)| latency < *value).unwrap_or(true) {
+                best = Some((node.name.clone(), latency));
+            }
+        }
+        best
+    }
+
+    /// 为一次新的代理连接挑选节点。
+    ///
+    /// - 手动模式：只使用 `selected`；`exclude` 非空时直接返回 `None`（不故障切换）。
+    /// - 自动模式：优先选延迟最低的健康节点（跳过 `exclude` 中刚失败的节点）；
+    ///   没有健康记录时退回 `selected`，再退回第一个节点。
+    pub fn pick_node(&self, exclude: &[&str]) -> Option<NodeConfig> {
+        let runtime = self.runtime();
+        let config = &runtime.config;
+        if config.strategy == Strategy::Auto {
+            if let Some((name, _)) = self.best_healthy_node(&config.nodes, exclude) {
+                if let Some(node) = config.find_node(&name) {
+                    return Some(node.clone());
+                }
+            }
+            let fallback = config
+                .selected_node()
+                .filter(|node| !exclude.contains(&node.name.as_str()))
+                .or_else(|| {
+                    config
+                        .nodes
+                        .iter()
+                        .find(|node| !exclude.contains(&node.name.as_str()))
+                });
+            return fallback.cloned();
+        }
+        if !exclude.is_empty() {
+            return None;
+        }
+        config.selected_node().cloned()
+    }
+
+    /// 记录一次后台测速结果（同时写入历史数据库）。
+    pub fn record_probe_result(&self, node: &str, target: &str, result: &Result<Duration>) {
+        let now_ms = db::now_ms();
+        match result {
+            Ok(elapsed) => {
+                let ms = elapsed.as_secs_f64() * 1000.0;
+                {
+                    let mut health = self.health_lock();
+                    let entry = health.entry(node.to_string()).or_default();
+                    entry.latency_ms = Some(ms);
+                    entry.ok = true;
+                    entry.fail_streak = 0;
+                    entry.last_ok_ms = Some(now_ms);
+                    entry.last_error = None;
+                }
+                if let Some(db) = &self.db {
+                    if let Err(error) = db.record_latency(now_ms, node, target, Some(ms), None) {
+                        br_core::warn!("failed to persist latency sample for {node:?}: {error}");
+                    }
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                {
+                    let mut health = self.health_lock();
+                    let entry = health.entry(node.to_string()).or_default();
+                    entry.ok = false;
+                    entry.fail_streak = entry.fail_streak.saturating_add(1);
+                    entry.last_error = Some(message.clone());
+                }
+                if let Some(db) = &self.db {
+                    if let Err(error) =
+                        db.record_latency(now_ms, node, target, None, Some(&message))
+                    {
+                        br_core::warn!("failed to persist latency sample for {node:?}: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 实际建连失败时更新健康状态。
+    pub fn note_connect_failure(&self, node: &str, error: &str) {
+        let mut health = self.health_lock();
+        let entry = health.entry(node.to_string()).or_default();
+        entry.ok = false;
+        entry.fail_streak = entry.fail_streak.saturating_add(1);
+        entry.last_error = Some(error.to_string());
+    }
+
+    /// 实际建连成功时更新健康状态。
+    pub fn note_connect_success(&self, node: &str) {
+        let mut health = self.health_lock();
+        let entry = health.entry(node.to_string()).or_default();
+        let now_ms = db::now_ms();
+        entry.ok = true;
+        entry.fail_streak = 0;
+        entry.last_error = None;
+        if entry.last_ok_ms.is_none() {
+            entry.last_ok_ms = Some(now_ms);
+        }
+    }
+
+    /// 把后台测速结果写回内存健康表（供测试与状态恢复使用）。
+    pub fn set_health(&self, node: &str, entry: NodeHealth) {
+        self.health_lock().insert(node.to_string(), entry);
+    }
+
+    /// 清理已不存在的节点的健康记录。
+    pub fn retain_health_for(&self, nodes: &[NodeConfig]) {
+        let mut health = self.health_lock();
+        health.retain(|name, _| nodes.iter().any(|node| &node.name == name));
+    }
+
+    // ---- 订阅更新 ----
+
+    /// 拉取订阅并替换节点，同时写回配置文件与本地缓存。
+    ///
+    /// 网络拉取失败时回退到数据库里的最后一次成功缓存，并在返回值里标明 `from_cache`。
+    pub async fn update_subscription(&self) -> Result<SubUpdateInfo> {
+        let runtime = self.runtime();
+        let urls: Vec<String> = {
+            let config = &runtime.config;
+            let mut list = config.subscriptions.clone();
+            if list.is_empty() {
+                if let Some(url) = &config.subscription {
+                    list.push(url.clone());
+                }
+            }
+            list
+        };
+        drop(runtime);
+        if urls.is_empty() {
+            return Err(Error::config("no subscription URL configured"));
+        }
+        let mut all_nodes: Vec<br_core::node::NodeConfig> = Vec::new();
+        let mut sources: HashMap<String, Vec<String>> = HashMap::new();
+        let mut from_cache = false;
+        for url in urls {
+            let body = match self.fetch_subscription_body(&url).await {
+                Ok(body) => body,
+                Err(error) => {
+                    br_core::warn!("subscription fetch failed for {url}: {error}");
+                    match self.cached_subscription_body(&url) {
+                        Some(cached) => {
+                            from_cache = true;
+                            cached
+                        }
+                        None => continue,
+                    }
+                }
+            };
+            let parsed = br_core::config::parse_subscription_detailed(&body)?;
+            for item in &parsed.skipped {
+                br_core::warn!(
+                    "subscription {} skipped {} ({}): {}",
+                    url,
+                    if item.name.is_empty() { "<unnamed>" } else { item.name.as_str() },
+                    item.proxy_type,
+                    item.reason
+                );
+            }
+            let mut names = Vec::new();
+            for mut node in parsed.nodes {
+                // 多来源重名时加序号后缀，保证节点名唯一。
+                let base = node.name.clone();
+                let mut name = base.clone();
+                let mut index = 1usize;
+                while all_nodes.iter().any(|item| item.name == name) {
+                    name = format!("{base} #{index}");
+                    index += 1;
+                }
+                node.name = name.clone();
+                names.push(name);
+                all_nodes.push(node);
+            }
+            br_core::info!("subscription {url} provided {} node(s)", names.len());
+            sources.insert(url, names);
+        }
+        if all_nodes.is_empty() {
+            return Err(Error::config("no subscription produced any usable node"));
+        }
+        let info = self.apply_nodes(all_nodes, sources)?;
+        Ok(SubUpdateInfo {
+            nodes: info.nodes,
+            selected: info.selected,
+            generation: info.generation,
+            from_cache,
+        })
+    }
+
+    /// 拉取订阅内容（成功时写入本地缓存）。
+    async fn fetch_subscription_body(&self, url: &str) -> Result<String> {
+        let response = http_client::get(url, Duration::from_secs(20)).await?;
+        if response.status != 200 {
+            return Err(Error::protocol(format!(
+                "subscription fetch returned HTTP {}",
+                response.status
+            )));
+        }
+        let text = String::from_utf8(response.body)
+            .map_err(|_| Error::protocol("subscription body is not valid UTF-8"))?;
+        if let Some(db) = &self.db {
+            if let Err(error) = db.save_subscription(url, &text, db::now_ms()) {
+                br_core::warn!("failed to cache subscription: {error}");
+            }
+        }
+        Ok(text)
+    }
+
+    /// 读取订阅缓存副本。
+    fn cached_subscription_body(&self, url: &str) -> Option<String> {
+        let db = self.db.as_ref()?;
+        let cache = db.load_subscription(url).ok()??;
+        br_core::warn!(
+            "using cached subscription copy for {url} (updated {})",
+            br_core::log::format_time(cache.updated_ts as u64)
+        );
+        Some(cache.body)
+    }
+
+    /// 用合并后的节点列表替换配置（并记录来源映射）。
+    pub fn apply_nodes(
+        &self,
+        nodes: Vec<br_core::node::NodeConfig>,
+        sources: HashMap<String, Vec<String>>,
+    ) -> Result<ReloadInfo> {
+        let mut guard = match self.runtime.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut config = guard.config.clone();
+        if let Some(selected) = &config.selected {
+            if !nodes.iter().any(|node| &node.name == selected) {
+                config.selected = None;
+            }
+        }
+        let count = nodes.len();
+        config.nodes = nodes;
+        config.validate()?;
+        config.save(&self.config_path)?;
+        let generation = self.next_generation();
+        let router = Router::new(config.rules.clone(), config.default_action);
+        let info = ReloadInfo {
+            generation,
+            nodes: count,
+            rules: config.rules.len(),
+            selected: config.selected.clone(),
+        };
+        *guard = Arc::new(Runtime {
+            config,
+            router,
+            generation,
+        });
+        drop(guard);
+        self.record_subscription_sources(sources);
+        Ok(info)
+    }
+
+    /// 用订阅正文替换节点列表并写回配置文件。
+    pub fn apply_subscription_body(&self, body: &str) -> Result<ReloadInfo> {
+        let mut guard = match self.runtime.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut config = guard.config.clone();
+        let (nodes, skipped) = config.replace_nodes_from_subscription_detailed(body)?;
+        for item in &skipped {
+            br_core::warn!(
+                "subscription skipped {} ({}): {}",
+                if item.name.is_empty() { "<unnamed>" } else { item.name.as_str() },
+                item.proxy_type,
+                item.reason
+            );
+        }
+        config.validate()?;
+        config.save(&self.config_path)?;
+        let generation = self.next_generation();
+        let router = Router::new(config.rules.clone(), config.default_action);
+        let info = ReloadInfo {
+            generation,
+            nodes,
+            rules: config.rules.len(),
+            selected: config.selected.clone(),
+        };
+        *guard = Arc::new(Runtime {
+            config,
+            router,
+            generation,
+        });
+        Ok(info)
+    }
+
+    // ---- 退出 ----
+
+    pub fn request_shutdown(&self) {
+        if !self.shutdown_requested.swap(true, Ordering::SeqCst) {
+            self.shutdown_notify.notify_one();
+        }
+    }
+
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::SeqCst)
+    }
+
+    /// 等待退出信号（`POST /shutdown`）。
+    pub async fn wait_for_shutdown(&self) {
+        loop {
+            if self.is_shutdown_requested() {
+                return;
+            }
+            self.shutdown_notify.notified().await;
+        }
+    }
+}
+
+/// 从配置文件首部的 `# profile: <name>` 注释恢复当前 profile 名。
+///
+/// 文件不存在或没有该注释时返回空字符串（表示默认配置）。
+fn read_profile_marker(config_path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return String::new();
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = trimmed.strip_prefix("# profile:") {
+            return name.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn open_database(config: &Config, config_path: &Path) -> Option<Arc<Db>> {
+    let path = config.resolve_db_path(config_path)?;
+    match Db::open(&path) {
+        Ok(db) => {
+            br_core::info!("history database: {}", path.display());
+            Some(db)
+        }
+        Err(error) => {
+            br_core::error!(
+                "failed to open history database {}, continuing without persistence: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(meta) => Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            },
+            Err(_) => Self {
+                modified: None,
+                len: 0,
+            },
+        }
+    }
+}
+
+/// 每秒检查一次配置文件指纹；发现变化就热重载。
+///
+/// 重载失败时只记录日志并保留旧配置，等下一次文件变化再尝试。
+pub async fn watch_config(state: Arc<AppState>) {
+    let mut last = state.file_stamp();
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let current = state.file_stamp();
+        if current == last {
+            continue;
+        }
+        last = current;
+        match state.reload() {
+            Ok(info) => {
+                let runtime = state.runtime();
+                state.retain_health_for(&runtime.config.nodes);
+                br_core::info!(
+                    "config reloaded (generation {}, {} nodes, {} rules, selected {})",
+                    info.generation,
+                    info.nodes,
+                    info.rules,
+                    info.selected.as_deref().unwrap_or("(none)")
+                );
+            }
+            Err(error) => br_core::error!(
+                "config reload failed, keeping previous config: {error}"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use br_core::router::Action;
+
+    fn temp_path(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("br-state-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join(format!("{name}-{unique}.conf"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("db"));
+        let _ = fs::remove_file(path.with_extension("db-wal"));
+        let _ = fs::remove_file(path.with_extension("db-shm"));
+        path
+    }
+
+    fn state_with_nodes(names: &[&str], strategy: Strategy) -> Arc<AppState> {
+        let path = temp_path("state");
+        let mut config = Config {
+            strategy,
+            rules: Vec::new(),
+            default_action: Action::Direct,
+            ..Config::default()
+        };
+        for (index, name) in names.iter().enumerate() {
+            let node = NodeConfig::parse_uri(&format!(
+                "vless://01020304-0506-0708-090a-0b0c0d0e0f10@127.0.0.1:{}?security=none#{}",
+                20000 + index,
+                name
+            ))
+            .unwrap();
+            config.nodes.push(node);
+        }
+        config.selected = names.first().map(|name| name.to_string());
+        config.save(&path).unwrap();
+        AppState::new(path).unwrap()
+    }
+
+    #[test]
+    fn manual_mode_picks_selected_and_never_fails_over() {
+        let state = state_with_nodes(&["a", "b"], Strategy::Manual);
+        assert_eq!(state.pick_node(&[]).unwrap().name, "a");
+        assert!(state.pick_node(&["a"]).is_none());
+        state.set_health(
+            "b",
+            NodeHealth {
+                latency_ms: Some(1.0),
+                ok: true,
+                ..NodeHealth::default()
+            },
+        );
+        assert_eq!(state.pick_node(&[]).unwrap().name, "a");
+    }
+
+    #[test]
+    fn auto_mode_prefers_lowest_latency_healthy_node_and_skips_failed() {
+        let state = state_with_nodes(&["a", "b", "c"], Strategy::Auto);
+        // 没有健康记录时退回 selected
+        assert_eq!(state.pick_node(&[]).unwrap().name, "a");
+        state.set_health(
+            "a",
+            NodeHealth {
+                latency_ms: Some(80.0),
+                ok: true,
+                ..NodeHealth::default()
+            },
+        );
+        state.set_health(
+            "b",
+            NodeHealth {
+                latency_ms: Some(20.0),
+                ok: true,
+                ..NodeHealth::default()
+            },
+        );
+        state.set_health(
+            "c",
+            NodeHealth {
+                latency_ms: Some(5.0),
+                ok: false,
+                fail_streak: 2,
+                ..NodeHealth::default()
+            },
+        );
+        let runtime = state.runtime();
+        assert_eq!(state.effective_selected_name(&runtime).as_deref(), Some("b"));
+        assert_eq!(state.pick_node(&[]).unwrap().name, "b");
+        assert_eq!(state.pick_node(&["b"]).unwrap().name, "a");
+        // b 与 a 都被排除后只剩（当前不健康的）c，仍作为最后兜底
+        assert_eq!(state.pick_node(&["b", "a"]).unwrap().name, "c");
+        assert!(state.pick_node(&["b", "a", "c"]).is_none());
+
+        state.note_connect_failure("b", "timeout");
+        assert_eq!(state.pick_node(&[]).unwrap().name, "a");
+        state.note_connect_success("b");
+        assert_eq!(state.pick_node(&[]).unwrap().name, "b");
+    }
+
+    #[test]
+    fn probe_results_update_health_and_database() {
+        let state = state_with_nodes(&["a"], Strategy::Manual);
+        assert!(state.db.is_some());
+        state.record_probe_result("a", "example.com:80", &Ok(Duration::from_millis(35)));
+        let health = state.node_health("a");
+        assert!(health.ok);
+        assert_eq!(health.fail_streak, 0);
+        assert!((health.latency_ms.unwrap() - 35.0).abs() < 0.01);
+
+        state.record_probe_result(
+            "a",
+            "example.com:80",
+            &Err(Error::timeout()),
+        );
+        let health = state.node_health("a");
+        assert!(!health.ok);
+        assert_eq!(health.fail_streak, 1);
+        let db = state.db.as_ref().unwrap();
+        let rows = db.query_latency(Some("a"), 0, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].ok);
+        assert!(!rows[1].ok);
+    }
+
+    #[test]
+    fn applying_subscription_body_replaces_nodes_and_preserves_selection() {
+        let state = state_with_nodes(&["a"], Strategy::Manual);
+        let body = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=tls#a\nvless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=tls#b\n";
+        let info = state.apply_subscription_body(body).unwrap();
+        assert_eq!(info.nodes, 2);
+        assert_eq!(info.selected.as_deref(), Some("a"));
+        let runtime = state.runtime();
+        assert_eq!(runtime.config.nodes.len(), 2);
+        let reloaded = Config::load(&state.config_path).unwrap();
+        assert_eq!(reloaded.nodes.len(), 2);
+
+        let info = state
+            .apply_subscription_body(
+                "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=tls#c\n",
+            )
+            .unwrap();
+        assert_eq!(info.selected, None);
+        assert!(state.apply_subscription_body("not a subscription").is_err());
+    }
+
+    #[test]
+    fn shutdown_notification_is_observable() {
+        let state = state_with_nodes(&["a"], Strategy::Manual);
+        assert!(!state.is_shutdown_requested());
+        let clone = state.clone();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(clone.wait_for_shutdown());
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        state.request_shutdown();
+        handle.join().unwrap();
+        assert!(state.is_shutdown_requested());
+        // 退出信号发出后再等待应立即返回
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(state.wait_for_shutdown());
+    }
+}

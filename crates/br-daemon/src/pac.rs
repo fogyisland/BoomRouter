@@ -1,0 +1,246 @@
+//! PAC（Proxy Auto-Config）脚本生成。
+//!
+//! 把配置里的分流规则编译成 `FindProxyForURL` JavaScript：浏览器在 PAC 模式下
+//! 对每个请求先执行这段脚本，命中规则的按规则动作返回，未命中走默认动作。
+//!
+//! 与内核路由的差异（PAC 脚本环境的固有限制，逐条注释在脚本里）：
+//!
+//! - `process:` 规则无法表达（浏览器不提供进程信息）——跳过；
+//! - `port:` 规则需要解析 URL 端口，收益低——跳过；
+//! - IPv6 CIDR 无法用标准 `isInNet`（仅支持 IPv4 点分十进制）——跳过。
+//!
+//! 动作映射：`direct` → `DIRECT`；`proxy` → `PROXY <listen>`；
+//! `block` → `PROXY 127.0.0.1:9`（discard 端口，连接被立即拒绝，等效拦截）。
+
+use br_core::router::{Action, Matcher, Rule};
+
+/// PAC 脚本里表示「拦截」的假代理地址（discard 端口）。
+const BLOCK_PROXY: &str = "PROXY 127.0.0.1:9";
+
+/// 生成 PAC 脚本。
+///
+/// - `bypass`：代理例外列表（归一化条目，见 [`crate::config` 相关函数]）——
+///   命中的目标**始终直连**，优先级高于所有分流规则。裸域名按后缀匹配，
+///   `ip:` 前缀按 IPv4 CIDR 匹配；
+/// - `rules`：按配置顺序参与匹配（首个命中生效）；
+/// - `default_action`：未命中任何规则时的动作；
+/// - `proxy`：代理监听地址（如 `127.0.0.1:10810`）。
+pub fn generate(rules: &[Rule], bypass: &[String], default_action: Action, proxy: &str) -> String {
+    let mut script = String::with_capacity(2048);
+    script.push_str("// BoomingRouter PAC script (auto-generated, do not edit)\n");
+    script.push_str("// Rules come from br.conf 'rule' directives; 'bypass' entries always go DIRECT. port:/process:/IPv6 CIDR rules are skipped (PAC limitations).\n");
+    script.push_str("function FindProxyForURL(url, host) {\n");
+    script.push_str("  host = String(host).toLowerCase();\n");
+    // 例外条目最先输出：用户明确要求不走代理的目标压过一切规则。
+    // `ip:` 条目解析失败时静默跳过（配置端 normalize_bypass 已拦截，防御性处理）。
+    for entry in bypass {
+        if entry.starts_with("ip:") {
+            if let Some((network, mask)) = bypass_cidr_parts(entry) {
+                script.push_str(&format!(
+                    "  if (isInNet(dnsResolve(host), \"{network}\", \"{mask}\")) {{ return DIRECT; }}\n"
+                ));
+            }
+        } else {
+            script.push_str(&format!(
+                "  if (host === \"{entry}\" || dnsDomainIs(host, \".{entry}\")) {{ return DIRECT; }}\n"
+            ));
+        }
+    }
+    for rule in rules {
+        let outcome = action_js(rule.action, proxy);
+        match &rule.matcher {
+            Matcher::DomainFull(domain) => {
+                script.push_str(&format!(
+                    "  if (host === \"{domain}\") {{ return {outcome}; }}\n"
+                ));
+            }
+            Matcher::DomainSuffix(suffix) => {
+                script.push_str(&format!(
+                    "  if (host === \"{suffix}\" || dnsDomainIs(host, \".{suffix}\")) {{ return {outcome}; }}\n"
+                ));
+            }
+            Matcher::DomainKeyword(keyword) => {
+                script.push_str(&format!(
+                    "  if (host.indexOf(\"{keyword}\") !== -1) {{ return {outcome}; }}\n"
+                ));
+            }
+            Matcher::Ip(cidr) => {
+                let address = cidr.network().to_string();
+                if let Some((network, mask)) = ipv4_netmask(&address, cidr.prefix()) {
+                    script.push_str(&format!(
+                        "  if (isInNet(dnsResolve(host), \"{network}\", \"{mask}\")) {{ return {outcome}; }}\n"
+                    ));
+                } else {
+                    script.push_str(&format!(
+                        "  // IPv6 CIDR {address}/{} skipped: PAC isInNet only supports IPv4.\n",
+                        cidr.prefix()
+                    ));
+                }
+            }
+            Matcher::Port { .. } => {
+                script.push_str("  // port: rule skipped: target port is not reliably available in PAC.\n");
+            }
+            Matcher::Process(_) => {
+                script.push_str("  // process: rule skipped: browsers do not expose client process info.\n");
+            }
+        }
+    }
+    script.push_str(&format!(
+        "  return {};\n}}\n",
+        action_js(default_action, proxy)
+    ));
+    script
+}
+
+/// 解析例外条目里的 `ip:<IPv4 CIDR>`，返回 `isInNet` 需要的（网络地址, 子网掩码）。
+///
+/// 非网段条目（域名）返回 `None`。
+fn bypass_cidr_parts(entry: &str) -> Option<(String, String)> {
+    let cidr = entry.strip_prefix("ip:")?;
+    let (network, prefix) = cidr.split_once('/')?;
+    ipv4_netmask(network, prefix.parse::<u8>().ok()?)
+}
+
+/// 把动作渲染成 PAC 返回值。
+fn action_js(action: Action, proxy: &str) -> String {    match action {
+        Action::Direct => "DIRECT".to_string(),
+        Action::Proxy => format!("\"PROXY {proxy}\""),
+        Action::Block => format!("\"{BLOCK_PROXY}\""),
+    }
+}
+
+/// 把 IPv4 网络地址与前缀长度换算成 `isInNet` 需要的（网络地址, 子网掩码）。
+///
+/// 仅接受 IPv4 地址；前缀越界（>32）返回 `None`。
+fn ipv4_netmask(network: &str, prefix: u8) -> Option<(String, String)> {
+    let octets: Vec<u8> = network
+        .split('.')
+        .map(|part| part.parse::<u8>().ok())
+        .collect::<Option<Vec<u8>>>()?;
+    if octets.len() != 4 || prefix > 32 {
+        return None;
+    }
+    let mask_bits = u32::MAX << (32 - prefix as u32);
+    let mask_octets = [
+        ((mask_bits >> 24) & 0xff) as u8,
+        ((mask_bits >> 16) & 0xff) as u8,
+        ((mask_bits >> 8) & 0xff) as u8,
+        (mask_bits & 0xff) as u8,
+    ];
+    let mask = mask_octets
+        .iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(".");
+    Some((network.to_string(), mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造规则的小工具。
+    fn rule(matcher: Matcher, action: Action) -> Rule {
+        Rule::new(matcher, action)
+    }
+
+    #[test]
+    fn domain_rules_translate_in_order() {
+        let rules = vec![
+            rule(
+                Matcher::DomainFull("www.example.com".to_string()),
+                Action::Direct,
+            ),
+            rule(
+                Matcher::DomainSuffix("google.com".to_string()),
+                Action::Proxy,
+            ),
+            rule(
+                Matcher::DomainKeyword("tracker".to_string()),
+                Action::Block,
+            ),
+        ];
+        let script = generate(&rules, &[], Action::Proxy, "127.0.0.1:10810");
+        assert!(script.contains("if (host === \"www.example.com\") { return DIRECT; }"));
+        assert!(script.contains("dnsDomainIs(host, \".google.com\")"));
+        assert!(script.contains("\"PROXY 127.0.0.1:10810\""));
+        assert!(script.contains("host.indexOf(\"tracker\")"));
+        // 默认动作在脚本末尾。
+        assert!(script.contains("  return \"PROXY 127.0.0.1:10810\";\n}"));
+    }
+
+    #[test]
+    fn ipv4_cidr_translates_and_ipv6_is_commented() {
+        let rules = vec![
+            rule(
+                Matcher::parse("ip:10.0.0.0/8").unwrap(),
+                Action::Direct,
+            ),
+            rule(
+                Matcher::parse("ip:fd00::/8").unwrap(),
+                Action::Proxy,
+            ),
+        ];
+        let script = generate(&rules, &[], Action::Direct, "127.0.0.1:10810");
+        assert!(script.contains("isInNet(dnsResolve(host), \"10.0.0.0\", \"255.0.0.0\")"));
+        assert!(script.contains("IPv6 CIDR fd00::/8"));
+    }
+
+    #[test]
+    fn unsupported_matchers_are_commented_out() {
+        let rules = vec![
+            rule(Matcher::parse("process:chrome.exe").unwrap(), Action::Direct),
+            rule(Matcher::parse("port:443").unwrap(), Action::Direct),
+        ];
+        let script = generate(&rules, &[], Action::Proxy, "127.0.0.1:10810");
+        assert!(script.contains("process: rule skipped"));
+        assert!(script.contains("port: rule skipped"));
+        // 跳过的规则不能产生 return。
+        let body = script
+            .lines()
+            .filter(|line| line.trim_start().starts_with("if ("))
+            .count();
+        assert_eq!(body, 0);
+    }
+
+    #[test]
+    fn default_action_maps_all_kinds() {
+        assert_eq!(
+            generate(&[], &[], Action::Direct, "127.0.0.1:10810"),
+            "// BoomingRouter PAC script (auto-generated, do not edit)\n\
+             // Rules come from br.conf 'rule' directives; 'bypass' entries always go DIRECT. port:/process:/IPv6 CIDR rules are skipped (PAC limitations).\n\
+             function FindProxyForURL(url, host) {\n  host = String(host).toLowerCase();\n  return DIRECT;\n}\n"
+        );
+        let blocked = generate(&[], &[], Action::Block, "127.0.0.1:10810");
+        assert!(blocked.contains("return \"PROXY 127.0.0.1:9\";"));
+    }
+
+    #[test]
+    fn bypass_entries_go_direct_before_rules() {
+        let bypass = vec![
+            "bank.example.cn".to_string(),
+            "ip:192.168.0.0/16".to_string(),
+            "ip:300.0.0.0/8".to_string(),
+        ];
+        let rules = vec![rule(Matcher::DomainSuffix("example.cn".into()), Action::Proxy)];
+        let script = generate(&rules, &bypass, Action::Proxy, "127.0.0.1:10810");
+        assert!(script.contains("if (host === \"bank.example.cn\" || dnsDomainIs(host, \".bank.example.cn\")) { return DIRECT; }"));
+        assert!(script.contains("isInNet(dnsResolve(host), \"192.168.0.0\", \"255.255.0.0\")"));
+        // 例外先于分流规则出现（顺序优先级）。
+        let bypass_pos = script.find("bank.example.cn").unwrap();
+        let rule_pos = script.find("dnsDomainIs(host, \".example.cn\")").unwrap();
+        assert!(bypass_pos < rule_pos);
+        // 非法网段条目被静默跳过（不产出 isInNet，也不误当域名）。
+        assert!(!script.contains("300.0.0.0"));
+    }
+
+    #[test]
+    fn netmask_helpers_reject_bad_input() {
+        assert_eq!(
+            ipv4_netmask("192.168.1.0", 24),
+            Some(("192.168.1.0".to_string(), "255.255.255.0".to_string()))
+        );
+        assert_eq!(ipv4_netmask("fd00::", 8), None);
+        assert_eq!(ipv4_netmask("10.0.0.0", 33), None);
+    }
+}

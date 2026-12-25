@@ -1,0 +1,437 @@
+//! 环形缓冲日志。
+//!
+//! 条数与字节数双上限，满了丢最旧记录；不落盘、不无限增长。
+//! 这是"用得越久越卡"最常见的来源之一，所以这里把上限做死在结构里。
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl Level {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Level::Error => "ERROR",
+            Level::Warn => "WARN",
+            Level::Info => "INFO",
+            Level::Debug => "DEBUG",
+            Level::Trace => "TRACE",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Level> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "error" => Some(Level::Error),
+            "warn" | "warning" => Some(Level::Warn),
+            "info" => Some(Level::Info),
+            "debug" => Some(Level::Debug),
+            "trace" => Some(Level::Trace),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Record {
+    /// 单调递增序号，用于增量拉取
+    pub seq: u64,
+    /// Unix 毫秒时间戳
+    pub time_ms: u64,
+    pub level: Level,
+    pub target: &'static str,
+    pub message: String,
+}
+
+struct Inner {
+    records: VecDeque<Record>,
+    bytes: usize,
+    next_seq: u64,
+}
+
+pub struct RingLog {
+    capacity: usize,
+    max_bytes: usize,
+    min_level: AtomicUsize,
+    inner: Mutex<Inner>,
+}
+
+impl RingLog {
+    pub fn new(capacity: usize, max_bytes: usize, min_level: Level) -> Self {
+        let capacity = capacity.max(1);
+        let max_bytes = max_bytes.max(1024);
+        Self {
+            capacity,
+            max_bytes,
+            min_level: AtomicUsize::new(min_level as usize),
+            inner: Mutex::new(Inner {
+                records: VecDeque::with_capacity(capacity.min(4096)),
+                bytes: 0,
+                next_seq: 1,
+            }),
+        }
+    }
+
+    pub fn set_min_level(&self, level: Level) {
+        self.min_level.store(level as usize, Ordering::Relaxed);
+    }
+
+    pub fn min_level(&self) -> Level {
+        match self.min_level.load(Ordering::Relaxed) {
+            0 => Level::Error,
+            1 => Level::Warn,
+            2 => Level::Info,
+            3 => Level::Debug,
+            _ => Level::Trace,
+        }
+    }
+
+    pub fn push(&self, level: Level, target: &'static str, message: String) {
+        if level > self.min_level() {
+            return;
+        }
+        let now_ms = unix_millis();
+        let mut guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let seq = guard.next_seq;
+        guard.next_seq += 1;
+        guard.bytes += message.len();
+        guard.records.push_back(Record {
+            seq,
+            time_ms: now_ms,
+            level,
+            target,
+            message,
+        });
+        while guard.records.len() > self.capacity || guard.bytes > self.max_bytes {
+            match guard.records.pop_front() {
+                Some(old) => guard.bytes -= old.message.len(),
+                None => break,
+            }
+        }
+    }
+
+    /// 返回序号大于 `since_seq` 的记录，最多 `limit` 条，按序号升序。
+    /// 记录过多时保留最新的 `limit` 条。
+    pub fn snapshot(&self, since_seq: u64, limit: usize) -> Vec<Record> {
+        let guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if limit == 0 {
+            return Vec::new();
+        }
+        // 序号单调递增：从尾部往前取满 limit 条即可，避免把整个环都克隆一遍。
+        let mut out: Vec<Record> = Vec::with_capacity(limit.min(guard.records.len()));
+        for record in guard.records.iter().rev() {
+            if record.seq <= since_seq || out.len() >= limit {
+                break;
+            }
+            out.push(record.clone());
+        }
+        out.reverse();
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        match self.inner.lock() {
+            Ok(guard) => guard.records.len(),
+            Err(poisoned) => poisoned.into_inner().records.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&self) {
+        let mut guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.records.clear();
+        guard.bytes = 0;
+    }
+}
+
+pub struct LogConfig {
+    pub capacity: usize,
+    pub max_bytes: usize,
+    pub min_level: Level,
+    pub to_stderr: bool,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            capacity: 2000,
+            max_bytes: 2 * 1024 * 1024,
+            min_level: Level::Info,
+            to_stderr: false,
+        }
+    }
+}
+
+pub struct Hub {
+    ring: RingLog,
+    to_stderr: AtomicBool,
+    capture: AtomicBool,
+    pending: Mutex<VecDeque<CapturedLog>>,
+}
+
+/// 待落库的日志记录（由后台任务批量写入数据库）。
+#[derive(Debug, Clone)]
+pub struct CapturedLog {
+    pub time_ms: i64,
+    pub level: Level,
+    pub target: String,
+    pub message: String,
+}
+
+/// 待落库缓冲上限：数据库长时间不可用时丢弃最旧记录，避免内存无限增长。
+const MAX_PENDING_LOGS: usize = 20_000;
+
+static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
+
+/// 初始化全局日志。重复调用返回已存在的实例，不会重建。
+pub fn init(config: LogConfig) -> Arc<Hub> {
+    HUB.get_or_init(|| {
+        Arc::new(Hub {
+            ring: RingLog::new(config.capacity, config.max_bytes, config.min_level),
+            to_stderr: AtomicBool::new(config.to_stderr),
+            capture: AtomicBool::new(false),
+            pending: Mutex::new(VecDeque::new()),
+        })
+    })
+    .clone()
+}
+
+/// 获取全局日志；未初始化时返回 `None`。
+pub fn hub() -> Option<&'static Arc<Hub>> {
+    HUB.get()
+}
+
+impl Hub {
+    pub fn ring(&self) -> &RingLog {
+        &self.ring
+    }
+
+    pub fn set_stderr(&self, enabled: bool) {
+        self.to_stderr.store(enabled, Ordering::Relaxed);
+    }
+
+    /// 开启/关闭日志落库捕获。
+    pub fn set_capture(&self, enabled: bool) {
+        self.capture.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            let mut pending = match self.pending.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            pending.clear();
+        }
+    }
+
+    /// 取出最多 `max` 条待落库记录（按时间先后）。
+    pub fn drain_captured(&self, max: usize) -> Vec<CapturedLog> {
+        let mut pending = match self.pending.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let take = pending.len().min(max);
+        pending.drain(..take).collect()
+    }
+
+    /// 当前待落库条数。
+    pub fn pending_captured(&self) -> usize {
+        let pending = match self.pending.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        pending.len()
+    }
+
+    fn capture_record(&self, level: Level, target: &'static str, message: &str) {
+        if !self.capture.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut pending = match self.pending.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if pending.len() >= MAX_PENDING_LOGS {
+            pending.pop_front();
+        }
+        pending.push_back(CapturedLog {
+            time_ms: unix_millis() as i64,
+            level,
+            target: target.to_string(),
+            message: message.to_string(),
+        });
+    }
+}
+
+/// 写入一条日志；全局日志未初始化时静默丢弃。
+pub fn emit(level: Level, target: &'static str, args: fmt::Arguments<'_>) {
+    let Some(hub) = HUB.get() else {
+        return;
+    };
+    if level > hub.ring.min_level() {
+        return;
+    }
+    let message = fmt::format(args);
+    if hub.to_stderr.load(Ordering::Relaxed) {
+        eprintln!(
+            "{} {:<5} {} {}",
+            format_time(unix_millis()),
+            level.as_str(),
+            target,
+            message
+        );
+    }
+    hub.capture_record(level, target, &message);
+    hub.ring.push(level, target, message);
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 把 Unix 毫秒格式化为 `YYYY-MM-DD HH:MM:SS.mmm`（UTC）。
+pub fn format_time(time_ms: u64) -> String {
+    let secs = (time_ms / 1000) as i64;
+    let millis = time_ms % 1000;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        year,
+        month,
+        day,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+        millis
+    )
+}
+
+/// Howard Hinnant 的 days -> 年月日 算法（格里高利历）。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[macro_export]
+macro_rules! log_at {
+    ($level:expr, $($arg:tt)*) => {
+        $crate::log::emit($level, module_path!(), format_args!($($arg)*))
+    };
+}
+
+#[macro_export]
+macro_rules! error {
+    ($($arg:tt)*) => { $crate::log_at!($crate::log::Level::Error, $($arg)*) };
+}
+
+#[macro_export]
+macro_rules! warn {
+    ($($arg:tt)*) => { $crate::log_at!($crate::log::Level::Warn, $($arg)*) };
+}
+
+#[macro_export]
+macro_rules! info {
+    ($($arg:tt)*) => { $crate::log_at!($crate::log::Level::Info, $($arg)*) };
+}
+
+#[macro_export]
+macro_rules! debug {
+    ($($arg:tt)*) => { $crate::log_at!($crate::log::Level::Debug, $($arg)*) };
+}
+
+#[macro_export]
+macro_rules! trace {
+    ($($arg:tt)*) => { $crate::log_at!($crate::log::Level::Trace, $($arg)*) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_evicts_by_count() {
+        let log = RingLog::new(3, 1024 * 1024, Level::Trace);
+        for index in 0..5 {
+            log.push(Level::Info, "test", format!("message {index}"));
+        }
+        let records = log.snapshot(0, 100);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].message, "message 2");
+        assert_eq!(records[2].message, "message 4");
+        assert!(records[0].seq < records[1].seq && records[1].seq < records[2].seq);
+    }
+
+    #[test]
+    fn ring_evicts_by_bytes() {
+        let log = RingLog::new(1000, 2048, Level::Trace);
+        for index in 0..100 {
+            log.push(Level::Info, "test", "x".repeat(200) + &index.to_string());
+        }
+        assert!(log.len() < 1000);
+        let total: usize = log.snapshot(0, 1000).iter().map(|r| r.message.len()).sum();
+        assert!(total <= 2048);
+    }
+
+    #[test]
+    fn level_filter_applies() {
+        let log = RingLog::new(10, 1024 * 1024, Level::Warn);
+        log.push(Level::Info, "test", "dropped".to_string());
+        log.push(Level::Error, "test", "kept".to_string());
+        let records = log.snapshot(0, 10);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].message, "kept");
+    }
+
+    #[test]
+    fn snapshot_respects_since_and_limit() {
+        let log = RingLog::new(100, 1024 * 1024, Level::Trace);
+        for index in 0..10 {
+            log.push(Level::Info, "test", format!("m{index}"));
+        }
+        let first = log.snapshot(0, 4);
+        assert_eq!(first.len(), 4);
+        assert_eq!(first[3].message, "m9");
+        let since = log.snapshot(first[3].seq, 100);
+        assert!(since.is_empty());
+        let middle = log.snapshot(3, 100);
+        assert_eq!(middle[0].message, "m3");
+    }
+
+    #[test]
+    fn time_format_is_stable() {
+        assert_eq!(format_time(0), "1970-01-01 00:00:00.000");
+        assert_eq!(format_time(1_700_000_000_123), "2023-11-14 22:13:20.123");
+    }
+}

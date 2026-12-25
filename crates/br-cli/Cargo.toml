@@ -1,0 +1,19 @@
+[package]
+name = "br-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "BoomingRouter 命令行工具：配置管理、订阅更新、延迟测速与控制接口查询"
+
+[[bin]]
+name = "br-cli"
+path = "src/main.rs"
+
+[dependencies]
+br-core = { path = "../br-core" }
+br-daemon = { path = "../br-daemon" }
+tokio = { workspace = true, features = ["rt-multi-thread", "rt", "net", "io-util", "time", "sync", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

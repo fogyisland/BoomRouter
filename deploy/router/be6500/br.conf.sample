@@ -1,0 +1,27 @@
+# BoomingRouter 路由器示例配置（小米 BE6500 / MiWiFi）
+# 安装脚本会自动生成带随机 api_token 的 /data/boomingrouter/br.conf，此文件仅作参考。
+
+# 本地混合代理（SOCKS5 + HTTP），0.0.0.0 表示允许局域网设备连接
+listen 0.0.0.0:10808
+# 控制接口与 Web 面板；务必配置 api_token，否则局域网内任何人都能修改配置
+api 0.0.0.0:9090
+api_token 请替换为随机字符串
+default proxy
+strategy manual
+history_days 7
+probe_target www.gstatic.com:80
+probe_interval 60
+probe_timeout 8
+
+# TUN 透明代理：设备不支持 /dev/net/tun 时守护进程会打印警告并自动跳过
+tun on
+
+# 订阅（可选，每 3600 秒自动更新一次）
+# subscription https://example.com/sub
+# sub_interval 3600
+
+# 节点示例：把链接里的参数换成自己的
+# node vless://uuid@host:443?encryption=none&security=tls&sni=example.com&type=tcp#示例节点
+
+# 分流规则示例
+# rule domain:example.com direct

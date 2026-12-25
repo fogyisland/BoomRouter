@@ -1,0 +1,1527 @@
+//! 节点配置、节点链接解析与配置文件读写。
+//!
+//! 节点模型（协议、凭据、传输层、安全层）与链接解析位于 [`crate::node`]；
+//! 本模块负责配置文件（行式指令）、分流规则与节点集合。
+//!
+//! 配置文件为纯文本、每行一条指令，便于人工编辑：
+//!
+//! ```text
+//! listen 127.0.0.1:10808
+//! api 127.0.0.1:9090
+//! selected 香港-01
+//! subscription https://example.com/sub
+//! default proxy
+//! node vless://uuid@host:443?encryption=none&security=tls&sni=example.com#香港-01
+//! rule domain:cn direct
+//! ```
+
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use base64::Engine;
+
+use crate::error::{Error, Result};
+
+use crate::router::{Action, Rule};
+
+// 节点模型与 URI 工具已拆分到 `node` 模块，这里保留兼容导出。
+pub use crate::node::uri::{parse_host_port, percent_decode, percent_encode, preview};
+pub use crate::node::{NodeConfig, Params, ProtocolAuth, ProtocolKind, Security, Transport};
+
+
+
+
+fn parse_u64_directive(value: &str, name: &str, min: u64, max: u64) -> Result<u64> {
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| Error::config(format!("invalid {name} {value:?}: expected integer")))?;
+    if parsed < min || parsed > max {
+        return Err(Error::config(format!(
+            "invalid {name} {parsed}: expected {min}..={max}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// 归一化代理例外条目。
+///
+/// - 裸域名（`example.com`）→ 按后缀匹配，保留小写原样；
+/// - `domain:example.com` → 去掉 `domain:` 前缀按后缀匹配；
+/// - `ip:10.0.0.0/8` → CIDR 网段（校验格式）；
+/// - 其余（带路径、空格、协议前缀等）→ 拒绝。
+pub fn normalize_bypass(value: &str) -> Result<String> {
+    let entry = value.trim().to_ascii_lowercase();
+    if entry.is_empty() {
+        return Err(Error::config("bypass entry must not be empty"));
+    }
+    if entry.chars().any(|ch| ch.is_whitespace()) {
+        return Err(Error::config(format!(
+            "bypass entry {value:?} must not contain whitespace"
+        )));
+    }
+    if let Some(cidr) = entry.strip_prefix("ip:") {
+        if crate::router::Matcher::parse(&format!("ip:{cidr}")).is_err() {
+            return Err(Error::config(format!(
+                "bypass entry {value:?} is not a valid IPv4 CIDR"
+            )));
+        }
+        return Ok(entry);
+    }
+    let domain = entry.strip_prefix("domain:").unwrap_or(&entry);
+    let domain = domain
+        .strip_prefix('.')
+        .unwrap_or(domain)
+        .trim_start_matches("www.");
+    if domain.is_empty() || !domain.contains('.') {
+        return Err(Error::config(format!(
+            "bypass entry {value:?} is not a valid domain (expected like example.com)"
+        )));
+    }
+    Ok(domain.to_string())
+}
+
+fn validate_pool_url(url: &str) -> Result<()> {
+    if url.chars().any(char::is_whitespace) {
+        return Err(Error::config("pool_url must not contain whitespace"));
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Ok(())
+    } else {
+        Err(Error::config(format!(
+            "pool_url {url:?} must start with http:// or https://"
+        )))
+    }
+}
+
+
+
+/// 节点选择策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    /// 使用配置中 `selected` 指定的节点
+    Manual,
+    /// 后台定期测速，自动选择延迟最低的可用节点，并在失败时切换
+    Auto,
+}
+
+impl Strategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Strategy::Manual => "manual",
+            Strategy::Auto => "auto",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "manual" | "fixed" => Ok(Strategy::Manual),
+            "auto" | "latency" => Ok(Strategy::Auto),
+            other => Err(Error::config(format!(
+                "unknown strategy {other:?} (expected manual|auto)"
+            ))),
+        }
+    }
+}
+
+/// 全局配置。
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// 本地 SOCKS5 / HTTP 混合入站监听地址
+    pub listen: String,
+    /// 本地控制接口监听地址
+    pub api: String,
+    /// 当前选中节点名
+    pub selected: Option<String>,
+    /// 订阅地址（第一条，兼容旧配置与命令行工具）
+    pub subscription: Option<String>,
+    /// 全部订阅地址（可来自多个来源，按顺序合并节点）
+    pub subscriptions: Vec<String>,
+    /// 节点列表
+    pub nodes: Vec<NodeConfig>,
+    /// 分流规则（顺序匹配）
+    pub rules: Vec<Rule>,
+    /// 代理例外（不走代理的目标：裸域名按后缀匹配，`ip:` 前缀为 CIDR）
+    pub bypass: Vec<String>,
+    /// 未命中任何规则时的动作
+    pub default_action: Action,
+    /// 控制接口访问令牌（为空表示不校验，仅接受回环连接）
+    pub api_token: Option<String>,
+    /// 是否启用本地历史数据库（默认启用）
+    pub db_enabled: bool,
+    /// 历史数据库路径（为空表示与配置文件同目录的 `<配置名>.db`）
+    pub db_path: Option<String>,
+    /// 历史数据保留天数（0 表示不自动清理）
+    pub history_days: u32,
+    /// 节点选择策略
+    pub strategy: Strategy,
+    /// 自动测速目标 `host:port`
+    pub probe_target: String,
+    /// 自动测速间隔秒数（0 表示关闭后台测速）
+    pub probe_interval: u64,
+    /// 单次测速超时秒数
+    pub probe_timeout: u64,
+    /// 订阅自动更新间隔秒数（0 表示只手动更新）
+    pub sub_interval: u64,
+    /// 是否显示系统托盘图标
+    pub tray: bool,
+    /// 是否启用 TUN 透明代理
+    pub tun: bool,
+    /// TUN 适配器名称
+    pub tun_adapter: String,
+    /// 是否允许作为跳板节点注册到云端节点池（默认关闭）
+    pub pool_enabled: bool,
+    /// 节点池 API 根地址（如 `https://pool.example.com`）
+    pub pool_url: Option<String>,
+    /// 节点池设备令牌（注册接口使用，需妥善保管）
+    pub pool_token: Option<String>,
+    /// 节点池中展示的名称（为空时由调用方取主机名）
+    pub pool_name: Option<String>,
+    /// 节点池 agent 稳定标识（为空时由调用方生成并回写）
+    pub pool_agent_id: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:10808".to_string(),
+            api: "127.0.0.1:9090".to_string(),
+            selected: None,
+            subscription: None,
+            subscriptions: Vec::new(),
+            nodes: Vec::new(),
+            rules: Vec::new(),
+            bypass: Vec::new(),
+            default_action: Action::Proxy,
+            api_token: None,
+            db_enabled: true,
+            db_path: None,
+            history_days: 7,
+            strategy: Strategy::Manual,
+            probe_target: "www.gstatic.com:80".to_string(),
+            probe_interval: 60,
+            probe_timeout: 8,
+            sub_interval: 0,
+            tray: false,
+            tun: false,
+            tun_adapter: "BoomingRouter".to_string(),
+            pool_enabled: false,
+            pool_url: None,
+            pool_token: None,
+            pool_name: None,
+            pool_agent_id: None,
+        }
+    }
+}
+
+impl Config {
+    /// 从文件加载；文件不存在时返回默认配置。
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text).map_err(|e| e.context(&format!("config {}", path.display()))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(Error::Io(std::io::Error::new(
+                error.kind(),
+                format!("read config {}: {error}", path.display()),
+            ))),
+        }
+    }
+
+    /// 从文件加载；文件不存在时报错。
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path).map_err(|error| {
+            Error::Io(std::io::Error::new(
+                error.kind(),
+                format!("read config {}: {error}", path.display()),
+            ))
+        })?;
+        Self::parse(&text).map_err(|e| e.context(&format!("config {}", path.display())))
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut config = Config::default();
+        // 兼容带 UTF-8 BOM 的配置文件（部分 Windows 编辑器会写入 BOM）。
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for (index, raw_line) in text.lines().enumerate() {
+            let line_number = index + 1;
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line
+                .split_once(char::is_whitespace)
+                .map(|(key, value)| (key.to_ascii_lowercase(), value.trim()))
+                .ok_or_else(|| {
+                    Error::config(format!("line {line_number}: expected 'key value'"))
+                })?;
+            let wrap = |error: Error| error.context(&format!("line {line_number}"));
+            match key.as_str() {
+                "listen" => config.listen = value.to_string(),
+                "api" => config.api = value.to_string(),
+                "selected" => {
+                    config.selected = if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.to_string())
+                    }
+                }
+                "subscription" => {
+                    let url = non_empty(value);
+                    if let Some(url) = &url {
+                        if !config.subscriptions.iter().any(|item| item == url) {
+                            config.subscriptions.push(url.clone());
+                        }
+                    }
+                    config.subscription = url;
+                }
+                "default" => config.default_action = Action::parse(value).map_err(wrap)?,
+                "api_token" => {
+                    config.api_token = if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.to_string())
+                    }
+                }
+                "db" => {
+                    let lower = value.to_ascii_lowercase();
+                    if lower == "off" || lower == "none" || lower == "disabled" {
+                        config.db_enabled = false;
+                        config.db_path = None;
+                    } else if lower == "default" || lower == "on" || value.is_empty() {
+                        config.db_enabled = true;
+                        config.db_path = None;
+                    } else {
+                        config.db_enabled = true;
+                        config.db_path = Some(value.to_string());
+                    }
+                }
+                "history_days" => {
+                    let days: u32 = value.parse().map_err(|_| {
+                        Error::config(format!(
+                            "line {line_number}: invalid history_days {value:?} (expected 0-3650)"
+                        ))
+                    })?;
+                    if days > 3650 {
+                        return Err(Error::config(format!(
+                            "line {line_number}: history_days {days} is too large (max 3650)"
+                        )));
+                    }
+                    config.history_days = days;
+                }
+                "strategy" => config.strategy = Strategy::parse(value).map_err(wrap)?,
+                "probe_target" => {
+                    parse_host_port(value).map_err(wrap)?;
+                    config.probe_target = value.to_string();
+                }
+                "probe_interval" => {
+                    config.probe_interval = parse_u64_directive(value, "probe_interval", 0, 86_400)
+                        .map_err(wrap)?;
+                }
+                "probe_timeout" => {
+                    config.probe_timeout = parse_u64_directive(value, "probe_timeout", 1, 60)
+                        .map_err(wrap)?;
+                }
+                "sub_interval" => {
+                    config.sub_interval = parse_u64_directive(value, "sub_interval", 0, 30 * 86_400)
+                        .map_err(wrap)?;
+                }
+                "tray" => {
+                    config.tray = matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "on" | "true" | "yes"
+                    );
+                }
+                "tun" => {
+                    let text = value.trim();
+                    if text.eq_ignore_ascii_case("off")
+                        || text.eq_ignore_ascii_case("0")
+                        || text.eq_ignore_ascii_case("false")
+                        || text.eq_ignore_ascii_case("no")
+                    {
+                        config.tun = false;
+                    } else if text.eq_ignore_ascii_case("on")
+                        || text.eq_ignore_ascii_case("1")
+                        || text.eq_ignore_ascii_case("true")
+                        || text.eq_ignore_ascii_case("yes")
+                    {
+                        config.tun = true;
+                    } else if !text.is_empty() {
+                        // `tun <适配器名>`：启用并指定适配器名称。
+                        config.tun = true;
+                        config.tun_adapter = text.to_string();
+                    }
+                }
+                "node" => {
+                    let node = NodeConfig::parse_uri(value).map_err(wrap)?;
+                    if config.nodes.iter().any(|existing| existing.name == node.name) {
+                        return Err(Error::config(format!(
+                            "line {line_number}: duplicate node name {:?}",
+                            node.name
+                        )));
+                    }
+                    config.nodes.push(node);
+                }
+                "pool" => {
+                    config.pool_enabled = match value.trim().to_ascii_lowercase().as_str() {
+                        "1" | "on" | "true" | "yes" => true,
+                        "0" | "off" | "false" | "no" => false,
+                        other => {
+                            return Err(Error::config(format!(
+                                "line {line_number}: invalid pool switch {other:?} (expected on|off)"
+                            )))
+                        }
+                    };
+                }
+                "pool_url" => config.pool_url = non_empty(value),
+                "pool_token" => config.pool_token = non_empty(value),
+                "pool_name" => config.pool_name = non_empty(value),
+                "pool_agent_id" => config.pool_agent_id = non_empty(value),
+                "rule" => {
+                    config.rules.push(Rule::parse(value).map_err(wrap)?);
+                }
+                "bypass" => {
+                    let entry = normalize_bypass(value).map_err(wrap)?;
+                    if !config.bypass.contains(&entry) {
+                        config.bypass.push(entry);
+                    }
+                }
+                other => {
+                    return Err(Error::config(format!(
+                        "line {line_number}: unknown directive {other:?}"
+                    )))
+                }
+            }
+        }
+        config.validate().map_err(|e| e.context("config"))?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for node in &self.nodes {
+            node.validate()?;
+        }
+        if let Some(selected) = &self.selected {
+            if !self.nodes.iter().any(|node| &node.name == selected) {
+                return Err(Error::config(format!(
+                    "selected node {selected:?} does not exist"
+                )));
+            }
+        }
+        if let Some(token) = &self.api_token {
+            if token.chars().any(|ch| ch.is_whitespace()) {
+                return Err(Error::config(
+                    "api_token must not contain whitespace",
+                ));
+            }
+        }
+        if self.probe_interval > 0 {
+            parse_host_port(&self.probe_target)
+                .map_err(|error| error.context("probe_target"))?;
+        }
+        if let Some(url) = &self.pool_url {
+            validate_pool_url(url)?;
+        }
+        if let Some(token) = &self.pool_token {
+            if token.chars().any(char::is_whitespace) {
+                return Err(Error::config("pool_token must not contain whitespace"));
+            }
+        }
+        if self.pool_enabled {
+            if self.pool_url.is_none() {
+                return Err(Error::config(
+                    "pool is enabled but pool_url is not set",
+                ));
+            }
+            if self.pool_token.is_none() {
+                return Err(Error::config(
+                    "pool is enabled but pool_token is not set",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 解析历史数据库文件路径；`None` 表示数据库被关闭。
+    pub fn resolve_db_path(&self, config_path: &Path) -> Option<std::path::PathBuf> {
+        if !self.db_enabled {
+            return None;
+        }
+        if let Some(path) = &self.db_path {
+            let candidate = std::path::PathBuf::from(path);
+            if candidate.is_absolute() {
+                return Some(candidate);
+            }
+            return Some(
+                config_path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(candidate),
+            );
+        }
+        let mut db_path = config_path.to_path_buf();
+        db_path.set_extension("db");
+        Some(db_path)
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# BoomingRouter 配置文件\n");
+        out.push_str(&format!("listen {}\n", self.listen));
+        out.push_str(&format!("api {}\n", self.api));
+        out.push_str(&format!("default {}\n", self.default_action));
+        if let Some(token) = &self.api_token {
+            out.push_str(&format!("api_token {token}\n"));
+        }
+        if !self.db_enabled {
+            out.push_str("db off\n");
+        } else if let Some(path) = &self.db_path {
+            out.push_str(&format!("db {path}\n"));
+        }
+        if self.history_days != 7 {
+            out.push_str(&format!("history_days {}\n", self.history_days));
+        }
+        if self.strategy != Strategy::Manual {
+            out.push_str(&format!("strategy {}\n", self.strategy.as_str()));
+        }
+        if self.probe_interval > 0 {
+            out.push_str(&format!("probe_interval {}\n", self.probe_interval));
+        }
+        if self.probe_target != "www.gstatic.com:80" {
+            out.push_str(&format!("probe_target {}\n", self.probe_target));
+        }
+        if self.probe_timeout != 8 {
+            out.push_str(&format!("probe_timeout {}\n", self.probe_timeout));
+        }
+        if self.sub_interval > 0 {
+            out.push_str(&format!("sub_interval {}\n", self.sub_interval));
+        }
+        if self.tray {
+            out.push_str("tray on\n");
+        }
+        if self.tun {
+            if self.tun_adapter == "BoomingRouter" {
+                out.push_str("tun on\n");
+            } else {
+                out.push_str(&format!("tun {}\n", self.tun_adapter));
+            }
+        }
+        if self.pool_enabled {
+            out.push_str("pool on\n");
+        }
+        if let Some(url) = &self.pool_url {
+            out.push_str(&format!("pool_url {url}\n"));
+        }
+        if let Some(token) = &self.pool_token {
+            out.push_str(&format!("pool_token {token}\n"));
+        }
+        if let Some(name) = &self.pool_name {
+            out.push_str(&format!("pool_name {name}\n"));
+        }
+        if let Some(agent_id) = &self.pool_agent_id {
+            out.push_str(&format!("pool_agent_id {agent_id}\n"));
+        }
+        if let Some(subscription) = &self.subscription {
+            out.push_str(&format!("subscription {subscription}\n"));
+        }
+        // 其余订阅来源逐条写出（解析时按顺序收集）。
+        for url in self.subscriptions.iter().skip(1) {
+            out.push_str(&format!("subscription {url}\n"));
+        }
+        if let Some(selected) = &self.selected {
+            out.push_str(&format!("selected {selected}\n"));
+        }
+        for node in &self.nodes {
+            out.push_str(&format!("node {}\n", node.to_uri()));
+        }
+        for rule in &self.rules {
+            out.push_str(&format!("rule {rule}\n"));
+        }
+        for entry in &self.bypass {
+            out.push_str(&format!("bypass {entry}\n"));
+        }
+        out
+    }
+
+    /// 原子写入：先写临时文件再改名，避免半截配置。
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    Error::Io(std::io::Error::new(
+                        error.kind(),
+                        format!("create config dir {}: {error}", parent.display()),
+                    ))
+                })?;
+            }
+        }
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, self.to_text()).map_err(|error| {
+            Error::Io(std::io::Error::new(
+                error.kind(),
+                format!("write config {}: {error}", temp.display()),
+            ))
+        })?;
+        fs::rename(&temp, path).map_err(|error| {
+            Error::Io(std::io::Error::new(
+                error.kind(),
+                format!("replace config {}: {error}", path.display()),
+            ))
+        })?;
+        Ok(())
+    }
+
+    pub fn find_node(&self, name: &str) -> Option<&NodeConfig> {
+        self.nodes.iter().find(|node| node.name == name)
+    }
+
+    pub fn selected_node(&self) -> Option<&NodeConfig> {
+        self.selected
+            .as_deref()
+            .and_then(|name| self.find_node(name))
+    }
+
+    /// 用订阅内容替换节点列表：保留同名节点的选中状态。
+    pub fn replace_nodes_from_subscription(&mut self, body: &str) -> Result<usize> {
+        self.replace_nodes_from_subscription_detailed(body)
+            .map(|(count, _skipped)| count)
+    }
+
+    /// 用订阅内容替换节点列表（完整版）：额外返回被跳过的条目，
+    /// 供调用方写日志或向用户展示「哪些节点因协议不支持被忽略」。
+    pub fn replace_nodes_from_subscription_detailed(
+        &mut self,
+        body: &str,
+    ) -> Result<(usize, Vec<SkippedProxy>)> {
+        let parsed = parse_subscription_detailed(body)?;
+        if let Some(selected) = &self.selected {
+            if !parsed.nodes.iter().any(|node| &node.name == selected) {
+                self.selected = None;
+            }
+        }
+        let count = parsed.nodes.len();
+        self.nodes = parsed.nodes;
+        Ok((count, parsed.skipped))
+    }
+}
+
+/// 订阅解析结果：成功落地的节点与被跳过的条目。
+#[derive(Debug, Clone)]
+pub struct SubscriptionParse {
+    /// 成功解析出的节点。
+    pub nodes: Vec<NodeConfig>,
+    /// 因协议不支持或字段缺失而跳过的条目（Clash YAML 订阅使用）。
+    pub skipped: Vec<SkippedProxy>,
+}
+
+/// 被跳过的订阅条目。
+#[derive(Debug, Clone)]
+pub struct SkippedProxy {
+    /// 条目名（缺失时为空串）。
+    pub name: String,
+    /// 条目协议类型（如 `anytls`）。
+    pub proxy_type: String,
+    /// 跳过原因。
+    pub reason: String,
+}
+
+/// 解析订阅内容：支持明文链接列表，也支持整段 base64 编码的列表。
+pub fn parse_subscription(body: &str) -> Result<Vec<NodeConfig>> {
+    Ok(parse_subscription_detailed(body)?.nodes)
+}
+
+/// 解析订阅内容（完整版）：额外返回被跳过的条目。
+///
+/// 识别两种格式：
+///
+/// - **Clash / Clash Meta YAML**：以顶层 `proxies:` 段为特征，逐条转换
+///   `proxies` 列表；不支持的协议（如 anytls）进入 `skipped`，不会让整份订阅失败。
+/// - **链接列表**：明文或整段 base64 编码，每行一条 `vless://` 等链接。
+pub fn parse_subscription_detailed(body: &str) -> Result<SubscriptionParse> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(Error::config("subscription is empty"));
+    }
+    if trimmed.lines().any(|line| line.trim() == "proxies:") {
+        return parse_clash_subscription(trimmed);
+    }
+    let text = if trimmed.contains("vless://") || trimmed.contains("VLESS://") {
+        trimmed.to_string()
+    } else {
+        match decode_subscription_base64(trimmed) {
+            Some(decoded) if decoded.contains("vless://") || decoded.contains("VLESS://") => decoded,
+            _ => {
+                return Err(Error::config(
+                    "subscription does not contain any vless:// link",
+                ))
+            }
+        }
+    };
+
+    let mut nodes: Vec<NodeConfig> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let node = NodeConfig::parse_uri(line)
+            .map_err(|e| e.context(&format!("subscription line {:?}", preview(line))))?;
+        // 订阅里重名节点自动加序号后缀，避免整份订阅因个别重名失败
+        let mut name = node.name.clone();
+        let mut suffix = 2usize;
+        while nodes.iter().any(|existing| existing.name == name) {
+            name = format!("{} ({suffix})", node.name);
+            suffix += 1;
+        }
+        let mut node = node;
+        node.name = name;
+        nodes.push(node);
+    }
+    if nodes.is_empty() {
+        return Err(Error::config(
+            "subscription does not contain any supported node link",
+        ));
+    }
+    Ok(SubscriptionParse {
+        nodes,
+        skipped: Vec::new(),
+    })
+}
+
+fn decode_subscription_base64(text: &str) -> Option<String> {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let engines: [&base64::engine::general_purpose::GeneralPurpose; 4] = [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+        &base64::engine::general_purpose::URL_SAFE,
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ];
+    for engine in engines {
+        if let Ok(bytes) = engine.decode(&compact) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// 解析 Clash / Clash Meta YAML 订阅。
+///
+/// `proxies:` 下每个条目独立转换：协议不支持或字段缺失的条目记入 `skipped`
+/// （带明确原因），不影响其余节点；全部不可用时才整体报错。
+fn parse_clash_subscription(body: &str) -> Result<SubscriptionParse> {
+    let mut result = SubscriptionParse {
+        nodes: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for entry in crate::yaml::parse_proxies(body) {
+        let name = get_field(&entry, "name").unwrap_or_default().to_string();
+        let proxy_type = get_field(&entry, "type").unwrap_or_default().to_string();
+        match clash_entry_to_node(&entry) {
+            Ok(mut node) => {
+                // 与链接列表一致：重名节点自动加序号后缀。
+                let mut unique = node.name.clone();
+                let mut suffix = 2usize;
+                while result.nodes.iter().any(|existing| existing.name == unique) {
+                    unique = format!("{} ({suffix})", node.name);
+                    suffix += 1;
+                }
+                node.name = unique;
+                result.nodes.push(node);
+            }
+            Err(error) => result.skipped.push(SkippedProxy {
+                name,
+                proxy_type,
+                reason: error.to_string(),
+            }),
+        }
+    }
+    if result.nodes.is_empty() {
+        let detail = if result.skipped.is_empty() {
+            "no proxies found under 'proxies:'".to_string()
+        } else {
+            format!(
+                "all {} proxies are unsupported or malformed, first reason: {}",
+                result.skipped.len(),
+                result.skipped[0].reason
+            )
+        };
+        return Err(Error::config(format!(
+            "clash subscription has no usable nodes: {detail}"
+        )));
+    }
+    Ok(result)
+}
+
+/// 把一个 Clash `proxies:` 条目转换成节点。
+///
+/// 支持的类型：`vless` / `vmess` / `trojan` / `ss`（本内核已实现的协议）；
+/// 传输层支持 `tcp` / `ws` / `grpc` / `httpupgrade`；安全层支持 TLS 与 REALITY。
+/// 其余类型（anytls / hysteria2 / tuic / wireguard / socks5 / http 等）返回
+/// 明确的「不支持」错误，由调用方记入跳过列表。
+fn clash_entry_to_node(entry: &[(String, String)]) -> Result<NodeConfig> {
+    let proxy_type = get_field(entry, "type").unwrap_or_default().trim().to_ascii_lowercase();
+    let name = non_empty_field(entry, "name")
+        .ok_or_else(|| Error::config("proxy has no name"))?;
+    let server = non_empty_field(entry, "server")
+        .ok_or_else(|| Error::config("proxy has no server"))?;
+    let port: u16 = get_field(entry, "port")
+        .and_then(|value| value.trim().parse().ok())
+        .ok_or_else(|| Error::config("proxy has no valid port"))?;
+    let transport = clash_transport(entry)?;
+    let security = clash_security(entry, &server)?;
+
+    let auth = match proxy_type.as_str() {
+        "vless" => ProtocolAuth::Vless {
+            uuid: crate::protocol::vless::parse_uuid(
+                non_empty_field(entry, "uuid")
+                    .ok_or_else(|| Error::config("vless proxy has no uuid"))?
+                    .as_str(),
+            )?,
+            flow: non_empty_field(entry, "flow"),
+            encryption: None,
+        },
+        "vmess" => ProtocolAuth::Vmess {
+            uuid: crate::protocol::vless::parse_uuid(
+                non_empty_field(entry, "uuid")
+                    .ok_or_else(|| Error::config("vmess proxy has no uuid"))?
+                    .as_str(),
+            )?,
+            alter_id: get_field(entry, "alterId")
+                .or_else(|| get_field(entry, "alter-id"))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0),
+            security: non_empty_field(entry, "cipher").unwrap_or_else(|| "auto".to_string()),
+        },
+        "trojan" => ProtocolAuth::Trojan {
+            password: non_empty_field(entry, "password")
+                .ok_or_else(|| Error::config("trojan proxy has no password"))?,
+        },
+        "anytls" => ProtocolAuth::AnyTls {
+            password: non_empty_field(entry, "password")
+                .ok_or_else(|| Error::config("anytls proxy has no password"))?,
+        },
+        "ss" => {
+            if get_field(entry, "plugin").is_some() {
+                return Err(Error::unsupported(
+                    "shadowsocks plugins are not supported",
+                ));
+            }
+            ProtocolAuth::Shadowsocks {
+                method: non_empty_field(entry, "cipher")
+                    .ok_or_else(|| Error::config("ss proxy has no cipher"))?,
+                password: non_empty_field(entry, "password")
+                    .ok_or_else(|| Error::config("ss proxy has no password"))?,
+            }
+        }
+        other => {
+            return Err(Error::unsupported(format!(
+                "clash proxy type {other:?} is not supported"
+            )))
+        }
+    };
+    let protocol = match &auth {
+        ProtocolAuth::Vless { .. } => ProtocolKind::Vless,
+        ProtocolAuth::Vmess { .. } => ProtocolKind::Vmess,
+        ProtocolAuth::Trojan { .. } => ProtocolKind::Trojan,
+        ProtocolAuth::AnyTls { .. } => ProtocolKind::AnyTls,
+        ProtocolAuth::Shadowsocks { .. } => ProtocolKind::Shadowsocks,
+        _ => return Err(Error::internal("clash proxy auth has no protocol kind")),
+    };
+    Ok(NodeConfig {
+        name,
+        server,
+        port,
+        protocol,
+        auth,
+        transport,
+        security,
+        mux: None,
+    })
+}
+
+/// Clash 条目的传输层：`network` 字段（缺省 `tcp`）加各自的 opts。
+fn clash_transport(entry: &[(String, String)]) -> Result<Transport> {
+    let network = get_field(entry, "network")
+        .unwrap_or("tcp")
+        .trim()
+        .to_ascii_lowercase();
+    match network.as_str() {
+        "tcp" | "raw" | "" => Ok(Transport::Tcp),
+        "ws" | "websocket" => {
+            let path = non_empty_field(entry, "ws-opts.path").unwrap_or_else(|| "/".to_string());
+            if !path.starts_with('/') {
+                return Err(Error::config(format!(
+                    "websocket path {path:?} must start with '/'"
+                )));
+            }
+            let host = get_field(entry, "ws-opts.headers.Host")
+                .or_else(|| get_field(entry, "ws-opts.headers.host"))
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            Ok(Transport::Ws { path, host })
+        }
+        "grpc" => Ok(Transport::Grpc {
+            service_name: get_field(entry, "grpc-opts.grpc-service-name")
+                .unwrap_or_default()
+                .to_string(),
+            authority: None,
+            multi_mode: false,
+        }),
+        "httpupgrade" | "http-upgrade" => {
+            let path = non_empty_field(entry, "httpupgrade-opts.path")
+                .unwrap_or_else(|| "/".to_string());
+            if !path.starts_with('/') {
+                return Err(Error::config(format!(
+                    "httpupgrade path {path:?} must start with '/'"
+                )));
+            }
+            let host = non_empty_field(entry, "httpupgrade-opts.host");
+            Ok(Transport::HttpUpgrade { path, host })
+        }
+        other => Err(Error::unsupported(format!(
+            "clash network {other:?} is not supported"
+        ))),
+    }
+}
+
+/// Clash 条目的安全层：`reality-opts` 优先，其次 `tls`，都没有就是明文。
+///
+/// `servername` / `sni` 缺省回落到服务器地址；`skip-cert-verify` 映射为
+/// `allow_insecure`；`client-fingerprint` 缺省与链接解析一致（chrome）。
+fn clash_security(entry: &[(String, String)], server: &str) -> Result<Security> {
+    let fingerprint = crate::node::params::normalize_fingerprint(get_field(entry, "client-fingerprint"))?;
+    let sni = get_field(entry, "sni")
+        .or_else(|| get_field(entry, "servername"))
+        .filter(|value| !value.is_empty())
+        .unwrap_or(server)
+        .to_string();
+    let allow_insecure = truthy(get_field(entry, "skip-cert-verify"));
+
+    if let Some(public_key_text) = non_empty_field(entry, "reality-opts.public-key") {
+        let public_key = crate::node::params::decode_public_key(&public_key_text)?;
+        let short_id = match non_empty_field(entry, "reality-opts.short-id") {
+            Some(text) => crate::node::params::decode_short_id(&text)?,
+            None => [0u8; 8],
+        };
+        return Ok(Security::Reality {
+            sni,
+            public_key,
+            short_id,
+            fingerprint,
+        });
+    }
+    if truthy(get_field(entry, "tls")) {
+        return Ok(Security::Tls {
+            sni,
+            alpn: Vec::new(),
+            allow_insecure,
+            fingerprint,
+        });
+    }
+    // ANYTLS 协议本身以 TLS 为前提：即使 Clash 条目没写 tls 字段也按 TLS 处理。
+    if get_field(entry, "type") == Some("anytls") {
+        return Ok(Security::Tls {
+            sni,
+            alpn: Vec::new(),
+            allow_insecure,
+            fingerprint,
+        });
+    }
+    Ok(Security::None)
+}
+
+/// 取 Clash 条目里的一个字段值。
+fn get_field<'a>(entry: &'a [(String, String)], path: &str) -> Option<&'a str> {
+    entry
+        .iter()
+        .find(|(key, _)| key == path)
+        .map(|(_, value)| value.as_str())
+}
+
+/// 取 Clash 条目里的一个非空字段值。
+fn non_empty_field(entry: &[(String, String)], path: &str) -> Option<String> {
+    get_field(entry, path)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// 解析 YAML 布尔标量（`true` / `1` / `yes`）。
+fn truthy(value: Option<&str>) -> bool {
+    value.map(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+    })
+    .unwrap_or(false)
+}
+
+impl fmt::Display for NodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({}:{})", self.name, self.server, self.port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mux::MuxConfig;
+    use crate::protocol::vless::FLOW_VISION;
+
+    fn sample_pbk() -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x11u8; 32])
+    }
+
+    #[test]
+    fn parses_tcp_tls_link() {
+        let uri = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?encryption=none&security=tls&sni=cdn.example.com&type=tcp#%E9%A6%99%E6%B8%AF-01";
+        let node = NodeConfig::parse_uri(uri).unwrap();
+        assert_eq!(node.name, "香港-01");
+        assert_eq!(node.server, "example.com");
+        assert_eq!(node.port, 443);
+        assert_eq!(node.flow(), None);
+        assert_eq!(node.transport, Transport::Tcp);
+        assert_eq!(
+            node.security,
+            Security::Tls {
+                sni: "cdn.example.com".to_string(),
+                alpn: Vec::new(),
+                allow_insecure: false,
+                fingerprint: "chrome".to_string(),
+            }
+        );
+        // 往返保持一致
+        let reparsed = NodeConfig::parse_uri(&node.to_uri()).unwrap();
+        assert_eq!(reparsed, node);
+    }
+
+    #[test]
+    fn parses_reality_vision_link_with_ipv6() {
+        let pbk = sample_pbk();
+        let uri = format!(
+            "vless://0102030405060708090a0b0c0d0e0f10@[2001:db8::1]:8443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.apple.com&fp=chrome&pbk={pbk}&sid=ab12&type=tcp&headerType=none#reality"
+        );
+        let node = NodeConfig::parse_uri(&uri).unwrap();
+        assert_eq!(node.server, "2001:db8::1");
+        assert_eq!(node.port, 8443);
+        assert!(node.is_vision());
+        assert_eq!(
+            node.security,
+            Security::Reality {
+                sni: "www.apple.com".to_string(),
+                public_key: [0x11u8; 32],
+                short_id: [0xab, 0x12, 0, 0, 0, 0, 0, 0],
+                fingerprint: "chrome".to_string(),
+            }
+        );
+        let reparsed = NodeConfig::parse_uri(&node.to_uri()).unwrap();
+        assert_eq!(reparsed, node);
+        // 短 id 的零填充不应写回成尾随零
+        assert!(node.to_uri().contains("&sid=ab12&"));
+    }
+
+    #[test]
+    fn parses_vision_udp443_alias_and_common_provider_params() {
+        let pbk = sample_pbk();
+        // 典型机场链接：额外参数 spx/pqv/mode/packetEncoding 忽略，udp443 别名归一化为 Vision
+        let uri = format!(
+            "vless://01020304-0506-0708-090a-0b0c0d0e0f10@node.example.com:443?encryption=none&flow=xtls-rprx-vision-udp443&security=reality&sni=www.microsoft.com&fp=chrome&pbk={pbk}&sid=9f&spx=%2F&pqv=test&type=tcp&headerType=none&packetEncoding=xudp#%F0%9F%87%AD%F0%9F%87%B0%20HK-01"
+        );
+        let node = NodeConfig::parse_uri(&uri).unwrap();
+        assert_eq!(node.name, "🇭🇰 HK-01");
+        assert_eq!(node.flow(), Some(FLOW_VISION));
+        assert!(node.is_vision());
+        assert_eq!(node.transport, Transport::Tcp);
+        assert!(node.to_uri().contains("flow=xtls-rprx-vision"));
+        assert!(!node.to_uri().contains("udp443"));
+
+        // 常见 TLS 链接：sni / alpn / fp / allowInsecure / headerType=none
+        let tls_uri = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?encryption=none&security=tls&sni=cdn.example.com&alpn=h2%2Chttp%2F1.1&fp=chrome&allowInsecure=1&type=tcp&headerType=none#tls";
+        let tls = NodeConfig::parse_uri(tls_uri).unwrap();
+        assert_eq!(
+            tls.security,
+            Security::Tls {
+                sni: "cdn.example.com".to_string(),
+                alpn: vec!["h2".to_string(), "http/1.1".to_string()],
+                allow_insecure: true,
+                fingerprint: "chrome".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_httpupgrade_link_and_defaults_path() {
+        let uri = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=tls&type=httpupgrade&path=%2Fup%3Fed%3D2048&host=cdn.example.com#hu";
+        let node = NodeConfig::parse_uri(uri).unwrap();
+        assert_eq!(
+            node.transport,
+            Transport::HttpUpgrade {
+                path: "/up?ed=2048".to_string(),
+                host: Some("cdn.example.com".to_string()),
+            }
+        );
+        let reparsed = NodeConfig::parse_uri(&node.to_uri()).unwrap();
+        assert_eq!(reparsed, node);
+        assert!(node.to_uri().contains("type=httpupgrade"));
+
+        let minimal = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=tls&type=httpupgrade&host=cdn.example.com#hu2";
+        let node = NodeConfig::parse_uri(minimal).unwrap();
+        assert_eq!(
+            node.transport,
+            Transport::HttpUpgrade {
+                path: "/".to_string(),
+                host: Some("cdn.example.com".to_string()),
+            }
+        );
+        assert!(NodeConfig::parse_uri("vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=tls&type=httpupgrade&path=up#hu3")
+        .is_err());
+    }
+
+    #[test]
+    fn parses_ws_tls_link_with_encoded_path() {
+        let uri = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=tls&type=ws&path=%2Fchat%3Fed%3D2048&host=ws.example.com&alpn=http%2F1.1#ws";
+        let node = NodeConfig::parse_uri(uri).unwrap();
+        assert_eq!(
+            node.transport,
+            Transport::Ws {
+                path: "/chat?ed=2048".to_string(),
+                host: Some("ws.example.com".to_string()),
+            }
+        );
+        assert_eq!(
+            node.security,
+            Security::Tls {
+                sni: "example.com".to_string(),
+                alpn: vec!["http/1.1".to_string()],
+                allow_insecure: false,
+                fingerprint: "chrome".to_string(),
+            }
+        );
+        let reparsed = NodeConfig::parse_uri(&node.to_uri()).unwrap();
+        assert_eq!(reparsed, node);
+    }
+
+    #[test]
+    fn rejects_unsupported_or_malformed_links() {
+        let base = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?";
+        // 不支持的传输/安全层/流控
+        assert!(matches!(
+            NodeConfig::parse_uri(&format!("{base}type=kcp#a")),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            NodeConfig::parse_uri(&format!("{base}security=xtls#a")),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            NodeConfig::parse_uri(&format!("{base}flow=xtls-rprx-direct#a")),
+            Err(Error::Unsupported(_))
+        ));
+        // Vision 必须跑在 TCP + TLS/REALITY 上
+        assert!(matches!(
+            NodeConfig::parse_uri(&format!("{base}flow=xtls-rprx-vision#a")),
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(
+            NodeConfig::parse_uri(&format!("{base}type=ws&flow=xtls-rprx-vision&security=tls#a")),
+            Err(Error::Config(_))
+        ));
+        // 缺 pbk / 非法 pbk / 非法 sid
+        assert!(NodeConfig::parse_uri(&format!("{base}security=reality&sni=a.com#a")).is_err());
+        assert!(NodeConfig::parse_uri(&format!(
+            "{base}security=reality&sni=a.com&pbk=AAAA#a"
+        ))
+        .is_err());
+        assert!(NodeConfig::parse_uri(&format!(
+            "{base}security=reality&sni=a.com&pbk={}&sid=zz#a",
+            sample_pbk()
+        ))
+        .is_err());
+        // 语法错误
+        assert!(NodeConfig::parse_uri("vmess://abc").is_err());
+        assert!(NodeConfig::parse_uri("vless://@example.com:443").is_err());
+        assert!(NodeConfig::parse_uri("vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com#a").is_err());
+        assert!(NodeConfig::parse_uri("vless://01020304-0506-0708-090a-0b0c0d0e0f10@[::1:443#a").is_err());
+    }
+
+    #[test]
+    fn parses_grpc_xhttp_and_mux_parameters() {
+        let base = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=tls";
+
+        let grpc = NodeConfig::parse_uri(&format!(
+            "{base}&type=grpc&serviceName=GunService&authority=grpc.example.com#g"
+        ))
+        .unwrap();
+        assert_eq!(
+            grpc.transport,
+            Transport::Grpc {
+                service_name: "GunService".to_string(),
+                authority: Some("grpc.example.com".to_string()),
+                multi_mode: false,
+            }
+        );
+        assert_eq!(grpc.to_uri(), grpc.to_uri());
+        let reparsed = NodeConfig::parse_uri(&grpc.to_uri()).unwrap();
+        assert_eq!(reparsed, grpc);
+
+        let xhttp = NodeConfig::parse_uri(&format!(
+            "{base}&type=xhttp&path=%2Fdownload&host=x.example.com#x"
+        ))
+        .unwrap();
+        assert_eq!(
+            xhttp.transport,
+            Transport::XHttp {
+                path: "/download".to_string(),
+                host: Some("x.example.com".to_string()),
+            }
+        );
+        let reparsed = NodeConfig::parse_uri(&xhttp.to_uri()).unwrap();
+        assert_eq!(reparsed, xhttp);
+
+        // xhttp 目前只支持 stream-one 模式
+        assert!(matches!(
+            NodeConfig::parse_uri(&format!("{base}&type=xhttp&mode=packet-up#x")),
+            Err(Error::Unsupported(_))
+        ));
+
+        let muxed = NodeConfig::parse_uri(&format!("{base}&type=tcp&mux=1&muxConcurrency=32#m"))
+            .unwrap();
+        assert_eq!(
+            muxed.mux,
+            Some(MuxConfig {
+                concurrency: 32,
+                max_conns: MuxConfig::default().max_conns,
+                max_reuse: 0,
+            })
+        );
+        let reparsed = NodeConfig::parse_uri(&muxed.to_uri()).unwrap();
+        assert_eq!(reparsed, muxed);
+
+        // Vision 不能与 mux 组合
+        assert!(matches!(
+            NodeConfig::parse_uri(&format!(
+                "{base}&type=tcp&mux=1&flow=xtls-rprx-vision#m"
+            )),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn bypass_entries_normalize() {
+        assert_eq!(normalize_bypass("Example.COM").unwrap(), "example.com");
+        assert_eq!(normalize_bypass("domain:www.Example.com").unwrap(), "example.com");
+        assert_eq!(normalize_bypass(".example.com").unwrap(), "example.com");
+        assert_eq!(normalize_bypass("ip:192.168.0.0/16").unwrap(), "ip:192.168.0.0/16");
+        assert!(normalize_bypass("").is_err());
+        assert!(normalize_bypass("two words").is_err());
+        assert!(normalize_bypass("localhost").is_err());
+        assert!(normalize_bypass("ip:999.1.1.1/8").is_err());
+    }
+
+    #[test]
+    fn config_round_trips_through_text() {
+        let mut config = Config {
+            listen: "127.0.0.1:20808".to_string(),
+            api: "127.0.0.1:20909".to_string(),
+            subscription: Some("https://example.com/sub?token=abc".to_string()),
+            default_action: Action::Direct,
+            ..Config::default()
+        };
+        let node = NodeConfig::parse_uri(&format!(
+            "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=reality&sni=a.com&pbk={}&sid=01&flow=xtls-rprx-vision&type=tcp#node%201",
+            sample_pbk()
+        ))
+        .unwrap();
+        config.nodes.push(node.clone());
+        config.selected = Some(node.name.clone());
+        config.rules.push(Rule::parse("domain:cn direct").unwrap());
+        config.rules.push(Rule::parse("ip:10.0.0.0/8 direct").unwrap());
+        config.bypass.push("bank.example.cn".to_string());
+        config.bypass.push("ip:192.168.0.0/16".to_string());
+
+        let text = config.to_text();
+        let parsed = Config::parse(&text).unwrap();
+        assert_eq!(parsed.listen, config.listen);
+        assert_eq!(parsed.api, config.api);
+        assert_eq!(parsed.subscription, config.subscription);
+        assert_eq!(parsed.selected, config.selected);
+        assert_eq!(parsed.default_action, config.default_action);
+        assert_eq!(parsed.nodes, config.nodes);
+        assert_eq!(parsed.rules, config.rules);
+        assert_eq!(parsed.bypass, config.bypass);
+    }
+
+    #[test]
+    fn config_parses_tun_and_tray_options() {
+        let parsed = Config::parse("tun on\ntray on\n").unwrap();
+        assert!(parsed.tun);
+        assert!(parsed.tray);
+        assert_eq!(parsed.tun_adapter, "BoomingRouter");
+
+        // `tun <适配器名>`：启用并指定适配器名称。
+        let named = Config::parse("tun MyTunnel\n").unwrap();
+        assert!(named.tun);
+        assert_eq!(named.tun_adapter, "MyTunnel");
+
+        // 关闭写法。
+        let off = Config::parse("tun off\n").unwrap();
+        assert!(!off.tun);
+
+        // 往返保持一致。
+        let config = Config {
+            tun: true,
+            tun_adapter: "RoundTrip".to_string(),
+            tray: true,
+            ..Config::default()
+        };
+        let reparsed = Config::parse(&config.to_text()).unwrap();
+        assert!(reparsed.tun);
+        assert!(reparsed.tray);
+        assert_eq!(reparsed.tun_adapter, "RoundTrip");
+    }
+
+    #[test]
+    fn config_parses_pool_options_and_validates() {
+        // 默认关闭，且关闭时不要求 url/token。
+        let default = Config::default();
+        assert!(!default.pool_enabled);
+        assert!(Config::parse("pool off\n").is_ok());
+        assert!(Config::parse("pool maybe\n").is_err());
+
+        // 开启但缺少 url / token 应报错。
+        assert!(Config::parse("pool on\n").is_err());
+        assert!(Config::parse("pool on\npool_url https://pool.example.com\n").is_err());
+        assert!(Config::parse("pool on\npool_token abc\n").is_err());
+        assert!(Config::parse("pool on\npool_url ftp://pool.example.com\npool_token abc\n").is_err());
+        assert!(Config::parse("pool_url https://pool.example.com\npool_token a b\n").is_err());
+
+        // 完整配置可往返。
+        let text = "pool on\npool_url https://pool.example.com/\npool_token dev-token\npool_name 客厅主机\npool_agent_id agent-123\n";
+        let parsed = Config::parse(text).unwrap();
+        assert!(parsed.pool_enabled);
+        assert_eq!(parsed.pool_url.as_deref(), Some("https://pool.example.com/"));
+        assert_eq!(parsed.pool_token.as_deref(), Some("dev-token"));
+        assert_eq!(parsed.pool_name.as_deref(), Some("客厅主机"));
+        assert_eq!(parsed.pool_agent_id.as_deref(), Some("agent-123"));
+        let reparsed = Config::parse(&parsed.to_text()).unwrap();
+        assert!(reparsed.pool_enabled);
+        assert_eq!(reparsed.pool_url, parsed.pool_url);
+        assert_eq!(reparsed.pool_token, parsed.pool_token);
+        assert_eq!(reparsed.pool_name, parsed.pool_name);
+        assert_eq!(reparsed.pool_agent_id, parsed.pool_agent_id);
+    }
+
+    #[test]
+    fn config_reports_bad_lines_and_duplicates() {
+        assert!(Config::parse("unknown value").is_err());
+        assert!(Config::parse("default bounce").is_err());
+        assert!(Config::parse("selected missing").is_err());
+        let uri = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=tls#same";
+        let text = format!("node {uri}\nnode {uri}\n");
+        let error = Config::parse(&text).unwrap_err();
+        assert!(error.to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn subscription_accepts_plain_and_base64_lists() {
+        let line1 = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@a.example.com:443?security=tls#A";
+        let line2 = "vless://01020304-0506-0708-090a-0b0c0d0e0f10@b.example.com:443?security=tls#B";
+        let plain = format!("# comment\n{line1}\n{line2}\n");
+        let nodes = parse_subscription(&plain).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "A");
+        assert_eq!(nodes[1].name, "B");
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{line1}\n{line2}"));
+        let nodes = parse_subscription(&encoded).unwrap();
+        assert_eq!(nodes.len(), 2);
+
+        // 重名自动加序号
+        let duplicated = format!("{line1}\n{line1}");
+        let nodes = parse_subscription(&duplicated).unwrap();
+        assert_eq!(nodes[0].name, "A");
+        assert_eq!(nodes[1].name, "A (2)");
+
+        assert!(parse_subscription("").is_err());
+        assert!(parse_subscription("hello world").is_err());
+        assert!(parse_subscription("vmess://abc").is_err());
+    }
+
+    #[test]
+    fn subscription_parses_clash_yaml_with_reality_vless() {
+        // 节点结构取自真实订阅（Clash Meta YAML）：TCP + REALITY + Vision。
+        let yaml = r#"---
+port: 7890
+proxies:
+- name: 1 官网 tcp.bet
+  type: vless
+  server: 148.113.144.107
+  port: 443
+  uuid: 7dc8a919-c1e0-3b6a-bd9f-f72f090c6a91
+  udp: true
+  network: tcp
+  flow: xtls-rprx-vision
+  tls: true
+  servername: www.apple.com
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: IIFjQVKMxCFlSAdhfdcgZjAAq0mTKAQUCRNTwLcRF0c
+    short-id: 3c1acf45ef1c2b
+  skip-cert-verify: false
+- name: TLS 节点
+  type: vless
+  server: diz01.bofua.com
+  port: 443
+  uuid: 7dc8a919-c1e0-3b6a-bd9f-f72f090c6a91
+  network: ws
+  tls: true
+  servername: cdn.example.net
+  client-fingerprint: edge
+  ws-opts:
+    path: /ws
+    headers:
+      Host: cdn.example.net
+"#;
+        let parsed = parse_subscription_detailed(yaml).unwrap();
+        assert!(parsed.skipped.is_empty());
+        assert_eq!(parsed.nodes.len(), 2);
+
+        let reality = &parsed.nodes[0];
+        assert_eq!(reality.name, "1 官网 tcp.bet");
+        assert_eq!(reality.server, "148.113.144.107");
+        assert_eq!(reality.port, 443);
+        assert_eq!(reality.protocol, ProtocolKind::Vless);
+        assert!(matches!(
+            &reality.security,
+            Security::Reality { sni, short_id, .. }
+                if sni == "www.apple.com" && hex_short_id(short_id) == "3c1acf45ef1c2b00"
+        ));
+        let ProtocolAuth::Vless { flow, .. } = &reality.auth else {
+            panic!("expected vless auth");
+        };
+        assert_eq!(flow.as_deref(), Some("xtls-rprx-vision"));
+        assert!(matches!(reality.transport, Transport::Tcp));
+
+        let ws = &parsed.nodes[1];
+        assert!(matches!(
+            &ws.security,
+            Security::Tls { sni, fingerprint, .. }
+                if sni == "cdn.example.net" && fingerprint == "edge"
+        ));
+        assert!(matches!(
+            &ws.transport,
+            Transport::Ws { path, host } if path == "/ws" && host.as_deref() == Some("cdn.example.net")
+        ));
+    }
+
+    #[test]
+    fn subscription_clash_yaml_parses_anytls_and_skips_unsupported_types() {
+        let yaml = r#"proxies:
+- name: 加拿大
+  type: anytls
+  server: ca01.accuhearts.com
+  port: 8443
+  password: 78a05dea32cb7f0d
+  sni: edge.akamaiglobalcdn.com
+- name: SS 节点
+  type: ss
+  server: ss.example.com
+  port: 8388
+  cipher: aes-256-gcm
+  password: secret
+- name: 坏节点
+  type: vless
+  server: bad.example.com
+  port: 443
+"#;
+        let parsed = parse_subscription_detailed(yaml).unwrap();
+        assert_eq!(parsed.nodes.len(), 2);
+        // anytls 节点现在可以被解析（此前因协议不支持被跳过）。
+        assert_eq!(parsed.nodes[0].name, "加拿大");
+        assert_eq!(parsed.nodes[0].protocol, ProtocolKind::AnyTls);
+        let ProtocolAuth::AnyTls { password } = &parsed.nodes[0].auth else {
+            panic!("expected anytls auth");
+        };
+        assert_eq!(password, "78a05dea32cb7f0d");
+        assert_eq!(parsed.nodes[1].name, "SS 节点");
+        let ProtocolAuth::Shadowsocks { method, .. } = &parsed.nodes[1].auth else {
+            panic!("expected shadowsocks auth");
+        };
+        assert_eq!(method, "aes-256-gcm");
+        // 仍然只有 vless 缺 uuid 的那个被跳过。
+        assert_eq!(parsed.skipped.len(), 1);
+        assert_eq!(parsed.skipped[0].name, "坏节点");
+        assert!(parsed.skipped[0].reason.contains("uuid"));
+    }
+
+    #[test]
+    fn subscription_clash_yaml_errors_when_nothing_usable() {
+        let yaml = r#"proxies:
+- name: 不支持
+  type: hysteria2
+  server: hy2.example.com
+  port: 8443
+  password: 78a05dea32cb7f0d
+"#;
+        let error = parse_subscription(yaml).unwrap_err();
+        assert!(error.to_string().contains("no usable nodes"));
+        // 没有 proxies 段的 YAML 仍然走链接列表逻辑并报错。
+        assert!(parse_subscription("mode: Rule\nrules:\n- MATCH,DIRECT\n").is_err());
+    }
+
+    #[test]
+    fn subscription_clash_yaml_vmess_trojan_and_duplicate_names() {
+        let yaml = r#"proxies:
+- name: 节点
+  type: vmess
+  server: vm.example.com
+  port: 443
+  uuid: 01020304-0506-0708-090a-0b0c0d0e0f10
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: vm.example.com
+- name: 节点
+  type: trojan
+  server: tj.example.com
+  port: 443
+  password: hunter2
+  sni: tj.example.com
+"#;
+        let parsed = parse_subscription_detailed(yaml).unwrap();
+        assert_eq!(parsed.nodes.len(), 2);
+        assert_eq!(parsed.nodes[0].name, "节点");
+        assert_eq!(parsed.nodes[1].name, "节点 (2)");
+        assert_eq!(parsed.nodes[0].protocol, ProtocolKind::Vmess);
+        assert_eq!(parsed.nodes[1].protocol, ProtocolKind::Trojan);
+        let ProtocolAuth::Vmess { alter_id, security, .. } = &parsed.nodes[0].auth else {
+            panic!("expected vmess auth");
+        };
+        assert_eq!(*alter_id, 0);
+        assert_eq!(security, "auto");
+    }
+
+    /// 把 REALITY short-id 渲染成十六进制（测试断言用）。
+    fn hex_short_id(short_id: &[u8; 8]) -> String {
+        short_id.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn percent_encoding_round_trips_unicode() {
+        let text = "香港 节点 / path?x=1&y=2";
+        let encoded = percent_encode(text);
+        assert!(!encoded.contains(' '));
+        assert!(!encoded.contains('#'));
+        assert_eq!(percent_decode(&encoded).unwrap(), text);
+        assert!(percent_decode("%zz").is_err());
+        assert!(percent_decode("%2").is_err());
+    }
+}

@@ -1,0 +1,122 @@
+//! 通过 TCP 连接表反查本地进程（用于按应用分流）。
+
+use std::net::Ipv4Addr;
+
+use br_core::error::{Error, Result};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+/// 找到与给定四元组匹配的连接所属进程名（小写文件名）。
+pub fn name_for_connection(
+    local_ip: Ipv4Addr,
+    local_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+) -> Result<Option<String>> {
+    let pid = match find_pid(local_ip, local_port, remote_ip, remote_port)? {
+        Some(pid) => pid,
+        None => return Ok(None),
+    };
+    Ok(process_name(pid))
+}
+
+/// TCP 连接表里的端口以网络字节序存放在 DWORD 的低 16 位。
+fn encode_port(port: u16) -> u32 {
+    u32::from(u16::from_be_bytes([port.to_be_bytes()[1], port.to_be_bytes()[0]]))
+}
+
+fn find_pid(
+    local_ip: Ipv4Addr,
+    local_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+) -> Result<Option<u32>> {
+    let mut size: u32 = 0;
+    // 首次调用固定返回 ERROR_INSUFFICIENT_BUFFER，用它来查询需要的缓冲区大小。
+    unsafe {
+        GetExtendedTcpTable(
+            None,
+            &mut size,
+            false,
+            windows::Win32::Networking::WinSock::AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if size == 0 {
+        return Ok(None);
+    }
+    let mut buffer = vec![0u8; size as usize];
+    let status = unsafe {
+        GetExtendedTcpTable(
+            Some(buffer.as_mut_ptr() as *mut std::ffi::c_void),
+            &mut size,
+            false,
+            windows::Win32::Networking::WinSock::AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(Error::internal(format!(
+            "GetExtendedTcpTable failed with status {status}"
+        )));
+    }
+
+    // Windows 的 TCP 连接表里地址按主机字节序存放（小端），端口按网络字节序。
+    // 代理端看到的是「服务端」那一行，其属主是代理自己；客户端进程在反向的一行里，
+    // 因此这里按反向四元组匹配。
+    let local_addr = u32::from_le_bytes(remote_ip.octets());
+    let remote_addr = u32::from_le_bytes(local_ip.octets());
+    let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
+    let count = table.dwNumEntries as usize;
+    let base = table.table.as_ptr();
+    for index in 0..count {
+        let row = unsafe { *base.add(index) };
+        if (row.dwLocalPort & 0xffff) != encode_port(remote_port) {
+            continue;
+        }
+        if (row.dwRemotePort & 0xffff) != encode_port(local_port) {
+            continue;
+        }
+        if row.dwLocalAddr != local_addr || row.dwRemoteAddr != remote_addr {
+            continue;
+        }
+        return Ok(Some(row.dwOwningPid));
+    }
+    Ok(None)
+}
+
+fn process_name(pid: u32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = [0u16; 260];
+        let mut size = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = CloseHandle(handle);
+        if ok.is_err() {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buffer[..size as usize]);
+        let name = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+}

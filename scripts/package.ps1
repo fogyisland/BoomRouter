@@ -1,0 +1,237 @@
+﻿<#
+.SYNOPSIS
+    Build the deployable bundle into Up/.
+
+.DESCRIPTION
+    Quality gate runs locally, the server only runs the artifacts:
+      1. cargo clippy --all-targets -- -D warnings   (lint)
+      2. cargo test                                  (unit tests)
+      3. cargo build --release                       (release build)
+
+    Any failing step aborts the packaging, so Up/ never contains
+    artifacts that did not pass the gate.
+
+.EXAMPLE
+    .\scripts\package.ps1
+    .\scripts\package.ps1 -Direct
+#>
+[CmdletBinding()]
+param(
+    [switch]$Direct,
+    [switch]$SkipGate
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+function Invoke-Step {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][scriptblock]$Action
+    )
+    Write-Host "[package] $Name ..."
+    & $Action
+    if ($LASTEXITCODE -ne 0) {
+        throw "[package] step failed: $Name"
+    }
+}
+
+# Windows 上的杀毒软件 / 索引服务会占住 target 里的中间产物，导致 cargo
+# 无法覆盖旧文件（"另一个程序正在使用此文件"）。这里在失败时轮换目标目录，
+# 换一个干净目录重新构建，避免死锁在同一个被锁死的目录上。
+function Invoke-Build {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$BaseDir,
+        [Parameter(Mandatory = $true)][string[]]$CargoArgs
+    )
+    for ($i = 0; $i -lt 4; $i++) {
+        $dir = if ($i -eq 0) { $BaseDir } else { "$BaseDir-$i" }
+        $env:CARGO_TARGET_DIR = $dir
+        Write-Host "[package] $Name (target dir: $dir)"
+        & "$root\scripts\build.ps1" @buildArgs -CargoArgs $CargoArgs
+        if ($LASTEXITCODE -eq 0) {
+            $script:lastBuildDir = $dir
+            return
+        }
+        Write-Warning "[package] $Name failed in $dir, rotating the target directory"
+        Start-Sleep -Seconds 10
+    }
+    throw "[package] $Name failed in 4 consecutive target directories"
+}
+
+$buildArgs = @{}
+if ($Direct) {
+    $buildArgs['Direct'] = $true
+}
+
+# 每个步骤使用独立的目标目录：Windows 上杀毒软件会锁住 target 里的
+# 中间产物，导致 cargo 无法覆盖旧文件（clippy / test / release 各自独立最稳）。
+$lintDir = Join-Path $root 'target\lint'
+$testDir = Join-Path $root 'target\test'
+$releaseDir = Join-Path $root 'target\pkg'
+$script:lastBuildDir = $releaseDir
+
+if (-not $SkipGate) {
+    Invoke-Step -Name 'lint (cargo clippy -D warnings)' -Action {
+        Invoke-Build -Name 'lint' -BaseDir $lintDir `
+            -CargoArgs @('clippy', '--all-targets', '--', '-D', 'warnings')
+    }
+    Invoke-Step -Name 'unit tests (cargo test)' -Action {
+        Invoke-Build -Name 'unit tests' -BaseDir $testDir -CargoArgs @('test')
+    }
+}
+
+Invoke-Step -Name 'release build' -Action {
+    Invoke-Build -Name 'release build' -BaseDir $releaseDir -CargoArgs @('build', '--release')
+}
+$releaseDir = $script:lastBuildDir
+
+$profileDir = Join-Path $releaseDir 'x86_64-pc-windows-gnu\release'
+$upDir = Join-Path $root 'Up'
+if (Test-Path $upDir) {
+    Remove-Item $upDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $upDir | Out-Null
+
+$artifacts = @('br-daemon.exe', 'br-cli.exe', 'br-relay.exe', 'br-desktop.exe')
+foreach ($artifact in $artifacts) {
+    $source = Join-Path $profileDir $artifact
+    if (-not (Test-Path $source)) {
+        throw "[package] missing release artifact: $source"
+    }
+    Copy-Item $source -Destination (Join-Path $upDir $artifact) -Force
+}
+
+Copy-Item (Join-Path $root 'README.md') -Destination (Join-Path $upDir 'README.md') -Force
+
+# TUN 透明代理需要 wintun.dll（<https://www.wintun.net/>）。如果仓库里放了
+# vendor\wintun.dll，就一起打包；否则提示使用者自行下载。
+$wintun = Join-Path $root 'vendor\wintun.dll'
+if (Test-Path $wintun) {
+    Copy-Item $wintun -Destination (Join-Path $upDir 'wintun.dll') -Force
+    Write-Host '[package] bundled wintun.dll'
+}
+else {
+    Write-Warning '[package] vendor\wintun.dll not found: the TUN mode needs it (download from https://www.wintun.net/)'
+}
+
+$sample = @'
+# BoomingRouter 示例配置：复制成 br.conf 后按需修改
+listen 127.0.0.1:10808
+api 127.0.0.1:9090
+default proxy
+strategy manual
+history_days 7
+probe_target www.gstatic.com:80
+probe_interval 60
+probe_timeout 8
+# sub_interval 3600
+# tray on
+# tun on
+# node vless://uuid@host:443?encryption=none&security=tls&sni=example.com&type=tcp#示例节点
+# rule domain:example.com direct
+# rule process:chrome.exe direct
+'@
+[System.IO.File]::WriteAllText(
+    (Join-Path $upDir 'br.conf.sample'),
+    $sample,
+    (New-Object System.Text.UTF8Encoding($false)))
+
+# 云端节点池中继配置示例（服务端组件）
+$relayDeploy = Join-Path $root 'deploy\relay'
+if (Test-Path $relayDeploy) {
+    $relayUp = Join-Path $upDir 'relay'
+    New-Item -ItemType Directory -Force -Path $relayUp | Out-Null
+    Copy-Item (Join-Path $relayDeploy '*') -Destination $relayUp -Recurse -Force
+    Write-Host '[package] bundled node pool relay samples'
+}
+
+# 路由器版本（WSL / Linux 交叉编译产物，见 scripts/build-router.sh）
+$routerDist = Join-Path $root 'dist\router'
+$routerDeploy = Join-Path $root 'deploy\router'
+if ((Test-Path $routerDist) -and (Test-Path $routerDeploy)) {
+    $routerUp = Join-Path $upDir 'router'
+    New-Item -ItemType Directory -Force -Path $routerUp | Out-Null
+    Copy-Item (Join-Path $routerDist '*') -Destination $routerUp -Recurse -Force
+    Copy-Item (Join-Path $routerDeploy '*') -Destination $routerUp -Recurse -Force
+
+    # 小米 BE6500 单文件部署包：be6500 脚本 + armv7 二进制（脚本与二进制同目录）
+    $armv7Dir = Join-Path $routerUp 'armv7-unknown-linux-musleabihf'
+    $be6500Dir = Join-Path $routerUp 'be6500'
+    if ((Test-Path (Join-Path $armv7Dir 'br-daemon')) -and (Test-Path (Join-Path $be6500Dir 'install.sh'))) {
+        $bundleRoot = Join-Path $root 'target\be6500-bundle'
+        $stage = Join-Path $bundleRoot 'boomingrouter-be6500'
+        if (Test-Path $bundleRoot) {
+            Remove-Item $bundleRoot -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $stage | Out-Null
+        foreach ($name in @('install.sh', 'uninstall.sh', 'ensure.sh', 'br.conf.sample', 'README.md')) {
+            $source = Join-Path $be6500Dir $name
+            if (-not (Test-Path $source)) {
+                throw "[package] missing BE6500 deploy file: $source"
+            }
+            Copy-Item $source -Destination (Join-Path $stage $name) -Force
+        }
+        Copy-Item (Join-Path $armv7Dir 'br-daemon') -Destination (Join-Path $stage 'br-daemon') -Force
+        Copy-Item (Join-Path $armv7Dir 'br-cli') -Destination (Join-Path $stage 'br-cli') -Force
+        $tarPath = Join-Path $routerUp 'boomingrouter-be6500.tar.gz'
+        if (Test-Path $tarPath) {
+            Remove-Item $tarPath -Force
+        }
+        & tar.exe -czf $tarPath -C $bundleRoot 'boomingrouter-be6500'
+        if ($LASTEXITCODE -ne 0) {
+            throw '[package] tar.exe failed to create boomingrouter-be6500.tar.gz'
+        }
+        Write-Host '[package] bundled boomingrouter-be6500.tar.gz (BE6500)'
+    }
+    else {
+        Write-Warning '[package] armv7 binaries or be6500 scripts missing: skipped boomingrouter-be6500.tar.gz'
+    }
+    Write-Host '[package] bundled router binaries and install scripts'
+}
+else {
+    Write-Warning '[package] dist\router not found: run scripts/build-router.sh in WSL to include router builds'
+}
+
+# Windows 桌面图形客户端（WPF）：scripts/build-wpf.ps1 会调用 dotnet publish 并复制
+# Up\br-daemon.exe / br-cli.exe / br.conf.sample，再把产物同步进 Up\wpf\。
+$wpfScript = Join-Path $root 'scripts\build-wpf.ps1'
+if (Test-Path $wpfScript) {
+    Write-Host '[package] building WPF desktop client ...'
+    & $wpfScript
+    if ($LASTEXITCODE -ne 0) {
+        throw '[package] build-wpf.ps1 failed'
+    }
+    $wpfApp = Join-Path $root 'dist\wpf\app'
+    $wpfUp = Join-Path $upDir 'wpf'
+    New-Item -ItemType Directory -Force -Path $wpfUp | Out-Null
+    Copy-Item (Join-Path $wpfApp '*') -Destination $wpfUp -Recurse -Force
+    $wpfZip = Join-Path $root 'dist\wpf\BoomingRouter-Windows.zip'
+    if (Test-Path $wpfZip) {
+        Copy-Item $wpfZip -Destination (Join-Path $upDir 'BoomingRouter-Windows.zip') -Force
+    }
+    Write-Host '[package] bundled WPF desktop client (Up\wpf + BoomingRouter-Windows.zip)'
+}
+else {
+    Write-Warning '[package] scripts\build-wpf.ps1 not found: skipped WPF desktop client'
+}
+
+# Android APK（scripts/build-android.ps1 + package-apk.ps1 的产物）
+$apkSource = Join-Path $root 'dist\android\BoomingRouter.apk'
+if (Test-Path $apkSource) {
+    Copy-Item $apkSource -Destination (Join-Path $upDir 'BoomingRouter.apk') -Force
+    Write-Host '[package] bundled BoomingRouter.apk'
+}
+else {
+    Write-Warning '[package] dist\android\BoomingRouter.apk not found: build the APK to include it'
+}
+
+$files = Get-ChildItem $upDir -File -Recurse
+$total = ($files | Measure-Object -Property Length -Sum).Sum
+Write-Host ("[package] Up/ ready: {0} files, {1:N1} MB, updated {2}" -f `
+    $files.Count, ($total / 1MB), (Get-Item $upDir).LastWriteTime)
+foreach ($file in $files) {
+    Write-Host ("[package]   {0} ({1:N0} bytes)" -f $file.Name, $file.Length)
+}

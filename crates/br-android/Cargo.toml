@@ -1,0 +1,16 @@
+[package]
+name = "br-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "BoomingRouter Android JNI 库：把守护进程嵌入 VpnService"
+
+[lib]
+name = "br_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+br-core = { path = "../br-core" }
+br-daemon = { path = "../br-daemon" }
+tokio = { workspace = true, features = ["rt-multi-thread"] }

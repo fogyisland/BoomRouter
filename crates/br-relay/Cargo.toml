@@ -1,0 +1,22 @@
+[package]
+name = "br-relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "BoomingRouter 云端节点池中继：控制面 + 反向隧道数据面"
+
+[lib]
+name = "br_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "br-relay"
+path = "src/main.rs"
+
+[dependencies]
+br-core = { path = "../br-core" }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+ring = { workspace = true }
+base64 = { workspace = true }
+rusqlite = { workspace = true }

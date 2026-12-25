@@ -1,0 +1,33 @@
+package com.boomingrouter.app
+
+/**
+ * Rust 内核的 JNI 入口。
+ *
+ * 对应 `crates/br-android/src/lib.rs` 中的导出函数，
+ * 动态库文件名固定为 `libbr_android.so`。
+ */
+object BoomingCore {
+    init {
+        System.loadLibrary("br_android")
+    }
+
+    /** 启动进程内守护进程；返回 0 表示成功。 */
+    external fun nativeStart(configPath: String, tunFd: Int): Int
+
+    /** 停止守护进程；返回是否有实例在运行。 */
+    external fun nativeStop(): Boolean
+
+    /** 守护进程当前是否在运行。 */
+    external fun nativeIsRunning(): Boolean
+
+    /** 最近一次失败原因。 */
+    external fun nativeLastError(): String
+
+    /**
+     * 把系统判定的 WiFi 状态注入内核。
+     *
+     * 节点池（跳板）只允许在 WiFi 下注册，Android 侧通过
+     * `ConnectivityManager` 取得权威结果，避免内核依赖受限的 `/sys` 路径。
+     */
+    external fun nativeSetWifiConnected(connected: Boolean)
+}

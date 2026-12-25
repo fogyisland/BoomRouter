@@ -1,0 +1,253 @@
+package com.boomingrouter.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.VpnService
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.util.Log
+
+/**
+ * VPN 前台服务：建立 TUN 接口并把文件描述符交给 Rust 内核。
+ *
+ * - `Builder.addDisallowedApplication(packageName)` 把本应用排除在 VPN 之外，
+ *   这样 Rust 内核向代理服务器发起的连接不会再次进入 TUN，避免回环。
+ * - 地址固定为 `10.0.0.1/24`，DNS 设为公共解析器（TUN 对 53 端口强制直连）。
+ * - 内核停止通过 [BoomingCore.nativeStop] 通知，随后关闭 TUN 描述符。
+ */
+class BoomingVpnService : VpnService() {
+    companion object {
+        private const val TAG = "BoomingVpn"
+        const val ACTION_START = "com.boomingrouter.app.action.START"
+        const val ACTION_STOP = "com.boomingrouter.app.action.STOP"
+        private const val CHANNEL_ID = "boomingrouter_vpn"
+        private const val NOTIFICATION_ID = 1001
+
+        /** WiFi 状态轮询间隔（毫秒）。 */
+        private const val WIFI_POLL_MS = 2000L
+
+        /** 守护进程当前是否在运行（主界面轮询该状态刷新界面）。 */
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        /** 最近一次启动失败的原因。 */
+        @Volatile
+        var lastError: String = ""
+            private set
+    }
+
+    private var tunInterface: ParcelFileDescriptor? = null
+    private val wifiHandler = Handler(Looper.getMainLooper())
+    private var lastWifiState: Boolean? = null
+
+    /**
+     * WiFi 状态轮询任务：把系统判定结果同步给内核。
+     *
+     * 节点池（跳板）只允许在 WiFi 下注册；状态变化时立即通知内核，
+     * 让内核及时注销或重新注册。
+     */
+    private val wifiWatcher = object : Runnable {
+        override fun run() {
+            updateWifiState()
+            wifiHandler.postDelayed(this, WIFI_POLL_MS)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopVpn()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            else -> {
+                if (!startVpn()) {
+                    stopVpn()
+                    stopSelf()
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onRevoke() {
+        Log.i(TAG, "VPN permission revoked by the system")
+        stopVpn()
+        stopSelf()
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        stopVpn()
+        super.onDestroy()
+    }
+
+    /** 建立 TUN 并启动内核；失败时把原因写入 [lastError]。 */
+    private fun startVpn(): Boolean {
+        if (isRunning) {
+            return true
+        }
+        createNotificationChannel()
+        startForeground(NOTIFICATION_ID, buildNotification())
+
+        val builder = Builder()
+            .setSession("BoomingRouter")
+            .setMtu(1500)
+            .addAddress("10.0.0.1", 24)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("1.1.1.1")
+            .addDnsServer("8.8.8.8")
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (error: Exception) {
+            // 排除自身失败会导致代理回环，但不同 ROM 行为不一致，记录后继续
+            Log.w(TAG, "failed to exclude this app from the VPN", error)
+        }
+
+        val descriptor = try {
+            builder.establish()
+        } catch (error: Exception) {
+            lastError = "建立 VPN 接口失败：${error.message}"
+            Log.e(TAG, lastError, error)
+            return false
+        }
+        if (descriptor == null) {
+            lastError = "建立 VPN 接口失败：establish() 返回 null（可能未授权 VPN）"
+            Log.e(TAG, lastError)
+            return false
+        }
+
+        val configPath = ConfigStore.configFile(this).absolutePath
+        val code = try {
+            BoomingCore.nativeStart(configPath, descriptor.fd)
+        } catch (error: Throwable) {
+            lastError = "加载内核失败：${error.message}"
+            Log.e(TAG, lastError, error)
+            descriptor.close()
+            return false
+        }
+        if (code != 0) {
+            lastError = BoomingCore.nativeLastError().ifEmpty { "内核启动失败（code=$code）" }
+            Log.e(TAG, lastError)
+            descriptor.close()
+            return false
+        }
+
+        tunInterface = descriptor
+        isRunning = true
+        lastError = ""
+        // 内核启动后立即同步一次 WiFi 状态，并开始轮询。
+        updateWifiState()
+        wifiHandler.postDelayed(wifiWatcher, WIFI_POLL_MS)
+        Log.i(TAG, "BoomingRouter daemon started")
+        return true
+    }
+
+    /**
+     * 读取当前是否存在 WiFi 网络，并同步给内核。
+     *
+     * VPN 建立后默认网络是隧道本身，因此这里遍历全部网络寻找
+     * `TRANSPORT_WIFI`，而不是只看默认网络。
+     */
+    private fun updateWifiState() {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        if (manager == null) {
+            return
+        }
+        var onWifi = false
+        try {
+            for (network in manager.allNetworks) {
+                val capabilities = manager.getNetworkCapabilities(network) ?: continue
+                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    onWifi = true
+                    break
+                }
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "failed to read the network state", error)
+            return
+        }
+        if (lastWifiState == onWifi) {
+            return
+        }
+        lastWifiState = onWifi
+        try {
+            BoomingCore.nativeSetWifiConnected(onWifi)
+            Log.i(TAG, "wifi state changed: $onWifi")
+        } catch (error: Throwable) {
+            Log.w(TAG, "failed to notify the kernel about the wifi state", error)
+        }
+    }
+
+    /** 停止内核并关闭 TUN 描述符。 */
+    private fun stopVpn() {
+        wifiHandler.removeCallbacks(wifiWatcher)
+        if (!isRunning && tunInterface == null) {
+            return
+        }
+        try {
+            BoomingCore.nativeStop()
+        } catch (error: Throwable) {
+            Log.w(TAG, "nativeStop failed", error)
+        }
+        try {
+            tunInterface?.close()
+        } catch (error: Exception) {
+            Log.w(TAG, "closing the tun descriptor failed", error)
+        }
+        tunInterface = null
+        isRunning = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        Log.i(TAG, "BoomingRouter daemon stopped")
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return
+        }
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) {
+            return
+        }
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "BoomingRouter VPN",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        channel.description = "代理运行状态通知"
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val contentIntent = PendingIntent.getActivity(this, 0, openIntent, flags)
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            Notification.Builder(this)
+        }
+        return builder
+            .setContentTitle("BoomingRouter 正在运行")
+            .setContentText("点击打开控制面板")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentIntent(contentIntent)
+            .setOngoing(true)
+            .build()
+    }
+}

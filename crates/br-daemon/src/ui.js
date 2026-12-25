@@ -1,0 +1,1176 @@
+/* BoomingRouter 控制台脚本：无外部依赖，按可见性调度轮询，增量渲染日志与图表。 */
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const MAX_LOGS = 1200;
+  const SAMPLE_WINDOW = 60;
+  const VIEW_META = {
+    overview: ['总览', '运行状态与实时流量'],
+    nodes: ['节点', '选择、测速与订阅'],
+    connections: ['活跃连接', '实时 TCP 连接与流量'],
+    logs: ['日志', '内存环形缓冲实时日志'],
+    settings: ['设置', '系统集成与配置维护'],
+  };
+  const state = {
+    view: 'overview',
+    token: '',
+    status: null,
+    stats: null,
+    nodesMeta: null,
+    nodesKey: '',
+    connectionsKey: '',
+    connections: [],
+    logs: [],
+    logSeq: 0,
+    logFilterKey: '',
+    traffic: [],
+    seeded: false,
+    lastSampleAt: 0,
+    chartPending: false,
+    infoKey: '',
+    sysproxy: null,
+    bypass: [],
+    processRules: [],
+    profiles: [],
+    currentProfile: '',
+    extraProbe: null,
+    pool: null,
+    poolFormTouched: false,
+    startedAt: 0,
+  };
+
+  // ---------- 基础工具 ----------
+  function fmtBytes(n) {
+    if (n === undefined || n === null || Number.isNaN(Number(n))) return '-';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let value = Number(n), idx = 0;
+    while (value >= 1024 && idx < units.length - 1) { value /= 1024; idx++; }
+    return value.toFixed(idx === 0 ? 0 : 1) + ' ' + units[idx];
+  }
+  function fmtRate(n) { return fmtBytes(n) + '/s'; }
+  function fmtDuration(ms) {
+    if (ms < 1000) return Math.max(0, Math.round(ms)) + ' ms';
+    const s = ms / 1000;
+    if (s < 60) return s.toFixed(1) + ' s';
+    const m = Math.floor(s / 60), rest = Math.floor(s % 60);
+    if (m < 60) return m + ' 分 ' + rest + ' 秒';
+    const h = Math.floor(m / 60);
+    return h + ' 小时 ' + (m % 60) + ' 分';
+  }
+  function fmtUptime(sec) {
+    const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+    if (d) return d + ' 天 ' + h + ' 小时';
+    if (h) return h + ' 小时 ' + m + ' 分';
+    return m + ' 分 ' + Math.floor(sec % 60) + ' 秒';
+  }
+  function niceMax(value) {
+    if (value <= 1) return 1;
+    const exp = Math.pow(10, Math.floor(Math.log10(value)));
+    const base = value / exp;
+    const step = base <= 1 ? 1 : base <= 2 ? 2 : base <= 5 ? 5 : 10;
+    return step * exp;
+  }
+  function hexToRgba(color, alpha) {
+    const match = /^#([0-9a-f]{6})$/i.exec(String(color).trim());
+    if (!match) return 'rgba(76, 141, 255, ' + alpha + ')';
+    const num = parseInt(match[1], 16);
+    return 'rgba(' + ((num >> 16) & 255) + ',' + ((num >> 8) & 255) + ',' + (num & 255) + ',' + alpha + ')';
+  }
+
+  let toastTimer = 0;
+  function toast(message, isError) {
+    const el = $('toast');
+    el.textContent = message;
+    el.className = 'show' + (isError ? ' error' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = ''; }, 2800);
+  }
+
+  // ---------- 接口访问 ----------
+  function showTokenBar() {
+    const bar = $('token-bar');
+    if (!bar.classList.contains('show')) {
+      bar.classList.add('show');
+      $('token-input').focus();
+    }
+  }
+
+  async function api(path, options) {
+    const opts = options || {};
+    const headers = Object.assign({}, opts.headers || {});
+    if (state.token) headers.Authorization = 'Bearer ' + state.token;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeout || 10000);
+    let resp;
+    try {
+      resp = await fetch(path, { method: opts.method || 'GET', headers, signal: controller.signal, cache: 'no-store' });
+    } catch (error) {
+      if (error && error.name === 'AbortError') throw new Error('请求超时：' + path);
+      throw new Error('网络错误：' + (error && error.message ? error.message : error));
+    } finally {
+      clearTimeout(timer);
+    }
+    if (resp.status === 401) {
+      showTokenBar();
+      throw new Error('需要访问令牌');
+    }
+    const text = await resp.text();
+    let data;
+    try { data = text ? JSON.parse(text) : {}; } catch (error) { data = { raw: text }; }
+    if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+    return data;
+  }
+
+  // ---------- 轮询调度 ----------
+  const tasks = [
+    { name: 'status', interval: 3000, run: loadStatus },
+    { name: 'stats', interval: 1000, run: loadStats },
+    { name: 'nodes', interval: 5000, run: loadNodes, views: ['nodes'] },
+    { name: 'connections', interval: 1500, run: loadConnections, views: ['connections'] },
+    { name: 'logs', interval: 1000, run: loadLogs, views: ['logs', 'overview'] },
+    { name: 'extra-probe', interval: 8000, run: loadExtraProbe, views: ['nodes', 'overview'] },
+    { name: 'integration', interval: 6000, run: loadIntegration, views: ['settings'] },
+    { name: 'pool', interval: 5000, run: loadPool, views: ['settings'] },
+  ];
+  for (const task of tasks) { task.last = 0; task.busy = false; task.failed = false; }
+
+  function tick(force) {
+    if (document.hidden) return;
+    const now = performance.now();
+    for (const task of tasks) {
+      if (task.views && !task.views.includes(state.view)) continue;
+      if (task.busy) continue;
+      if (!force && now - task.last < task.interval) continue;
+      task.last = now;
+      task.busy = true;
+      Promise.resolve()
+        .then(task.run)
+        .then(() => { task.failed = false; })
+        .catch((error) => {
+          if (task.name === 'status' && !task.failed) {
+            $('health-dot').className = 'dot bad';
+            $('side-status').textContent = error.message;
+          }
+          task.failed = true;
+        })
+        .finally(() => { task.busy = false; });
+    }
+  }
+
+  // ---------- 状态与统计 ----------
+  async function loadStatus() {
+    const data = await api('/status');
+    state.status = data;
+    state.startedAt = Date.now() - Number(data.uptime_secs || 0) * 1000;
+    $('version').textContent = 'v' + data.version;
+    $('health-dot').className = 'dot ok';
+    $('side-status').textContent = '运行中';
+    $('pill-strategy').textContent = data.strategy === 'auto' ? '自动选路' : '手动选路';
+    $('pill-strategy').className = 'pill accent';
+    $('pill-listen').textContent = '监听 ' + data.listen;
+    $('card-node').textContent = data.effective || '(未选择)';
+    $('card-strategy').textContent = (data.strategy === 'auto' ? '自动' : '手动') + ' · 配置：' + (data.selected || '无');
+    $('card-counts').textContent = data.nodes + ' / ' + data.rules;
+    $('card-gen').textContent = '配置代次 ' + data.generation;
+    $('config-info').textContent = '配置：' + data.config + ' · 测速目标 ' + data.probe_target + ' · 订阅间隔 ' + data.sub_interval + 's';
+    renderSettingsInfo(data);
+    updateUptime();
+  }
+
+  function renderSettingsInfo(data) {
+    const rows = [
+      ['版本', data.version],
+      ['配置文件', data.config],
+      ['监听地址', data.listen],
+      ['控制接口', data.api],
+      ['选择策略', data.strategy],
+      ['选中节点', data.selected || '(无)'],
+      ['生效节点', data.effective || '(无)'],
+      ['节点 / 规则', data.nodes + ' / ' + data.rules],
+      ['默认动作', data.default],
+      ['配置代次', data.generation],
+      ['运行时长', fmtUptime(data.uptime_secs)],
+      ['历史数据库', data.db || '(已禁用)'],
+      ['保留天数', data.history_days],
+      ['测速目标', data.probe_target],
+      ['测速间隔 / 超时', data.probe_interval + 's / ' + data.probe_timeout + 's'],
+      ['订阅间隔', data.sub_interval + 's'],
+      ['订阅地址', data.subscription || '(未配置)'],
+      ['接口令牌', data.api_token ? '已启用' : '未启用'],
+    ];
+    const key = JSON.stringify(rows);
+    if (key === state.infoKey) return;
+    state.infoKey = key;
+    const dl = $('settings-info');
+    const frag = document.createDocumentFragment();
+    for (const [label, value] of rows) {
+      const row = document.createElement('div');
+      const dt = document.createElement('dt'); dt.textContent = label;
+      const dd = document.createElement('dd'); dd.textContent = String(value == null ? '-' : value);
+      row.append(dt, dd);
+      frag.appendChild(row);
+    }
+    dl.replaceChildren(frag);
+  }
+
+  function updateUptime() {
+    if (!state.startedAt) return;
+    $('side-uptime').textContent = '已运行 ' + fmtUptime(Math.floor((Date.now() - state.startedAt) / 1000));
+  }
+
+  async function loadStats() {
+    const data = await api('/stats');
+    state.stats = data;
+    $('card-up-rate').textContent = fmtRate(data.up_rate);
+    $('card-down-rate').textContent = fmtRate(data.down_rate);
+    $('card-up-total').textContent = '累计 ' + fmtBytes(data.up);
+    $('card-down-total').textContent = '累计 ' + fmtBytes(data.down);
+    $('card-conns').textContent = String(data.conns_active);
+    $('card-conns-total').textContent = '累计 ' + data.conns_total + ' 个连接';
+    $('legend-up').textContent = fmtRate(data.up_rate);
+    $('legend-down').textContent = fmtRate(data.down_rate);
+    pushSample(data.up_rate, data.down_rate);
+  }
+
+  // ---------- 流量图 ----------
+  function pushSample(up, down) {
+    const now = Date.now();
+    if (now - state.lastSampleAt < 900) return;
+    state.lastSampleAt = now;
+    state.traffic.push({ up: Number(up) || 0, down: Number(down) || 0 });
+    while (state.traffic.length > SAMPLE_WINDOW) state.traffic.shift();
+    scheduleChart();
+  }
+
+  async function seedTraffic() {
+    if (state.seeded) return;
+    state.seeded = true;
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      const data = await api('/history/traffic?since_secs=' + (now - (SAMPLE_WINDOW - 1)) + '&until_secs=' + now + '&limit=' + SAMPLE_WINDOW);
+      const samples = data.samples || [];
+      if (!samples.length || state.traffic.length > 4) return;
+      const map = new Map();
+      for (const row of samples) map.set(Number(row.ts), row);
+      const seeded = [];
+      for (let t = now - (SAMPLE_WINDOW - 1); t <= now; t++) {
+        const row = map.get(t);
+        seeded.push({ up: row ? Number(row.up) : 0, down: row ? Number(row.down) : 0 });
+      }
+      state.traffic = seeded;
+      scheduleChart();
+    } catch (error) {
+      // 历史库可能被禁用，实时样本继续工作即可。
+      console.debug('seed traffic skipped:', error.message);
+    }
+  }
+
+  function scheduleChart() {
+    if (state.chartPending) return;
+    state.chartPending = true;
+    requestAnimationFrame(() => {
+      state.chartPending = false;
+      drawTraffic();
+    });
+  }
+
+  function drawTraffic() {
+    const canvas = $('traffic-canvas');
+    if (!canvas || canvas.clientWidth === 0 || canvas.clientHeight === 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    const width = canvas.clientWidth, height = canvas.clientHeight;
+    const pixelW = Math.round(width * dpr), pixelH = Math.round(height * dpr);
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const css = getComputedStyle(document.documentElement);
+    const colUp = css.getPropertyValue('--up').trim() || '#4c8dff';
+    const colDown = css.getPropertyValue('--down').trim() || '#3fb950';
+    const colGrid = css.getPropertyValue('--border').trim() || '#1f2937';
+    const colText = css.getPropertyValue('--muted').trim() || '#8b98a9';
+    ctx.clearRect(0, 0, width, height);
+    const pad = { l: 58, r: 10, t: 10, b: 20 };
+    const chartW = Math.max(1, width - pad.l - pad.r), chartH = Math.max(1, height - pad.t - pad.b);
+    const data = state.traffic;
+    let peak = 1;
+    for (const sample of data) peak = Math.max(peak, sample.up, sample.down);
+    const max = niceMax(peak);
+    ctx.font = '11px ' + (getComputedStyle(document.body).fontFamily || 'sans-serif');
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.t + (chartH * i) / 4;
+      ctx.strokeStyle = colGrid;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, Math.round(y) + 0.5);
+      ctx.lineTo(width - pad.r, Math.round(y) + 0.5);
+      ctx.stroke();
+      ctx.fillStyle = colText;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(fmtRate(Math.round((max * (4 - i)) / 4)), pad.l - 6, y);
+    }
+    const offset = SAMPLE_WINDOW - data.length;
+    const xAt = (index) => pad.l + (chartW * index) / (SAMPLE_WINDOW - 1);
+    const yAt = (value) => pad.t + chartH - (chartH * Math.min(value, max)) / max;
+    if (data.length) {
+      for (const series of [{ key: 'up', color: colUp }, { key: 'down', color: colDown }]) {
+        const firstX = xAt(offset), lastX = xAt(offset + data.length - 1);
+        ctx.beginPath();
+        data.forEach((sample, index) => {
+          const x = xAt(offset + index), y = yAt(sample[series.key]);
+          if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.save();
+        const gradient = ctx.createLinearGradient(0, pad.t, 0, pad.t + chartH);
+        gradient.addColorStop(0, hexToRgba(series.color, 0.26));
+        gradient.addColorStop(1, hexToRgba(series.color, 0));
+        ctx.lineTo(lastX, pad.t + chartH);
+        ctx.lineTo(firstX, pad.t + chartH);
+        ctx.closePath();
+        ctx.fillStyle = gradient;
+        ctx.fill();
+        ctx.restore();
+        ctx.beginPath();
+        data.forEach((sample, index) => {
+          const x = xAt(offset + index), y = yAt(sample[series.key]);
+          if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.strokeStyle = series.color;
+        ctx.lineWidth = 1.6;
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+      }
+    }
+    ctx.fillStyle = colText;
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    ctx.fillText('-60s', pad.l, pad.t + chartH + 5);
+    ctx.textAlign = 'right';
+    ctx.fillText('现在', width - pad.r, pad.t + chartH + 5);
+  }
+
+  // ---------- 节点 ----------
+  async function loadExtraProbe() {
+    const data = await api('/probe/extra');
+    state.extraProbe = data;
+    renderGeminiCard();
+    state.nodesKey = '';
+    renderNodes();
+  }
+
+  // Gemini 评估汇总（总览卡片）。
+  function renderGeminiCard() {
+    const labels = state.extraProbe && state.extraProbe.labels;
+    const gemini = labels && labels.gemini;
+    const el = $('card-gemini');
+    if (!el) return;
+    if (gemini && gemini.evaluated > 0) {
+      el.textContent = gemini.ok + ' / ' + gemini.evaluated;
+    } else {
+      el.textContent = '未评估';
+    }
+  }
+
+  // 节点行的 Gemini 评估单元格文本。
+  function geminiCellText(node) {
+    const labels = state.extraProbe && state.extraProbe.labels;
+    const gemini = labels && labels.gemini;
+    const info = gemini && gemini.nodes && gemini.nodes[node.name];
+    if (!info) return '-';
+    if (info.ok) return info.latency_ms != null ? Number(info.latency_ms).toFixed(0) + ' ms' : 'ok';
+    return '×';
+  }
+
+  async function loadNodes() {
+    const data = await api('/nodes');
+    state.nodesMeta = data;
+    renderNodes();
+  }
+
+  function cell(text, className) {
+    const td = document.createElement('td');
+    if (className) td.className = className;
+    td.textContent = text;
+    return td;
+  }
+
+  function renderNodes() {
+    const meta = state.nodesMeta;
+    if (!meta) return;
+    const filter = ($('node-filter').value || '').trim().toLowerCase();
+    const key = JSON.stringify(meta) + '|' + filter;
+    if (key === state.nodesKey) return;
+    state.nodesKey = key;
+    for (const btn of document.querySelectorAll('#strategy-seg button')) {
+      btn.classList.toggle('active', btn.dataset.strategy === meta.strategy);
+    }
+    const body = $('nodes-body');
+    const nodes = (meta.nodes || []).filter((node) => {
+      if (!filter) return true;
+      return (node.name + ' ' + node.server + ' ' + (node.protocol || '') + ' ' + node.transport + ' ' + node.security + ' ' + (node.flow || ''))
+        .toLowerCase().includes(filter);
+    });
+    if (!nodes.length) {
+      const tr = document.createElement('tr');
+      const td = cell((meta.nodes || []).length ? '没有匹配的节点' : '尚未配置节点', 'empty');
+      td.colSpan = 8;
+      tr.appendChild(td);
+      body.replaceChildren(tr);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const node of nodes) {
+      const tr = document.createElement('tr');
+      if (node.effective) tr.className = 'current';
+      tr.append(
+        cell(node.name + (node.effective ? ' ★' : '')),
+        cell(node.server + ':' + node.port, 'mono'),
+        cell((node.protocol || '-') + ' / ' + node.transport + ' / ' + node.security + (node.flow ? ' / ' + node.flow : ''), 'mono'),
+        cell(node.latency_ms != null ? Number(node.latency_ms).toFixed(1) + ' ms' : '-', 'num'),
+        cell(geminiCellText(node), 'num'),
+      );
+      const statusTd = document.createElement('td');
+      const pill = document.createElement('span');
+      if (node.ok) {
+        pill.className = 'pill ok'; pill.textContent = '正常';
+      } else if (node.fail_streak > 0 || node.last_error) {
+        pill.className = 'pill bad'; pill.textContent = '异常';
+      } else {
+        pill.className = 'pill'; pill.textContent = '未知';
+      }
+      statusTd.appendChild(pill);
+      tr.append(statusTd, cell(node.last_error || '-', 'err'));
+      const actionTd = document.createElement('td');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = node.effective ? '当前' : '切换';
+      btn.dataset.select = node.name;
+      btn.disabled = !!node.effective && meta.strategy === 'manual';
+      actionTd.appendChild(btn);
+      tr.appendChild(actionTd);
+      frag.appendChild(tr);
+    }
+    body.replaceChildren(frag);
+  }
+
+  // ---------- 活跃连接 ----------
+  async function loadConnections() {
+    const data = await api('/connections');
+    state.connections = data.connections || [];
+    renderConnections();
+  }
+
+  function renderConnections() {
+    const filter = ($('conn-filter').value || '').trim().toLowerCase();
+    const key = JSON.stringify(state.connections) + '|' + filter;
+    if (key === state.connectionsKey) return;
+    state.connectionsKey = key;
+    const rows = state.connections.filter((item) => {
+      if (!filter) return true;
+      return (item.target + ' ' + item.action + ' ' + item.route + ' ' + (item.process || '')).toLowerCase().includes(filter);
+    });
+    $('conn-count').textContent = rows.length + ' / ' + state.connections.length + ' 条连接';
+    const body = $('conns-body');
+    if (!rows.length) {
+      const tr = document.createElement('tr');
+      const td = cell(state.connections.length ? '没有匹配的连接' : '当前没有活跃连接', 'empty');
+      td.colSpan = 8;
+      tr.appendChild(td);
+      body.replaceChildren(tr);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const item of rows) {
+      const tr = document.createElement('tr');
+      tr.append(
+        cell('#' + item.id, 'mono'),
+        cell(item.target, 'mono'),
+        cell(item.action),
+        cell(item.route),
+        cell(item.process || '-'),
+        cell(fmtDuration(item.duration_ms || 0), 'num'),
+        cell(fmtBytes(item.up), 'num'),
+        cell(fmtBytes(item.down), 'num'),
+      );
+      frag.appendChild(tr);
+    }
+    body.replaceChildren(frag);
+  }
+
+  // ---------- 日志 ----------
+  function logLine(record) {
+    const line = document.createElement('div');
+    line.className = 'log-line';
+    const time = document.createElement('span');
+    time.className = 't';
+    time.textContent = record.time || '';
+    const level = document.createElement('span');
+    level.className = 'lv lv-' + record.level;
+    level.textContent = record.level;
+    const target = document.createElement('span');
+    target.className = 'tg';
+    target.textContent = record.target;
+    const message = document.createElement('span');
+    message.textContent = record.message;
+    line.append(time, level, target, message);
+    return line;
+  }
+
+  function matchesLog(record, level, needle) {
+    if (level && record.level !== level) return false;
+    if (needle) {
+      const haystack = (record.target + ' ' + record.message).toLowerCase();
+      if (!haystack.includes(needle)) return false;
+    }
+    return true;
+  }
+
+  async function loadLogs() {
+    if (!$('log-live').checked) return;
+    const data = await api('/logs?since=' + state.logSeq + '&limit=500');
+    const records = data.records || [];
+    if (!records.length) return;
+    for (const record of records) {
+      if (record.seq > state.logSeq) state.logSeq = record.seq;
+    }
+    appendLogs(records);
+  }
+
+  function appendLogs(records) {
+    const level = $('log-level').value;
+    const needle = ($('log-filter').value || '').trim().toLowerCase();
+    const container = $('logs');
+    const frag = document.createDocumentFragment();
+    for (const record of records) {
+      state.logs.push(record);
+      if (matchesLog(record, level, needle)) frag.appendChild(logLine(record));
+    }
+    if (state.logs.length > MAX_LOGS) state.logs.splice(0, state.logs.length - MAX_LOGS);
+    if (frag.childNodes.length) {
+      const follow = $('log-follow').checked;
+      const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+      container.appendChild(frag);
+      while (container.childNodes.length > MAX_LOGS) container.removeChild(container.firstChild);
+      if (follow && nearBottom) container.scrollTop = container.scrollHeight;
+    }
+    renderMiniLogs();
+    $('log-count').textContent = state.logs.length + ' 条 · seq ' + state.logSeq;
+  }
+
+  function renderLogsAll() {
+    const level = $('log-level').value;
+    const needle = ($('log-filter').value || '').trim().toLowerCase();
+    const container = $('logs');
+    const frag = document.createDocumentFragment();
+    for (const record of state.logs) {
+      if (matchesLog(record, level, needle)) frag.appendChild(logLine(record));
+    }
+    container.replaceChildren(frag);
+    if ($('log-follow').checked) container.scrollTop = container.scrollHeight;
+    state.logFilterKey = level + '|' + needle;
+  }
+
+  function renderMiniLogs() {
+    const box = $('mini-logs');
+    const recent = state.logs.slice(-8);
+    const frag = document.createDocumentFragment();
+    for (const record of recent) frag.appendChild(logLine(record));
+    if (!recent.length) {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.textContent = '暂无日志';
+      frag.appendChild(empty);
+    }
+    box.replaceChildren(frag);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  // ---------- 系统集成 ----------
+  async function setProxyMode(mode) {
+    if (mode === 'off') {
+      await api('/system-proxy/disable', { method: 'POST' });
+    } else {
+      await api('/system-proxy/enable?mode=' + mode, { method: 'POST' });
+    }
+    const labels = { off: '直连', pac: 'PAC', geo: '非国内（GEO）', global: '全局' };
+    toast('系统代理已切换：' + (labels[mode] || mode));
+    state.sysproxy = null;
+    await loadIntegration();
+  }
+
+  async function loadIntegration() {
+    const results = await Promise.allSettled([api('/system-proxy'), api('/autostart'), api('/proxy-bypass')]);
+    if (results[0].status === 'fulfilled') {
+      state.sysproxy = results[0].value;
+      const modeText = { off: '直连', pac: 'PAC', geo: '非国内（GEO）', global: '全局' };
+      const mode = state.sysproxy.mode || (state.sysproxy.enabled ? 'global' : 'off');
+      $('sysproxy-state').textContent = modeText[mode] + ' · ' + (state.sysproxy.enabled
+        ? '已启用 · ' + (state.sysproxy.server || state.sysproxy.pac_url || '')
+        : '未启用');
+      for (const btn of document.querySelectorAll('#sysproxy-seg button')) {
+        btn.classList.toggle('active', btn.dataset.mode === mode);
+      }
+    } else {
+      $('sysproxy-state').textContent = '读取失败：' + results[0].reason.message;
+    }
+    if (results[1].status === 'fulfilled') {
+      $('autostart-state').textContent = results[1].value.enabled
+        ? '已启用 · ' + (results[1].value.command || '')
+        : '未启用';
+    } else {
+      $('autostart-state').textContent = '读取失败：' + results[1].reason.message;
+    }
+    // 例外规则（老版本 daemon 无此端点时静默降级）。
+    if (results[2].status === 'fulfilled') {
+      state.bypass = results[2].value.bypass || [];
+      renderBypassList();
+    }
+  }
+
+  // ---------- 例外规则 ----------
+  /// HTML 转义（条目来自配置文件，防止注入）。
+  function escapeHtml(text) {
+    return String(text)
+      .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+  }
+
+  function renderBypassList() {
+    const list = $('bypass-list');
+    if (!list) return;
+    const items = state.bypass || [];
+    if (!items.length) {
+      list.innerHTML = '<li class="muted">暂无例外条目</li>';
+      return;
+    }
+    list.innerHTML = items
+      .map((entry, index) =>
+        '<li><code>' + escapeHtml(entry) + '</code>' +
+        '<button type="button" data-action="bypass-remove" data-index="' + index + '">删除</button></li>')
+      .join('');
+  }
+
+  async function addBypassEntry() {
+    const input = $('bypass-input');
+    const entry = (input.value || '').trim();
+    if (!entry) { toast('请输入域名或 ip: 网段'); return; }
+    state.bypass = state.bypass || [];
+    if (state.bypass.includes(entry.toLowerCase())) { toast('该条目已存在'); input.value = ''; return; }
+    state.bypass.push(entry.toLowerCase());
+    input.value = '';
+    renderBypassList();
+  }
+
+  async function saveBypass() {
+    const items = state.bypass || [];
+    await api('/proxy-bypass/set?items=' + encodeURIComponent(items.join(',')), { method: 'POST' });
+    toast('例外规则已保存（' + items.length + ' 条）');
+    await loadIntegration();
+  }
+
+  async function removeBypassEntry(index) {
+    state.bypass = (state.bypass || []).filter((_, i) => i !== index);
+    renderBypassList();
+  }
+
+  // ---------- 应用规则（按进程分流） ----------
+  function renderProcessList() {
+    const list = $('process-list');
+    if (!list) return;
+    const items = state.processRules || [];
+    if (!items.length) {
+      list.innerHTML = '<li class="muted">暂无进程规则</li>';
+      return;
+    }
+    list.innerHTML = items
+      .map((entry, index) =>
+        '<li><code>' + escapeHtml(entry.process) + '</code><span class="muted">' +
+        escapeHtml(entry.action) + '</span>' +
+        '<button type="button" data-action="process-remove" data-index="' + index + '">删除</button></li>')
+      .join('');
+  }
+
+  function addProcessRule() {
+    const input = $('process-input');
+    const text = (input.value || '').trim().toLowerCase();
+    if (!text) { toast('请输入 进程名:动作'); return; }
+    const parts = text.split(':');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) { toast('格式应为 进程名:动作'); return; }
+    state.processRules = state.processRules || [];
+    if (state.processRules.some((item) => item.process === parts[0])) {
+      toast('该进程规则已存在');
+      input.value = '';
+      return;
+    }
+    state.processRules.push({ process: parts[0], action: parts[1] });
+    input.value = '';
+    renderProcessList();
+  }
+
+  async function saveProcessRules() {
+    const items = state.processRules || [];
+    const query = items.map((item) => item.process + ':' + item.action).join(',');
+    await api('/config/process-rules?items=' + encodeURIComponent(query), { method: 'POST' });
+    toast('应用规则已保存（' + items.length + ' 条）');
+    await loadSettings();
+  }
+
+  function removeProcessRule(index) {
+    state.processRules = (state.processRules || []).filter((_, i) => i !== index);
+    renderProcessList();
+  }
+
+  // ---------- 配置档案 ----------
+  function renderProfileList() {
+    const list = $('profile-list');
+    if (!list) return;
+    const profiles = state.profiles || [];
+    const current = state.currentProfile || '';
+    $('profile-state').textContent = current ? ('当前：' + current) : '当前：默认配置';
+    if (!profiles.length) {
+      list.innerHTML = '<li class="muted">尚无档案，先「另存为」当前配置</li>';
+      return;
+    }
+    list.innerHTML = profiles
+      .map((name) =>
+        '<li><code>' + escapeHtml(name) + '</code>' +
+        '<button type="button" data-action="profile-switch" data-name="' + escapeHtml(name) + '">切换</button></li>')
+      .join('');
+  }
+
+  async function switchProfile(name) {
+    await api('/profile/switch?name=' + encodeURIComponent(name), { method: 'POST' });
+    toast('已切换到配置：' + name);
+    await loadSettings();
+  }
+
+  async function profileSave() {
+    const input = $('profile-input');
+    const name = (input.value || '').trim();
+    if (!name) { toast('请输入档案名'); return; }
+    await api('/profile/save?name=' + encodeURIComponent(name), { method: 'POST' });
+    input.value = '';
+    toast('已保存配置档案：' + name);
+    await loadSettings();
+  }
+
+  async function profileCreate() {
+    const input = $('profile-input');
+    const name = (input.value || '').trim();
+    if (!name) { toast('请输入档案名'); return; }
+    await api('/profile/create?name=' + encodeURIComponent(name), { method: 'POST' });
+    input.value = '';
+    toast('已新建配置档案：' + name);
+    await loadSettings();
+  }
+
+  // ---------- 探测参数 ----------
+  async function saveProbeSettings() {
+    const target = ($('probe-target-input').value || '').trim();
+    const subscription = ($('subscription-input').value || '').trim();
+    if (target) {
+      await api('/config/set?key=probe_target&value=' + encodeURIComponent(target), { method: 'POST' });
+    }
+    await api('/config/set?key=subscription&value=' + encodeURIComponent(subscription), { method: 'POST' });
+    toast('探测参数已保存');
+    await loadSettings();
+  }
+
+  async function loadSettings() {
+    const results = await Promise.allSettled([api('/config'), api('/profiles')]);
+    if (results[0].status === 'fulfilled') {
+      const config = results[0].value;
+      state.processRules = config.process_rules || [];
+      state.profiles = config.profiles || [];
+      state.currentProfile = config.current_profile || '';
+      $('probe-state').textContent = '探测目标：' + (config.probe_target || '-') +
+        ' · 间隔：' + (config.probe_interval || 0) + 's';
+      const targetInput = $('probe-target-input');
+      if (targetInput && document.activeElement !== targetInput) {
+        targetInput.value = config.probe_target || '';
+      }
+      const subInput = $('subscription-input');
+      if (subInput && document.activeElement !== subInput) {
+        subInput.value = config.subscription || '';
+      }
+      renderProcessList();
+    }
+    if (results[1].status === 'fulfilled') {
+      state.profiles = results[1].value.profiles || state.profiles || [];
+      state.currentProfile = results[1].value.current || state.currentProfile || '';
+    }
+    renderProfileList();
+  }
+
+  // ---------- 节点池（跳板） ----------
+  const POOL_RISK_TEXT = [
+    '高风险提示：启用后，本机会在连接 WiFi 时注册为公开的跳板节点，别人可以通过你的出口访问网络。',
+    '',
+    '风险：',
+    '· 出口不可信：对方能看到使用者的目标域名、SNI 与流量特征；',
+    '· 稳定性差：家庭宽带可能随时断线、出口 IP 变化；',
+    '· 连带风险：他人借你的出口可能触发运营商风控、封 IP 或投诉；',
+    '· 仅在 WiFi 下注册，并且不会开放家庭 / 公司内网访问。',
+    '',
+    '建议：长期稳定使用请选择通用机场（商业节点），跳板仅作应急补充。',
+    '',
+    '确认启用？',
+  ].join('\n');
+
+  async function loadPool() {
+    const data = await api('/pool');
+    state.pool = data;
+    const stateText = {
+      disabled: '未启用',
+      idle: '已启用 · 等待注册',
+      active: data.draining ? '已注册 · 云端要求停止接收新连接' : '已注册为跳板节点',
+      fatal: '已停用：令牌或权限被拒绝，请检查设备令牌',
+    }[data.state] || data.state;
+    $('pool-state').textContent = stateText + (data.enabled ? '' : '（总开关关闭）');
+    const wifiText = {
+      connected: '已连接 WiFi',
+      disconnected: '未连接 WiFi（不会注册）',
+      unknown: '无法判定（不会注册）',
+    }[data.wifi] || data.wifi;
+    $('pool-wifi').textContent = wifiText;
+    $('pool-agent').textContent = data.agent_id ? '节点标识 ' + data.agent_id : '节点标识未生成';
+    const policy = [];
+    if (data.max_bandwidth_kbps) policy.push('带宽上限 ' + data.max_bandwidth_kbps + ' kbps');
+    if (data.max_conns) policy.push('并发上限 ' + data.max_conns);
+    if (data.daily_quota_mb) policy.push('日流量上限 ' + data.daily_quota_mb + ' MB');
+    if (data.blocked_ports && data.blocked_ports.length) policy.push('禁用端口 ' + data.blocked_ports.join(','));
+    if (data.heartbeat_interval_secs) policy.push('心跳 ' + data.heartbeat_interval_secs + 's');
+    $('pool-policy').textContent = policy.length ? policy.join(' · ') : '云端尚未下发限流策略';
+    $('pool-error').textContent = data.last_error ? ('最近错误：' + data.last_error) : '';
+    if (!state.poolFormTouched) {
+      $('pool-url').value = state.status && state.status.pool_url ? state.status.pool_url : '';
+      $('pool-name').value = state.status && state.status.pool_name ? state.status.pool_name : '';
+    }
+  }
+
+  async function savePoolSettings() {
+    const params = new URLSearchParams();
+    const url = $('pool-url').value.trim();
+    const token = $('pool-token').value.trim();
+    const name = $('pool-name').value.trim();
+    if (url) params.set('url', url);
+    if (token) params.set('token', token);
+    if (name) params.set('name', name);
+    if (!params.toString()) {
+      toast('没有需要保存的改动', true);
+      return;
+    }
+    await api('/pool/settings?' + params.toString(), { method: 'POST' });
+    $('pool-token').value = '';
+    state.poolFormTouched = false;
+    toast('节点池设置已保存');
+    await Promise.all([loadPool(), loadStatus()]);
+  }
+
+  async function enablePool() {
+    if (!window.confirm(POOL_RISK_TEXT)) return;
+    await api('/pool/enable?ack=1', { method: 'POST' });
+    toast('已启用：连接 WiFi 时将注册为跳板节点');
+    await Promise.all([loadPool(), loadStatus()]);
+  }
+
+  async function disablePool() {
+    await api('/pool/disable', { method: 'POST' });
+    toast('已停用节点池');
+    await Promise.all([loadPool(), loadStatus()]);
+  }
+
+  // ---------- 视图与交互 ----------
+  function switchView(view) {
+    if (!VIEW_META[view] || state.view === view) return;
+    state.view = view;
+    for (const btn of document.querySelectorAll('#nav button')) {
+      btn.classList.toggle('active', btn.dataset.view === view);
+    }
+    for (const section of document.querySelectorAll('.view')) {
+      section.classList.toggle('active', section.id === 'view-' + view);
+    }
+    $('view-title').textContent = VIEW_META[view][0];
+    $('view-sub').textContent = VIEW_META[view][1];
+    state.nodesKey = '';
+    state.connectionsKey = '';
+    tick(true);
+    if (view === 'overview') scheduleChart();
+    // 设置页需要配置与档案数据。
+    if (view === 'settings') {
+      loadIntegration().catch((error) => toast(error.message, true));
+      loadSettings().catch((error) => toast(error.message, true));
+    }
+  }
+
+  function toggleTheme() {
+    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem('br_theme', next);
+    scheduleChart();
+  }
+
+  function setBusy(action, busy) {
+    for (const btn of document.querySelectorAll('[data-action="' + action + '"]')) {
+      btn.disabled = busy;
+    }
+  }
+
+  async function setStrategy(value) {
+    await api('/strategy?value=' + encodeURIComponent(value), { method: 'POST' });
+    toast('选择策略已切换为 ' + (value === 'auto' ? '自动' : '手动'));
+    state.nodesKey = '';
+    await Promise.all([loadNodes(), loadStatus()]);
+  }
+
+  async function selectNode(name) {
+    await api('/select?name=' + encodeURIComponent(name), { method: 'POST' });
+    toast('已切换到节点：' + name);
+    state.nodesKey = '';
+    await Promise.all([loadNodes(), loadStatus()]);
+  }
+
+  const ACTIONS = {
+    async probe() {
+      const result = await api('/probe', { method: 'POST', timeout: 60000 });
+      toast('测速完成：' + result.probed + ' 个节点');
+      state.nodesKey = '';
+      await Promise.all([loadNodes(), loadStatus()]);
+    },
+    async 'sub-update'() {
+      const result = await api('/subscription/update', { method: 'POST', timeout: 60000 });
+      toast('订阅已更新：' + result.nodes + ' 个节点' + (result.from_cache ? '（来自缓存）' : ''));
+      state.nodesKey = '';
+      await Promise.all([loadNodes(), loadStatus()]);
+    },
+    async 'probe-gemini'() {
+      setBusy('probe-gemini', true);
+      try {
+        const target = 'gemini.google.com:443';
+        const result = await api('/probe/extra?label=gemini&target=' + encodeURIComponent(target), { method: 'POST', timeout: 90000 });
+        toast('Gemini 评估完成：' + result.reachable + ' / ' + result.evaluated + ' 个节点可连');
+        state.extraProbe = null;
+        await loadExtraProbe();
+      } finally {
+        setBusy('probe-gemini', false);
+      }
+    },
+    async reload() {
+      const result = await api('/reload', { method: 'POST' });
+      toast('配置已重载：' + result.nodes + ' 个节点 / ' + result.rules + ' 条规则');
+      state.nodesKey = '';
+      state.infoKey = '';
+      await Promise.all([loadNodes(), loadStatus()]);
+    },
+    async prune() {
+      const result = await api('/prune', { method: 'POST' });
+      toast('已清理过期历史：' + result.pruned + ' 条');
+    },
+    async 'clear-history'() {
+      if (!window.confirm('确定清空全部历史记录（流量、测速、历史日志）？此操作不可恢复。')) return;
+      const result = await api('/history/clear', { method: 'POST' });
+      toast('历史已清空：流量 ' + result.traffic + ' / 测速 ' + result.latency + ' / 日志 ' + result.logs);
+    },
+    async shutdown() {
+      if (!window.confirm('确定停止守护进程？代理将立即中断。')) return;
+      await api('/shutdown', { method: 'POST' });
+      toast('守护进程正在退出');
+    },
+    async 'pool-enable'() {
+      await enablePool();
+    },
+    async 'pool-disable'() {
+      await disablePool();
+    },
+    async 'pool-save'() {
+      await savePoolSettings();
+    },
+    async shortcut() {
+      const result = await api('/shortcut', { method: 'POST' });
+      toast('已创建快捷方式：' + result.created);
+    },
+    async 'sysproxy-direct'() {
+      await setProxyMode('off');
+    },
+    async 'sysproxy-pac'() {
+      await setProxyMode('pac');
+    },
+    async 'sysproxy-geo'() {
+      await setProxyMode('geo');
+    },
+    async 'sysproxy-global'() {
+      await setProxyMode('global');
+    },
+    async 'sysproxy-toggle'() {
+      if (!state.sysproxy) await loadIntegration();
+      const enabled = !!(state.sysproxy && state.sysproxy.enabled);
+      await api(enabled ? '/system-proxy/disable' : '/system-proxy/enable', { method: 'POST' });
+      toast(enabled ? '系统代理已停用' : '系统代理已启用');
+      await loadIntegration();
+    },
+    async 'autostart-enable'() {
+      await api('/autostart/enable', { method: 'POST' });
+      toast('开机自启已启用');
+      await loadIntegration();
+    },
+    async 'autostart-disable'() {
+      await api('/autostart/disable', { method: 'POST' });
+      toast('开机自启已停用');
+      await loadIntegration();
+    },
+    async 'log-clear'() {
+      state.logs = [];
+      $('logs').replaceChildren();
+      renderMiniLogs();
+      $('log-count').textContent = '0 条 · seq ' + state.logSeq;
+    },
+    async 'bypass-add'() {
+      await addBypassEntry();
+    },
+    async 'bypass-save'() {
+      await saveBypass();
+    },
+    async 'process-add'() {
+      addProcessRule();
+    },
+    async 'process-save'() {
+      await saveProcessRules();
+    },
+    async 'profile-save'() {
+      await profileSave();
+    },
+    async 'profile-create'() {
+      await profileCreate();
+    },
+    async 'probe-save'() {
+      await saveProbeSettings();
+    },
+  };
+
+  async function runAction(name, button) {
+    const handler = ACTIONS[name];
+    if (!handler) { toast('未知操作：' + name, true); return; }
+    if (button) button.disabled = true;
+    try {
+      await handler();
+    } catch (error) {
+      toast(error.message || String(error), true);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  let logFilterTimer = 0;
+  function bindEvents() {
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      if (button.dataset.view) { switchView(button.dataset.view); return; }
+      if (button.dataset.goto) { switchView(button.dataset.goto); return; }
+      if (button.dataset.strategy) {
+        setStrategy(button.dataset.strategy).catch((error) => toast(error.message, true));
+        return;
+      }
+      if (button.dataset.select) {
+        selectNode(button.dataset.select).catch((error) => toast(error.message, true));
+        return;
+      }
+      if (button.dataset.action === 'bypass-remove') {
+        removeBypassEntry(Number(button.dataset.index)).catch((error) => toast(error.message, true));
+        return;
+      }
+      if (button.dataset.action === 'process-remove') {
+        removeProcessRule(Number(button.dataset.index));
+        return;
+      }
+      if (button.dataset.action === 'profile-switch') {
+        switchProfile(button.dataset.name).catch((error) => toast(error.message, true));
+        return;
+      }
+      if (button.dataset.action) { runAction(button.dataset.action, button); }
+    });
+
+    $('btn-refresh').addEventListener('click', () => { tick(true); toast('已刷新'); });
+    $('btn-theme').addEventListener('click', toggleTheme);
+    $('btn-token').addEventListener('click', () => {
+      state.token = $('token-input').value.trim();
+      if (state.token) localStorage.setItem('br_token', state.token);
+      else localStorage.removeItem('br_token');
+      $('token-bar').classList.remove('show');
+      $('token-input').value = '';
+      toast('令牌已保存');
+      tick(true);
+    });
+    $('token-input').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') $('btn-token').click();
+    });
+
+    $('node-filter').addEventListener('input', renderNodes);
+    $('conn-filter').addEventListener('input', renderConnections);
+    for (const id of ['pool-url', 'pool-token', 'pool-name']) {
+      $(id).addEventListener('input', () => { state.poolFormTouched = true; });
+    }
+    $('log-level').addEventListener('change', renderLogsAll);
+    $('log-filter').addEventListener('input', () => {
+      clearTimeout(logFilterTimer);
+      logFilterTimer = setTimeout(renderLogsAll, 150);
+    });
+    $('log-live').addEventListener('change', () => { if ($('log-live').checked) tick(true); });
+
+    document.addEventListener('keydown', (event) => {
+      const tag = (event.target && event.target.tagName) || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.ctrlKey || event.metaKey || event.altKey) return;
+      const views = ['overview', 'nodes', 'connections', 'logs', 'settings'];
+      if (event.key >= '1' && event.key <= '5') { switchView(views[Number(event.key) - 1]); return; }
+      if (event.key === 't' || event.key === 'T') { toggleTheme(); return; }
+      if (event.key === 'r' || event.key === 'R') { tick(true); toast('已刷新'); return; }
+      if (event.key === '/') {
+        const input = document.querySelector('.view.active input');
+        if (input) { event.preventDefault(); input.focus(); }
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) tick(true);
+    });
+    if (window.ResizeObserver) {
+      new ResizeObserver(scheduleChart).observe(document.querySelector('.chart-wrap'));
+    } else {
+      window.addEventListener('resize', scheduleChart);
+    }
+  }
+
+  function init() {
+    const savedTheme = localStorage.getItem('br_theme');
+    if (savedTheme === 'light' || savedTheme === 'dark') document.documentElement.dataset.theme = savedTheme;
+    // 支持通过 /ui?token=xxx 直接带入访问令牌（桌面端内嵌面板、路由器面板链接），
+    // 写入 localStorage 后把 token 从地址栏移除，避免留在浏览器历史里
+    const params = new URLSearchParams(window.location.search);
+    const queryToken = (params.get('token') || '').trim();
+    if (queryToken) {
+      state.token = queryToken;
+      localStorage.setItem('br_token', queryToken);
+      params.delete('token');
+      const rest = params.toString();
+      const clean = window.location.pathname + (rest ? '?' + rest : '') + window.location.hash;
+      if (window.history && window.history.replaceState) window.history.replaceState(null, '', clean);
+    } else {
+      state.token = localStorage.getItem('br_token') || '';
+    }
+    bindEvents();
+    renderMiniLogs();
+    tick(true);
+    seedTraffic();
+    setInterval(() => tick(false), 250);
+    setInterval(updateUptime, 1000);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

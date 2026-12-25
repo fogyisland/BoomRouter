@@ -1,0 +1,335 @@
+# BoomingRouter
+
+轻量级代理客户端（Windows 桌面 / 路由器 / Android）：目标是替代结构复杂、长时间运行后越来越卡的 v2rayNG。
+代理内核完全自研（Rust），不依赖 Xray-core / sing-box 进程，也不依赖外部 TLS 库的握手实现。
+
+同一套内核提供三种形态：
+
+- **Windows 桌面版**：WPF 图形客户端 `BoomingRouter.exe`（`wpf/BoomingRouter.Desktop/`，启动/停止守护进程、
+  状态与流量卡片、节点切换、内嵌 WebView2 面板、托盘图标），底层是 `br-daemon.exe` + `br-cli.exe`
+  （系统托盘、系统代理、开机自启、TUN）。另有纯 Rust 轻量客户端 `br-desktop.exe`
+  （`crates/br-desktop/`，egui + Win32 托盘，节点列表/测速/切换/流量统计/系统代理三态）。
+- **路由器版**：`Up/router/` 下的 musl 静态二进制（x86_64 / aarch64 / armv7），
+  带 `install.sh`、OpenWrt procd 与 systemd 服务脚本，见 `deploy/router/README.md`；
+  小米 BE6500（MiWiFi 原厂固件）专用部署见 `deploy/router/be6500/README.md`。
+- **Android 版**：`BoomingRouter.apk`（`VpnService` + JNI 嵌入守护进程 + WebView 面板），
+  见 `deploy/android/README.md`。
+
+## 功能总览
+
+### 协议与传输
+
+- **VLESS** over `TCP + TLS`、`WS + TLS`、`HTTPUpgrade + TLS`、`gRPC + TLS`、`XHTTP + TLS`、
+  `REALITY`（`X25519MLKEM768` / `X25519`），以及 `REALITY + Vision` / `TLS + Vision`
+  （`xtls-rprx-vision`）。
+- **Trojan**：`trojan://` 链接，支持 `TCP / WS / gRPC` 传输与 TLS 层；请求头按规范使用
+  `hex(SHA224(password))`（自研 SHA-224）。
+- **Shadowsocks**：`ss://`（SIP002 与旧版两种写法），支持 `aes-128-gcm` / `aes-256-gcm` /
+  `chacha20-poly1305`（2017 版，`EVP_BytesToKey` + `HKDF-SHA1`）与 `2022-blake3-aes-128-gcm` /
+  `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`（`blake3::derive_key`）。
+- **SOCKS5 / HTTP 出站**：`socks5://`（含用户名密码认证）与 `http(s)://` 正向代理。
+- **VMess**：`vmess://`（Base64 JSON）链接可解析；AEAD 握手已实现（自研嵌套 HMAC-SHA256 KDF、
+  AES-128-GCM 头封装、`aes-128-gcm` / `chacha20-poly1305` 分块载荷）；经典 UDP
+  （`Command=UDP`，每条报文一个载荷块，上限 8174 字节）已实现。
+- **WireGuard / Hysteria2 / TUIC**：链接与参数可解析（`wireguard://`、`hy2://`、`tuic://`），
+  拨号实现待补（分别依赖系统 WireGuard 接口与自研 QUIC 传输层）。
+- **TLS 1.3 客户端**：自研最小实现，套件
+  `TLS_AES_128_GCM_SHA256` / `TLS_AES_256_GCM_SHA384` / `TLS_CHACHA20_POLY1305_SHA256`。
+- **浏览器指纹**：ClientHello 轮廓可选 `chrome` / `edge` / `firefox` / `safari` / `ios` /
+  `android` / `randomized`（在非 Chrome 轮廓间随机挑选）。
+- **VLESS Encryption**（`mlkem768x25519plus`）：自研 ML-KEM-768 + X25519 握手，
+  模式 `native` / `xorpub` / `random`，支持 `1rtt` 与 `0rtt`（票据复用）。
+- **Mux 多路复用**：Xray `xmux` 协议，单条物理连接承载多条 TCP 逻辑流。
+- **UDP**：SOCKS5 `UDP ASSOCIATE` + VLESS UDP（`Command=UDP`），逐目标独立上游。
+
+### 平台管理
+
+- 本地 **SQLite** 历史库：日志、流量采样、测速结果、订阅历史，按保留期自动清理。
+- **分流规则**：`domain:` / `full:` / `keyword:` / `ip:<cidr>` / `port:` / `process:<exe>`，
+  动作为 `direct | proxy | block`，首条命中优先。
+- **按应用代理**：识别发起连接的本地进程（`GetExtendedTcpTable` + PID 反查），
+  例如 `rule process:chrome.exe direct`。
+- 节点导入与**订阅**（明文或整体 Base64 链接列表、Clash / Clash Meta YAML），支持**定时自动更新**。
+- **自动选优 / 故障切换**：按测速延迟与失败次数挑选节点，单节点失败自动换节点重试。
+- **本地控制接口**（HTTP，可选 `api_token` 鉴权）+ 内嵌 **Web 管理面板**（`/ui`）。
+- **CLI 工具** `br-cli`：节点、规则、订阅、测速、统计、历史、开关系统代理等。
+
+### 桌面与系统能力
+
+- **系统代理**：一键开关 Windows Internet 选项，支持全局（`ProxyEnable` / `ProxyServer`）与
+  PAC 模式（`AutoConfigURL` 指向 daemon 的 `GET /pac`，把 `rule` 分流规则编译成 `FindProxyForURL`）。
+- **开机自启**：`HKCU\...\CurrentVersion\Run` 注册项。
+- **桌面快捷方式**：通过 `IShellLinkW` 生成 `.lnk`。
+- **系统托盘图标**：右键菜单可打开面板、开关系统代理 / 开机自启、退出守护进程。
+- **终端管理界面（TUI）**：`br-cli tui`，实时展示节点、流量、规则与日志。
+- **TUN 透明代理**：IPv4 的 TCP / UDP 经代理转发（需要管理员权限与 `wintun.dll`）。
+
+### 云端节点池（跳板，高风险）
+
+- **agent 侧**：`br-core::pool::relay_agent` 主动连接中继、按需建立出口隧道（私网阻断双端校验）。
+- **服务端** `br-relay`（`crates/br-relay/`）：控制面（注册 / 心跳 / 注销、节点列表、隧道票据）
+  + 数据面（agent 反向隧道、四层转发、私网阻断、负载调度），详见 docs/relay.md。
+
+- 本机在**连接 WiFi** 时可注册为云端节点池里的「跳板节点」，为他人提供出口；
+  非 WiFi（有线 / 蜂窝）环境自动注销，云端接口契约见 `docs/pool-api.md`。
+- **风险提示（界面与文档均强制展示）**：跳板出口不可信、稳定性不可靠，仅适合应急或补充使用，
+  长期稳定使用请优先选择**通用机场**（商业节点）；他人借你的出口可能触发运营商风控、封 IP 或投诉。
+- 开启跳板必须显式确认风险：面板弹出二次确认，控制接口要求 `POST /pool/enable?ack=1`。
+- WiFi 判定：Windows 走 Native WiFi（WLAN API），Linux / 路由器读 `/sys/class/net`，
+  Android 由系统 `ConnectivityManager` 判定后注入内核。
+
+## 目录结构
+
+```
+crates/br-core/    协议与核心实现（TLS/REALITY、VLESS、Trojan、Shadowsocks、SOCKS5/HTTP 出站、
+                   WS、HTTPUpgrade、gRPC、XHTTP、Mux、VLESS Encryption、Vision、分流、配置、
+                   SOCKS5/HTTP 入站握手、中继、HTTP 客户端、节点模型与链接解析）
+crates/br-daemon/  守护进程：混合入站监听、本地控制接口、状态与热重载、TUN（Windows Wintun / Linux /dev/net/tun）、
+                   节点池（跳板）接入与 WiFi 判定
+crates/br-cli/     命令行工具（br-cli）与终端管理界面
+crates/br-desktop/ 纯 Rust 桌面客户端（egui + Win32 托盘，连接 daemon 控制接口）
+crates/br-android/ Android JNI 桥：把守护进程嵌入 VpnService（cdylib）
+android/           Android Gradle 工程（VpnService + WebView 面板）
+wpf/BoomingRouter.Desktop/  Windows 桌面图形客户端（.NET 8 WPF + WebView2）
+deploy/router/     路由器安装脚本、OpenWrt procd / systemd 服务、示例配置与说明
+deploy/router/be6500/  小米 BE6500（MiWiFi 原厂固件）专用安装/守护/卸载脚本与说明
+deploy/android/    Android 版说明
+scripts/build.ps1         Windows 唯一构建入口
+scripts/package.ps1       质量门禁 + 生成 Up/ 部署包
+scripts/build-wpf.ps1     构建 WPF 图形客户端并合并 br-daemon / br-cli
+scripts/build-android.ps1 交叉编译 br-android 并输出 jniLibs
+scripts/build-router.sh   在 WSL / Linux 交叉编译路由器 musl 二进制
+scripts/check-router.sh   在 WSL 中对 Linux 目标做 cargo check
+```
+
+## 构建
+
+需要 Rust 工具链（`rustc` / `cargo`，目标 `x86_64-pc-windows-gnu`）。
+统一通过 `scripts/build.ps1` 构建：
+
+```powershell
+# 运行全部测试
+.\scripts\build.ps1 test
+
+# 调试构建 / 发布构建
+.\scripts\build.ps1 build
+.\scripts\build.ps1 build --release
+
+# 系统代理不可用时加 -Direct（设 NO_PROXY=*，cargo 直连 crates.io）
+.\scripts\build.ps1 -Direct build --release
+
+# 运行某个测试或示例（参数前用 -- 分隔）
+.\scripts\build.ps1 test -- -p br-core
+```
+
+构建产物位于 `target\x86_64-pc-windows-gnu\<profile>\br-daemon.exe` 与 `br-cli.exe`。
+
+`build.ps1` 说明：
+
+- 当 Rust 工具链路径包含非 ASCII 字符（如中文用户名）时，MinGW `ld` 在链接行长到需要响应文件时会出错。
+  脚本会自动在项目根目录创建 `.toolchain` 目录联接，并编译极小的 `scripts/rustc_wrapper.rs`，
+  通过 `RUSTC_WRAPPER` 为每�� `rustc` 调用追加 `--sysroot <ASCII 路径>`。传 `-NoSysroot` 可跳过此逻辑。
+- Windows 上杀毒软件会短暂占用 `target/` 里的中间产物，脚本会自动重试若干次；
+  同时关闭增量编译（`CARGO_INCREMENTAL=0`）以减少中间文件。
+- 调试用示例：`.\scripts\build.ps1 run --example tls_probe -- --help`。
+
+## 部署包
+
+```powershell
+.\scripts\package.ps1 -Direct
+```
+
+脚本按顺序执行质量门禁（**本地**完成，服务器只负责运行）：
+
+1. `cargo clippy --all-targets -- -D warnings`
+2. `cargo test`
+3. `cargo build --release`（输出到 `target/pkg/`）
+
+全部通过后才会生成部署包到 `Up/`，并打印文件数量与更新时间。任一步失败都不会产出部署包：
+
+- `Up/br-daemon.exe`、`Up/br-cli.exe`、`Up/br-desktop.exe`、`Up/br.conf.sample`、`Up/README.md`
+- `Up/wpf/`：WPF 图形客户端及其自带的 `br-daemon.exe` / `br-cli.exe` / `br.conf.sample`，
+  另有 `Up/BoomingRouter-Windows.zip` 便于分发
+- `Up/router/`：三架构 musl 二进制、通用安装脚本、`be6500/` 专用脚本与
+  `boomingrouter-be6500.tar.gz` 单文件部署包
+- `Up/BoomingRouter.apk`：Android 安装包
+
+`br-desktop.exe` 是纯 Rust（egui）桌面客户端：与 daemon 同目录放一份 `br.conf`
+（或位于 `%APPDATA%\BoomingRouter\br.conf`）即可运行，自动读取其中的 `api` 与
+`api_token` 连接控制接口。提供节点列表 / 全部测速 / 节点切换 / 流量统计，
+以及系统代理三态切换（直连 / PAC / 全局）。关闭窗口即最小化到托盘，
+托盘右键可恢复窗口或退出。
+
+## 配置
+
+默认配置文件为当前目录的 `br.conf`，可用 `--config <path>` / `-c` 或环境变量 `BR_CONFIG` 指定。
+配置为行式文本，`#` 开头为注释，空行忽略（兼容 UTF-8 BOM）：
+
+```text
+listen 127.0.0.1:10808
+api 127.0.0.1:9090
+selected 香港-01
+subscription https://example.com/sub
+default proxy
+node vless://uuid@host:443?encryption=none&security=tls&sni=example.com&type=tcp#香港-01
+rule domain:cn direct
+rule process:chrome.exe direct
+```
+
+- `listen <addr>`：混合 SOCKS5 / HTTP 代理监听地址，修改后需重启守护进程生效。
+- `api <addr>`：本地控制接口监听地址。
+- `selected <name>`：当前选中节点名；`proxy` 的流量使用该节点。
+- `subscription <url>`：订阅地址（`br-cli sub update` 拉取并替换节点）。
+- `sub_interval <秒>`：订阅自动更新间隔（`0` 表示只手动更新）。
+- `default <action>`：未命中任何规则时的动作，`direct | proxy | block`。
+- `api_token <token>`：控制接口访问令牌（留空表示不校验，仅接受回环连接）。
+- `db off` / `db <路径>`：关闭历史库或指定 SQLite 文件路径。
+- `history_days <天>`：历史保留天数（`0` 表示不自动清理）。
+- `strategy auto|manual`：节点选择策略（`auto` 按延迟与健康度自动选优）。
+- `probe_target <host:port>`、`probe_interval <秒>`、`probe_timeout <秒>`：测速参数。
+- `tray on`：显示系统托盘图标。
+- `tun on`：启用 TUN 透明代理（可选 `tun <适配器名>` 指定适配器名称）。
+- `pool on|off`：是否允许作为跳板节点注册到云端节点池（默认 `off`，需同时配置 `pool_url` 与 `pool_token`）。
+  跳板出口不可信、稳定性不可靠，仅适合应急/补充用途，长期使用请优先选择通用机场（商业节点）；
+  云端接口契约见 `docs/pool-api.md`。配套指令：
+  - `pool_url <url>`：节点池 API 根地址（`http://` 或 `https://`）。
+  - `pool_token <token>`：设备令牌（注册接口鉴权，仅保存在本地配置，不要泄露）。
+  - `pool_name <name>`：节点池中展示的名称（默认主机名）。
+  - `pool_agent_id <id>`：agent 稳定标识（默认自动生成并回写）。
+  需要管理员权限，并把 `wintun.dll`（<https://www.wintun.net/>）放在 `br-daemon.exe` 同目录。
+  启用后守护进程会自动完成系统侧的配置，并在退出时全部回滚：
+  - 给适配器配置 `10.0.0.1/24`，并把接口度量值调到 `5`；
+  - 安装 `0.0.0.0/0` 默认路由，让流量优先进入 TUN；
+  - 为代理服务器地址添加 `/32` 主机路由绕过 TUN，避免代理流量回灌形成死循环
+    （切换节点后每 30 秒自动刷新）。
+  - `tun` 开关在守护进程启动时生效，修改配置后需要重启守护进程。
+  - Linux（路由器）下 `tun on` 会打开 `/dev/net/tun`，使用独立策略路由表 `2022` 接管 LAN
+    转发流量（通过 rtnetlink 直接下发，不依赖 `ip` 命令）；本机流量通过 `pref 2021 iif lo lookup main`
+    保持直连，代理服务器地址添加 `/32` 绕过路由。详见 `deploy/router/README.md`。
+  - Android 下由 `VpnService` 建立 TUN 并把描述符交给内核，不走配置文件里的 `tun` 开关。
+- `node <uri>`：节点。支持 `vless://`、`trojan://`、`ss://`、`vmess://`、`socks5://`、
+  `http(s)://`、`wireguard://`、`hy2://`、`tuic://` 链接；VLESS 支持的查询参数：
+  - `security=none|tls|reality`
+  - `type=tcp|ws|httpupgrade|grpc|xhttp`
+    - `ws` / `httpupgrade` 需 `path=`，可选 `host=`
+    - `grpc` 可选 `serviceName=`、`authority=`、`mode=gun|multi`
+    - `xhttp` 需 `path=`，可选 `host=`、`mode=stream-one`
+  - `flow=xtls-rprx-vision`（仅 `tcp` + `tls`/`reality`）
+  - TLS：`sni=`、`alpn=`、`allowInsecure=1`、`fp=chrome|edge|firefox|safari|ios|android|randomized`
+  - REALITY：`sni=`（必填）、`pbk=`（公钥）、`sid=`（shortId，可选）、`fp=`
+  - `encryption=none` 或 `encryption=mlkem768x25519plus.<mode>.<rtt|padding>.<keys...>`
+    （`mode`：`native` / `xorpub` / `random`；`rtt`：`1rtt` / `0rtt`）
+  - `mux=1`：启用多路复用，可选 `muxConcurrency=`、`muxMaxConns=`、`muxMaxReuse=`
+- `rule <matcher> <action>`：
+  - `domain:example.com`（含子域，忽略大小写与末尾点）
+  - `full:example.com`
+  - `keyword:google`
+  - `ip:10.0.0.0/8`
+  - `port:443` / `port:8000-9000`
+  - `process:chrome.exe`（按客户端进程分流，仅 Windows）
+  - `regexp:` / `geosite:` / `geoip:` 暂不支持，解析时报错
+
+配置由守护进程按每秒比对 `(mtime, len)` 自动重载；重载失败保留旧配置并记录错误日志。
+
+## 命令行
+
+```
+br-cli [--config <path>] <command> [args]
+
+  run                        前台启动守护进程
+  nodes [list|add|select|remove]
+  rules [list|add|del|default|clear]
+  sub [show|set|clear|update]
+  test [--target host:port] [--timeout secs] [names...]
+  status [--json]            查询守护进程状态
+  stats [--json]             流量统计
+  logs [--since N] [--limit N] [--json]
+  history logs|traffic|latency|clear
+  probe                      立即测速
+  pool [show|status|enable --ack|disable]
+                              节点池（跳板）开关与状态（enable 需 --ack 确认风险）
+  strategy [auto|manual]     切换节点选择策略
+  system-proxy [on|off]      开关系统代理
+  autostart [on|off]         开关开机自启
+  shortcut                   创建桌面快捷方式
+  tui                        终端管理界面
+  prune                      清理过期历史
+  shutdown                   优雅停止守护进程
+  reload                     让守护进程重载配置
+  version
+```
+
+## 控制接口
+
+默认监听 `127.0.0.1:9090`，配置 `api_token` 后除 `/` 与 `/ui` 外都需要令牌
+（`Authorization: Bearer <token>`、`X-Api-Token: <token>` 或 `?token=<token>`）。
+所有端点加 `format=text` 返回便于终端阅读的纯文本。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/` | 帮助文本 |
+| GET | `/ui` | Web 管理面板 |
+| GET | `/status` | 进程、配置与策略概况 |
+| GET | `/stats` | 流量与连接统计 |
+| GET | `/pool` | 节点池（跳板）状态：开关、WiFi、注册状态、限流策略 |
+| GET | `/nodes` | 节点列表、选中项与健康状态 |
+| GET | `/logs` | 环形日志（`?since=&limit=`） |
+| GET | `/history/logs` | 历史日志（`?level=&since_ms=&limit=`） |
+| GET | `/history/traffic` | 流量采样（`?since_secs=&until_secs=&limit=`） |
+| GET | `/history/latency` | 测速历史（`?node=&since_ms=&limit=`） |
+| POST | `/reload` | 重新读取配置文件 |
+| POST | `/select` | 切换选中节点（`?name=`） |
+| POST | `/strategy` | 切换节点选择策略（`?value=auto|manual`） |
+| POST | `/pool/settings` | 修改节点池设置（`?url=&token=&name=`，缺省表示保持不变） |
+| POST | `/pool/enable` | 启用跳板（必须带 `?ack=1`，表示用户已确认风险） |
+| POST | `/pool/disable` | 停用跳板 |
+| POST | `/probe` | 立即测速 |
+| POST | `/subscription/update` | 立即更新订阅 |
+| POST | `/prune` | 清理过期历史 |
+| POST | `/history/clear` | 清空历史 |
+| GET/POST | `/system-proxy` | 查询 / 开关系统代理（enable 支持 `?mode=global\|pac`，PAC 模式写入 AutoConfigURL） |
+| GET | `/pac` | 生成 PAC 脚本（把 `rule` 分流规则编译成 `FindProxyForURL`；浏览器免 token 拉取） |
+| GET/POST | `/autostart` | 查询 / 开关开机自启 |
+| POST | `/shortcut` | 创建桌面快捷方式 |
+| POST | `/shutdown` | 优雅退出守护进程 |
+
+## Android 与路由器版本构建
+
+```powershell
+# Android：交叉编译 JNI 库（arm64-v8a / armeabi-v7a / x86_64）并放进 jniLibs
+.\scripts\build-android.ps1
+
+# Android：打包 APK（需要 Android SDK / NDK 与 JDK 17）
+powershell -ExecutionPolicy Bypass -File D:\packageAPK\package-apk.ps1 `
+    -ProjectDir "E:\ToolDevelop\BoomingRouter\android" -BuildType release `
+    -OutputFile "E:\ToolDevelop\BoomingRouter\dist\android\BoomingRouter.apk"
+```
+
+```bash
+# 路由器：在 WSL / Linux 中交叉编译 musl 静态二进制
+bash scripts/build-router.sh
+
+# 路由器：只做 Linux 目标的 cargo check（修改了 Linux 条件代码后验证）
+bash scripts/check-router.sh armv7-unknown-linux-musleabihf
+```
+
+```powershell
+# Windows 图形客户端：发布 WPF 并合并 br-daemon / br-cli，产出 dist\wpf\app 与 zip
+.\scripts\build-wpf.ps1
+```
+
+`package.ps1` 会把 `dist/wpf/`、`dist/router/` 与 `dist/android/BoomingRouter.apk` 一并打包进 `Up/`。
+
+## 已知限制
+
+- `xhttp` 目前只实现 `stream-one` 模式（HTTP/2），`packet-up` / `stream-up` 会被显式拒绝。
+- `Vision` 与 `mux` / `VLESS Encryption` 互斥（Vision 需要直连 TLS 记录层）。
+- 与 Xray 服务端互通时，`httpupgrade` 传输在服务端关闭连接前会保留约 1 秒（Xray 服务端行为，不影响数据）。
+- TUN 透明代理当前只处理 IPv4 的 TCP / UDP，IPv6 报文会被丢弃。
+- TUN 模式（Windows）依赖 `wintun.dll` 与管理员权限；本仓库不附带该 DLL，请自行从
+  <https://www.wintun.net/> 下载后放在 `br-daemon.exe` 同目录。
+- TUN 模式（Linux / 路由器）依赖 `/dev/net/tun`（OpenWrt 需 `kmod-tun`）与 root / CAP_NET_ADMIN；
+  地址、路由与策略规则通过 rtnetlink 直接下发，不依赖 `ip` 命令；本机流量不走 TUN。
+- Android 版不接管 IPv6 路由，IPv6 流量可能绕过 VPN；DNS（UDP 53）强制直连。
+- TUN 的用户态 TCP 实现只做代理所需的最小功能：不重传、不做拥塞控制与窗口伸缩，
+  乱序数据会缓存等待前面的片段。

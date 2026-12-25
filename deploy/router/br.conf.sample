@@ -1,0 +1,19 @@
+# BoomingRouter 路由器版示例配置：复制成 /etc/boomingrouter/br.conf 后按需修改
+# 局域网设备可直接把代理设为 <路由器IP>:10808（SOCKS5 / HTTP 混合入站）
+listen 0.0.0.0:10808
+# 控制面板：http://<路由器IP>:9090/ui
+# 暴露到局域网时建议设置 api_token，然后在面板里输入同一个 token
+api 0.0.0.0:9090
+# api_token 请替换成自己的随机字符串
+default proxy
+strategy manual
+history_days 7
+probe_target www.gstatic.com:80
+probe_interval 60
+probe_timeout 8
+# TUN 透明代理：LAN 转发流量自动进入 TUN（需要 root 与 /dev/net/tun）
+tun on
+# 节点示例：
+# node vless://uuid@host:443?encryption=none&security=tls&sni=example.com&type=tcp#示例节点
+# 规则示例：
+# rule domain:example.com direct

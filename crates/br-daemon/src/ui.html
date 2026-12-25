@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BoomingRouter 控制台</title>
+<link rel="stylesheet" href="/ui.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="logo">BR</span>
+      <div><strong>BoomingRouter</strong><small id="version">-</small></div>
+    </div>
+    <nav id="nav" aria-label="主导航">
+      <button type="button" data-view="overview" class="active"><i>◈</i>总览<kbd>1</kbd></button>
+      <button type="button" data-view="nodes"><i>☰</i>节点<kbd>2</kbd></button>
+      <button type="button" data-view="connections"><i>⇄</i>连接<kbd>3</kbd></button>
+      <button type="button" data-view="logs"><i>≡</i>日志<kbd>4</kbd></button>
+      <button type="button" data-view="settings"><i>⚙</i>设置<kbd>5</kbd></button>
+    </nav>
+    <div class="side-foot">
+      <div class="side-line"><span class="dot" id="health-dot"></span><span id="side-status">连接中…</span></div>
+      <div class="side-line muted" id="side-uptime">-</div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div class="crumbs">
+        <h1 id="view-title">总览</h1>
+        <span class="muted" id="view-sub"></span>
+      </div>
+      <div class="top-actions">
+        <span class="pill" id="pill-strategy">-</span>
+        <span class="pill" id="pill-listen">-</span>
+        <button type="button" id="btn-theme" title="切换主题 (t)">◐</button>
+        <button type="button" id="btn-refresh" title="立即刷新 (r)">刷新</button>
+      </div>
+    </header>
+
+    <div class="token-bar" id="token-bar">
+      <span>控制接口已启用令牌校验，请输入 api_token：</span>
+      <input id="token-input" type="password" placeholder="api_token" autocomplete="off">
+      <button type="button" class="primary" id="btn-token">保存</button>
+    </div>
+
+    <main>
+      <section class="view active" id="view-overview">
+        <div class="cards">
+          <div class="card"><span class="label">当前节点</span><strong id="card-node">-</strong><small id="card-strategy">-</small></div>
+          <div class="card"><span class="label">上传速率</span><strong id="card-up-rate">-</strong><small id="card-up-total">-</small></div>
+          <div class="card"><span class="label">下载速率</span><strong id="card-down-rate">-</strong><small id="card-down-total">-</small></div>
+          <div class="card"><span class="label">活跃连接</span><strong id="card-conns">-</strong><small id="card-conns-total">-</small></div>
+          <div class="card"><span class="label">节点 / 规则</span><strong id="card-counts">-</strong><small id="card-gen">-</small></div>
+          <div class="card"><span class="label">可连 Gemini</span><strong id="card-gemini">-</strong><small>gemini.google.com 连通性</small></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>实时流量</h2>
+            <div class="legend">
+              <span class="lg up"></span>上传 <b id="legend-up">0 B/s</b>
+              <span class="lg down"></span>下载 <b id="legend-down">0 B/s</b>
+              <span class="muted">最近 60 秒</span>
+            </div>
+          </div>
+          <div class="chart-wrap"><canvas id="traffic-canvas"></canvas></div>
+        </div>
+
+        <div class="two-col">
+          <div class="panel">
+            <div class="panel-head"><h2>快速操作</h2></div>
+            <div class="actions">
+              <button type="button" class="primary" data-action="probe">立即测速</button>
+              <button type="button" data-action="probe-gemini">Gemini 评估</button>
+              <button type="button" data-action="sub-update">更新订阅</button>
+              <button type="button" data-action="reload">重载配置</button>
+              <button type="button" data-action="sysproxy-toggle">切换系统代理</button>
+            </div>
+            <p class="muted" id="config-info"></p>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>最近日志</h2><button type="button" class="link" data-goto="logs">查看全部</button></div>
+            <div class="logs mini" id="mini-logs"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-nodes">
+        <div class="toolbar">
+          <div class="seg" id="strategy-seg">
+            <button type="button" data-strategy="auto">自动选择</button>
+            <button type="button" data-strategy="manual">手动指定</button>
+          </div>
+          <input id="node-filter" placeholder="筛选名称 / 地址 / 协议…" autocomplete="off">
+          <span class="grow"></span>
+          <button type="button" class="primary" data-action="probe">立即测速</button>
+          <button type="button" data-action="probe-gemini">Gemini 评估</button>
+          <button type="button" data-action="sub-update">更新订阅</button>
+        </div>
+        <div class="panel table-wrap">
+          <table>
+            <thead>
+              <tr><th>名称</th><th>地址</th><th>协议 / 传输 / 安全</th><th>延迟</th><th>Gemini</th><th>状态</th><th>最近错误</th><th></th></tr>
+            </thead>
+            <tbody id="nodes-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="view" id="view-connections">
+        <div class="toolbar">
+          <input id="conn-filter" placeholder="筛选目标 / 进程 / 路由…" autocomplete="off">
+          <span class="grow"></span>
+          <span class="muted" id="conn-count"></span>
+        </div>
+        <div class="panel table-wrap">
+          <table>
+            <thead>
+              <tr><th>#</th><th>目标</th><th>动作</th><th>路由</th><th>进程</th><th>时长</th><th>上传</th><th>下载</th></tr>
+            </thead>
+            <tbody id="conns-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="view" id="view-logs">
+        <div class="toolbar">
+          <select id="log-level">
+            <option value="">全部级别</option>
+            <option value="ERROR">ERROR</option>
+            <option value="WARN">WARN</option>
+            <option value="INFO">INFO</option>
+            <option value="DEBUG">DEBUG</option>
+            <option value="TRACE">TRACE</option>
+          </select>
+          <input id="log-filter" placeholder="搜索日志内容…" autocomplete="off">
+          <label class="check"><input type="checkbox" id="log-live" checked> 自动刷新</label>
+          <label class="check"><input type="checkbox" id="log-follow" checked> 跟随最新</label>
+          <span class="grow"></span>
+          <span class="muted" id="log-count"></span>
+          <button type="button" data-action="log-clear">清空显示</button>
+        </div>
+        <div class="panel logs" id="logs"></div>
+      </section>
+
+      <section class="view" id="view-settings">
+        <div class="panel">
+          <div class="panel-head"><h2>系统集成</h2></div>
+          <div class="setting">
+            <div><strong>系统代理</strong><small id="sysproxy-state">-</small></div>
+            <div class="actions">
+              <div class="seg" id="sysproxy-seg">
+                <button type="button" data-action="sysproxy-direct" data-mode="off">直连</button>
+                <button type="button" data-action="sysproxy-pac" data-mode="pac">PAC</button>
+                <button type="button" data-action="sysproxy-geo" data-mode="geo">非国内</button>
+                <button type="button" data-action="sysproxy-global" data-mode="global">全局</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting">
+            <div><strong>开机自启</strong><small id="autostart-state">-</small></div>
+            <div class="actions">
+              <button type="button" data-action="autostart-enable">启用</button>
+              <button type="button" data-action="autostart-disable">停用</button>
+            </div>
+          </div>
+          <div class="setting">
+            <div><strong>桌面快捷方式</strong><small>在桌面创建 BoomingRouter.lnk</small></div>
+            <div class="actions"><button type="button" data-action="shortcut">创建</button></div>
+          </div>
+          <div class="setting">
+            <div><strong>例外规则</strong><small>命中的域名/网段始终直连、不走代理（三种代理模式都生效）。域名如 example.com（含子域名），网段如 ip:192.168.0.0/16</small></div>
+            <div class="actions bypass-editor">
+              <ul id="bypass-list" class="bypass-list"></ul>
+              <div class="bypass-add">
+                <input type="text" id="bypass-input" placeholder="example.com 或 ip:10.0.0.0/8" />
+                <button type="button" data-action="bypass-add">添加</button>
+                <button type="button" data-action="bypass-save">保存例外规则</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting">
+            <div><strong>应用规则（按进程分流）</strong><small>指定某个程序的所有流量走哪条路，例如 youtube-dl.exe 必须走代理。格式：进程名:动作（proxy/direct/block）</small></div>
+            <div class="actions bypass-editor">
+              <ul id="process-list" class="bypass-list"></ul>
+              <div class="bypass-add">
+                <input type="text" id="process-input" placeholder="youtube-dl.exe:proxy" />
+                <button type="button" data-action="process-add">添加</button>
+                <button type="button" data-action="process-save">保存应用规则</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting">
+            <div><strong>配置档案</strong><small id="profile-state">-</small></div>
+            <div class="actions bypass-editor">
+              <ul id="profile-list" class="bypass-list"></ul>
+              <div class="bypass-add">
+                <input type="text" id="profile-input" placeholder="档案名（如 work）" />
+                <button type="button" data-action="profile-save">另存为</button>
+                <button type="button" data-action="profile-create">新建</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting">
+            <div><strong>探测参数</strong><small id="probe-state">-</small></div>
+            <div class="actions bypass-editor">
+              <div class="bypass-add">
+                <input type="text" id="probe-target-input" placeholder="探测目标 host:port" />
+                <input type="text" id="subscription-input" placeholder="订阅地址" />
+                <button type="button" data-action="probe-save">保存</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>节点池（跳板）</h2></div>
+          <p class="notice warn">
+            <strong>高风险提示：</strong>启用后，本机会在连接 WiFi 时注册为公开的跳板节点，
+            其他人可以通过你的出口访问网络。跳板出口不可信、稳定性不可靠（可能随时断网、出口 IP 变化），
+            仅适合应急或补充使用；长期稳定使用请优先选择<strong>通用机场</strong>（商业节点）。
+            你的 WiFi 所有者可以看到使用者的目标域名与流量特征，并可能引发运营商风控与投诉。
+          </p>
+          <div class="setting">
+            <div><strong>注册状态</strong><small id="pool-state">-</small></div>
+            <div class="actions">
+              <button type="button" data-action="pool-enable">启用</button>
+              <button type="button" data-action="pool-disable">停用</button>
+            </div>
+          </div>
+          <div class="setting">
+            <div><strong>WiFi 状态</strong><small id="pool-wifi">-</small></div>
+            <div class="actions"><span class="muted" id="pool-agent">-</span></div>
+          </div>
+          <div class="setting">
+            <div><strong>节点池地址</strong><small>云端节点池 API 根地址，例如 https://pool.example.com</small></div>
+            <div class="actions"><input id="pool-url" placeholder="https://pool.example.com" autocomplete="off"></div>
+          </div>
+          <div class="setting">
+            <div><strong>设备令牌</strong><small>注册接口的设备令牌，仅保存在本机，请勿泄露；留空表示保持不变（如需清除请编辑配置文件）</small></div>
+            <div class="actions"><input id="pool-token" type="password" placeholder="pool token" autocomplete="off"></div>
+          </div>
+          <div class="setting">
+            <div><strong>展示名称</strong><small>在节点池中的显示名（留空则使用主机名）</small></div>
+            <div class="actions"><input id="pool-name" placeholder="我的主机" autocomplete="off"></div>
+          </div>
+          <div class="setting">
+            <div><strong>限流策略</strong><small id="pool-policy">-</small></div>
+            <div class="actions"><button type="button" data-action="pool-save">保存设置</button></div>
+          </div>
+          <p class="muted" id="pool-error"></p>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>配置与维护</h2></div>
+          <div class="setting">
+            <div><strong>重载配置</strong><small>重新读取配置文件并热替换运行期快照</small></div>
+            <div class="actions"><button type="button" data-action="reload">重载</button></div>
+          </div>
+          <div class="setting">
+            <div><strong>清理过期历史</strong><small>按 history_days 保留期删除数据库旧记录</small></div>
+            <div class="actions"><button type="button" data-action="prune">清理</button></div>
+          </div>
+          <div class="setting">
+            <div><strong>清空历史</strong><small>删除全部流量、测速与历史日志记录</small></div>
+            <div class="actions"><button type="button" class="danger" data-action="clear-history">清空</button></div>
+          </div>
+          <div class="setting">
+            <div><strong>停止守护进程</strong><small>优雅退出，代理随之停止</small></div>
+            <div class="actions"><button type="button" class="danger" data-action="shutdown">停止</button></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>运行信息</h2></div>
+          <dl class="kv" id="settings-info"></dl>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+<div id="toast" role="status"></div>
+<script src="/ui.js" defer></script>
+</body>
+</html>
