@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Context, Label, RichText, Sense, TextEdit, ViewportCommand};
 
 use crate::api::{
-    ExtraProbeSnapshot, LauncherSnapshot, NodesSnapshot, NodeSnapshot, ProxyBypassSnapshot,
-    RegionSnapshot, StatsSnapshot, StatusSnapshot, SysProxySnapshot,
+    ExtraProbeSnapshot, LauncherSnapshot, NodesSnapshot, NodeSnapshot, PoolSnapshot,
+    ProxyBypassSnapshot, RegionSnapshot, StatsSnapshot, StatusSnapshot, SysProxySnapshot,
 };
 use crate::backend::{UiCommand, UiEvent};
 use crate::config_view::ConfigViewState;
@@ -39,6 +39,8 @@ enum Page {
     Nodes,
     /// 系统代理模式。
     Proxy,
+    /// 节点池共享（把本机节点共享给其他设备访问）。
+    Pool,
     /// 代理例外规则。
     Bypass,
     /// 设置（基础设置 / 应用规则 / 多配置）。
@@ -55,6 +57,7 @@ impl Page {
         match self {
             Page::Nodes => "节点",
             Page::Proxy => "系统代理",
+            Page::Pool => "节点池",
             Page::Bypass => "例外规则",
             Page::Settings => "设置",
             Page::Config => "配置",
@@ -102,6 +105,16 @@ pub struct DesktopApp {
     subscriptions: Vec<(String, u32)>,
     /// 程序代理启动器快照。
     launcher: Option<LauncherSnapshot>,
+    /// 节点池快照。
+    pool: Option<PoolSnapshot>,
+    /// 节点池表单：pool_url。
+    pool_url_input: String,
+    /// 节点池表单：pool_token（留空 = 不修改已有值）。
+    pool_token_input: String,
+    /// 节点池表单：展示名。
+    pool_name_input: String,
+    /// 表单是否已用 daemon 回传值初始化（避免轮询覆盖用户输入）。
+    pool_form_loaded: bool,
     /// 启动器预设表单：名称。
     launcher_name: String,
     /// 启动器预设表单：程序。
@@ -152,6 +165,11 @@ impl DesktopApp {
             config_view: ConfigViewState::default(),
             subscriptions: Vec::new(),
             launcher: None,
+            pool: None,
+            pool_url_input: String::new(),
+            pool_token_input: String::new(),
+            pool_name_input: String::new(),
+            pool_form_loaded: false,
             launcher_name: String::new(),
             launcher_program: String::new(),
             launcher_args: String::new(),
@@ -184,6 +202,15 @@ impl DesktopApp {
                     self.subscriptions = subscriptions.subscriptions.clone();
                 }
                 UiEvent::Launcher(launcher) => self.launcher = Some(launcher),
+                UiEvent::Pool(pool) => {
+                    // 表单只在首次拿到 daemon 值时回填，之后不覆盖用户输入。
+                    if !self.pool_form_loaded {
+                        self.pool_url_input = pool.pool_url.clone().unwrap_or_default();
+                        self.pool_name_input = pool.pool_name.clone().unwrap_or_default();
+                        self.pool_form_loaded = true;
+                    }
+                    self.pool = Some(pool);
+                }
                 UiEvent::Bypass(bypass) => {
                     // 用户正在编辑时不要覆盖草稿。
                     if !self.bypass_dirty {
@@ -284,6 +311,7 @@ impl DesktopApp {
         for page in [
             Page::Nodes,
             Page::Proxy,
+            Page::Pool,
             Page::Bypass,
             Page::Launcher,
             Page::Settings,
@@ -734,6 +762,176 @@ impl DesktopApp {
         );
     }
 
+    /// 节点池页：把本机节点共享给池内其他设备（经云端 br-relay 中转）。
+    fn pool_page(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::palette(self.theme_mode);
+        ui.heading("节点池");
+        ui.add_space(4.0);
+        ui.weak(
+            RichText::new(
+                "启用后本机作为节点池成员，在 WiFi 已连接时把当前节点共享给其他设备使用；\
+                 数据经云端中继（br-relay）转发，其他设备需配置同一个节点池地址。",
+            )
+            .small()
+            .color(palette.text_weak),
+        );
+        ui.add_space(8.0);
+
+        // 快照缺失（daemon 不可达或老版本）时只显示提示。
+        let Some(pool) = self.pool.clone() else {
+            ui.weak(
+                RichText::new("尚未获取到节点池状态，请确认 daemon 正在运行。")
+                    .color(palette.text_weak),
+            );
+            return;
+        };
+
+        // 总开关（以 daemon 配置为准）。
+        ui.horizontal(|ui| {
+            let mut switch_on = pool.enabled;
+            let checkbox = egui::Checkbox::new(
+                &mut switch_on,
+                RichText::new("启用节点池共享").strong().color(palette.text),
+            );
+            let response = ui.add(checkbox);
+            if response.changed() {
+                let command = if switch_on {
+                    UiCommand::PoolEnable
+                } else {
+                    UiCommand::PoolDisable
+                };
+                let _ = self.command_tx.send(command);
+            }
+            ui.weak(
+                RichText::new(match pool.enabled {
+                    true => format!("已启用 · {}", pool.state_label()),
+                    false => "已停用".to_string(),
+                })
+                .color(palette.text_weak),
+            );
+        });
+        ui.add_space(8.0);
+
+        // 运行状态。
+        ui.label(RichText::new("运行状态").strong());
+        let wifi_label = match pool.wifi.as_str() {
+            "connected" => "WiFi 已连接",
+            "disconnected" => "WiFi 未连接（共享暂停）",
+            _ => "WiFi 状态未知",
+        };
+        let mut lines: Vec<String> = vec![
+            format!("注册状态：{}", pool.state_label()),
+            format!("网络：{wifi_label}"),
+        ];
+        if !pool.agent_id.is_empty() {
+            lines.push(format!("成员标识：{}", pool.agent_id));
+        }
+        if let Some(relay) = &pool.relay_url {
+            lines.push(format!("中继隧道：{relay}"));
+        }
+        if pool.draining {
+            lines.push("正在等待存量会话结束…".to_string());
+        }
+        if pool.registrations > 0 {
+            lines.push(format!("累计注册 {} 次", pool.registrations));
+        }
+        if pool.heartbeat_interval_secs > 0 {
+            lines.push(format!("心跳间隔 {} 秒", pool.heartbeat_interval_secs));
+        }
+        if pool.expires_at > 0 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs() as i64)
+                .unwrap_or(0);
+            let remaining = (pool.expires_at - now).max(0);
+            lines.push(format!("注册有效期剩余 {} 分钟", remaining / 60));
+        }
+        if pool.max_conns > 0 || pool.daily_quota_mb > 0 {
+            let mut limits = String::from("限额：");
+            if pool.max_conns > 0 {
+                limits.push_str(&format!("并发 {} · ", pool.max_conns));
+            }
+            if pool.max_bandwidth_kbps > 0 {
+                limits.push_str(&format!("带宽 {} kbps · ", pool.max_bandwidth_kbps));
+            }
+            if pool.daily_quota_mb > 0 {
+                limits.push_str(&format!("日流量 {} MB · ", pool.daily_quota_mb));
+            }
+            if !pool.blocked_ports.is_empty() {
+                let ports = pool
+                    .blocked_ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                limits.push_str(&format!("禁用端口 {ports} · "));
+            }
+            lines.push(limits.trim_end_matches(" · ").to_string());
+        }
+        if let Some(error) = &pool.last_error {
+            lines.push(format!("最近错误：{error}"));
+        }
+        for line in lines {
+            ui.weak(RichText::new(line).small().color(palette.text_weak));
+        }
+        ui.add_space(8.0);
+
+        // 连接设置表单（token 不回显，留空表示不修改）。
+        ui.label(RichText::new("节点池连接").strong());
+        ui.weak(
+            RichText::new("填写云端 br-relay 的控制面地址与访问令牌（与 agent_token 一致）。")
+                .small()
+                .color(palette.text_weak),
+        );
+        ui.add_space(2.0);
+        egui::Grid::new("pool_settings_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("池地址");
+                ui.add_sized(
+                    [360.0, 20.0],
+                    TextEdit::singleline(&mut self.pool_url_input)
+                        .hint_text("如 http://pool.example.com:9090"),
+                );
+                ui.end_row();
+                ui.label("访问令牌");
+                ui.add_sized(
+                    [360.0, 20.0],
+                    TextEdit::singleline(&mut self.pool_token_input)
+                        .password(true)
+                        .hint_text(if pool.enabled { "留空表示不修改" } else { "agent_token" }),
+                );
+                ui.end_row();
+                ui.label("展示名称");
+                ui.add_sized(
+                    [360.0, 20.0],
+                    TextEdit::singleline(&mut self.pool_name_input)
+                        .hint_text("其他设备看到的名字，如 书房台式机"),
+                );
+                ui.end_row();
+            });
+        ui.add_space(6.0);
+        if ui.add(egui::Button::new("保存设置")).clicked() {
+            let url = self.pool_url_input.trim().to_string();
+            let token = self.pool_token_input.trim().to_string();
+            let name = self.pool_name_input.trim().to_string();
+            let _ = self
+                .command_tx
+                .send(UiCommand::PoolSetSettings(url, token, name));
+        }
+        ui.add_space(8.0);
+
+        ui.label(
+            RichText::new(
+                "提示：云端需部署 br-relay（参考 Up\\relay\\br-relay.conf.sample）；\
+                 共享仅在 WiFi 连接时进行，蜂窝网络不会注册。",
+            )
+            .small()
+            .color(palette.text_weak),
+        );
+    }
+
     /// 例外规则页：不走代理的目标列表（独立设置页）。
     fn bypass_page(&mut self, ui: &mut egui::Ui) {
         let palette = theme::palette(self.theme_mode);
@@ -1123,6 +1321,7 @@ impl eframe::App for DesktopApp {
                     self.node_table(ui);
                 }
                 Page::Proxy => self.proxy_page(ui),
+                Page::Pool => self.pool_page(ui),
                 Page::Bypass => self.bypass_page(ui),
                 Page::Launcher => self.launcher_page(ui),
                 Page::Settings => self.settings.view(ui, &self.command_tx, palette),

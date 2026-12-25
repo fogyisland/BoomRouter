@@ -15,10 +15,9 @@ use std::time::Duration;
 use egui::Context;
 
 use crate::api::{
-    ConfigSnapshot, DaemonClient, ExtraProbeSnapshot, NodesSnapshot, ProfilesSnapshot,
-    ProxyBypassSnapshot, RegionSnapshot, StatsSnapshot, StatusSnapshot, SubscriptionsSnapshot,
-    LauncherSnapshot,
-    SysProxySnapshot,
+    ConfigSnapshot, DaemonClient, ExtraProbeSnapshot, NodesSnapshot, PoolSnapshot,
+    ProfilesSnapshot, ProxyBypassSnapshot, RegionSnapshot, StatsSnapshot, StatusSnapshot,
+    SubscriptionsSnapshot, LauncherSnapshot, SysProxySnapshot,
 };
 
 /// 正常轮询间隔。
@@ -68,6 +67,12 @@ pub enum UiCommand {
     LauncherSavePreset(String, String, String),
     /// 程序代理启动器：删除预设。
     LauncherDeletePreset(String),
+    /// 节点池：保存 pool_url / pool_token / pool_name（空字段不下发）。
+    PoolSetSettings(String, String, String),
+    /// 节点池：启用共享（UI 已展示风险提示，视为用户确认）。
+    PoolEnable,
+    /// 节点池：停用共享。
+    PoolDisable,
 }
 
 /// 后台 → UI 事件。
@@ -85,6 +90,8 @@ pub enum UiEvent {
     Subscriptions(SubscriptionsSnapshot),
     /// 程序代理启动器快照。
     Launcher(LauncherSnapshot),
+    /// 节点池快照。
+    Pool(PoolSnapshot),
     /// 操作结果提示（成功或错误）。
     Notice(String),
 }
@@ -222,6 +229,10 @@ async fn poll_once(
             // 启动器快照（程序代理页用；老版本 daemon 静默忽略）。
             if let Ok(launcher) = client.launcher().await {
                 push_event(event_tx, ctx, UiEvent::Launcher(launcher));
+            }
+            // 节点池快照（老版本 daemon 无此端点时静默忽略）。
+            if let Ok(pool) = client.pool().await {
+                push_event(event_tx, ctx, UiEvent::Pool(pool));
             }
             true
         }
@@ -632,5 +643,61 @@ async fn handle_command(
                 }
             }
         }
+        UiCommand::PoolSetSettings(url, token, name) => {
+            match client.set_pool_settings(&url, &token, &name).await {
+                Ok(pool) => {
+                    push_event(event_tx, ctx, UiEvent::Pool(pool));
+                    push_event(
+                        event_tx,
+                        ctx,
+                        UiEvent::Notice("节点池设置已保存".to_string()),
+                    );
+                }
+                Err(error) => {
+                    eprintln!("[backend] pool settings FAILED: {error}");
+                    push_event(
+                        event_tx,
+                        ctx,
+                        UiEvent::Notice(format!("保存节点池设置失败: {error}")),
+                    );
+                }
+            }
+        }
+        UiCommand::PoolEnable => match client.pool_enable().await {
+            Ok(pool) => {
+                push_event(event_tx, ctx, UiEvent::Pool(pool));
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice("节点池共享已启用".to_string()),
+                );
+            }
+            Err(error) => {
+                eprintln!("[backend] pool enable FAILED: {error}");
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("启用节点池失败: {error}")),
+                );
+            }
+        },
+        UiCommand::PoolDisable => match client.pool_disable().await {
+            Ok(pool) => {
+                push_event(event_tx, ctx, UiEvent::Pool(pool));
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice("节点池共享已停用".to_string()),
+                );
+            }
+            Err(error) => {
+                eprintln!("[backend] pool disable FAILED: {error}");
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("停用节点池失败: {error}")),
+                );
+            }
+        },
     }
 }

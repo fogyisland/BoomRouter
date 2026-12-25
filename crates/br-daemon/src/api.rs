@@ -1825,12 +1825,24 @@ fn strategy_response(state: &AppState, request: &Request, wants_text: bool) -> R
 /// 节点池（跳板）状态快照。
 fn pool_response(state: &AppState, wants_text: bool) -> Response {
     let snapshot = state.pool_snapshot();
-    // 总开关以配置为准（快照由后台任务每秒刷新，可能滞后最多 1 秒）。
-    let enabled = state.runtime().config.pool_enabled;
+    // 总开关与回填字段统一取自一份配置快照（runtime 返回的是临时守卫）。
+    // token 属于敏感凭据，不回传（UI 留空表示不修改）。
+    let (enabled, pool_url, pool_name) = {
+        let config = &state.runtime().config;
+        (
+            config.pool_enabled,
+            config.pool_url.clone(),
+            config.pool_name.clone(),
+        )
+    };
+    let pool_url = pool_url.as_deref();
+    let pool_name = pool_name.as_deref();
     if wants_text {
         let text = format!(
-            "enabled: {}\nstate: {}\nwifi: {}\nagent_id: {}\nrelay: {}\ndraining: {}\nheartbeat_interval_secs: {}\nexpires_at: {}\nregistrations: {}\nlast_error: {}\nmax_bandwidth_kbps: {}\nmax_conns: {}\ndaily_quota_mb: {}\nblocked_ports: {}\n",
+            "enabled: {}\npool_url: {}\npool_name: {}\nstate: {}\nwifi: {}\nagent_id: {}\nrelay: {}\ndraining: {}\nheartbeat_interval_secs: {}\nexpires_at: {}\nregistrations: {}\nlast_error: {}\nmax_bandwidth_kbps: {}\nmax_conns: {}\ndaily_quota_mb: {}\nblocked_ports: {}\n",
             enabled,
+            pool_url.unwrap_or("(none)"),
+            pool_name.unwrap_or("(none)"),
             snapshot.state,
             snapshot.wifi,
             snapshot.agent_id,
@@ -1859,8 +1871,10 @@ fn pool_response(state: &AppState, wants_text: bool) -> Response {
         .collect::<Vec<String>>()
         .join(",");
     let body = format!(
-        "{{\"enabled\":{},\"state\":{},\"wifi\":{},\"agent_id\":{},\"relay_url\":{},\"draining\":{},\"heartbeat_interval_secs\":{},\"expires_at\":{},\"registrations\":{},\"last_error\":{},\"max_bandwidth_kbps\":{},\"max_conns\":{},\"daily_quota_mb\":{},\"blocked_ports\":[{}]}}",
+        "{{\"enabled\":{},\"pool_url\":{},\"pool_name\":{},\"state\":{},\"wifi\":{},\"agent_id\":{},\"relay_url\":{},\"draining\":{},\"heartbeat_interval_secs\":{},\"expires_at\":{},\"registrations\":{},\"last_error\":{},\"max_bandwidth_kbps\":{},\"max_conns\":{},\"daily_quota_mb\":{},\"blocked_ports\":[{}]}}",
         enabled,
+        json::opt_string(pool_url),
+        json::opt_string(pool_name),
         json::string(&snapshot.state),
         json::string(&snapshot.wifi),
         json::string(&snapshot.agent_id),

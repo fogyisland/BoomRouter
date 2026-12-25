@@ -253,6 +253,79 @@ impl SubscriptionsSnapshot {
     }
 }
 
+/// 节点池快照（`GET /pool`）。
+#[derive(Debug, Clone, Default)]
+pub struct PoolSnapshot {
+    /// 总开关（以 daemon 配置为准）。
+    pub enabled: bool,
+    /// 配置的节点池控制面地址（供表单回填）。
+    pub pool_url: Option<String>,
+    /// 配置的展示名（供表单回填）。
+    pub pool_name: Option<String>,
+    /// agent 状态：disabled / idle / active / fatal。
+    pub state: String,
+    /// WiFi 状态：connected / disconnected / unknown。
+    pub wifi: String,
+    pub agent_id: String,
+    /// 云端中继分配的隧道地址（已注册时非空）。
+    pub relay_url: Option<String>,
+    /// 是否正在等待存量会话排空。
+    pub draining: bool,
+    pub heartbeat_interval_secs: u64,
+    pub expires_at: i64,
+    pub registrations: u64,
+    pub last_error: Option<String>,
+    pub max_bandwidth_kbps: u32,
+    pub max_conns: u32,
+    pub daily_quota_mb: u32,
+    pub blocked_ports: Vec<u16>,
+}
+
+impl PoolSnapshot {
+    /// 解析 `GET /pool` 的 JSON 响应。
+    pub fn parse(value: &crate::json::Json) -> Result<Self, String> {
+        let mut blocked_ports = Vec::new();
+        if let Some(crate::json::Json::Arr(items)) = value.get("blocked_ports") {
+            for item in items {
+                if let crate::json::Json::Num(port) = item {
+                    blocked_ports.push(*port as u16);
+                }
+            }
+        }
+        Ok(Self {
+            enabled: value.bool_field("enabled").unwrap_or(false),
+            pool_url: value.str_field("pool_url").map(str::to_string),
+            pool_name: value.str_field("pool_name").map(str::to_string),
+            state: value.str_field("state").unwrap_or("unknown").to_string(),
+            wifi: value.str_field("wifi").unwrap_or("unknown").to_string(),
+            agent_id: value.str_field("agent_id").unwrap_or("").to_string(),
+            relay_url: value.str_field("relay_url").map(str::to_string),
+            draining: value.bool_field("draining").unwrap_or(false),
+            heartbeat_interval_secs: value
+                .num_field("heartbeat_interval_secs")
+                .unwrap_or(0.0) as u64,
+            expires_at: value.num_field("expires_at").unwrap_or(0.0) as i64,
+            registrations: value.num_field("registrations").unwrap_or(0.0) as u64,
+            last_error: value.str_field("last_error").map(str::to_string),
+            max_bandwidth_kbps: value.num_field("max_bandwidth_kbps").unwrap_or(0.0) as u32,
+            max_conns: value.num_field("max_conns").unwrap_or(0.0) as u32,
+            daily_quota_mb: value.num_field("daily_quota_mb").unwrap_or(0.0) as u32,
+            blocked_ports,
+        })
+    }
+
+    /// 状态的人类可读描述。
+    pub fn state_label(&self) -> &str {
+        match self.state.as_str() {
+            "disabled" => "已停用",
+            "idle" => "已就绪（等待 WiFi 连接）",
+            "active" => "共享中",
+            "fatal" => "已停止（致命错误）",
+            other => other,
+        }
+    }
+}
+
 /// 程序代理启动器预设视图。
 #[derive(Debug, Clone, Default)]
 pub struct LauncherPresetView {
@@ -582,6 +655,53 @@ impl DaemonClient {
         self.call("POST", "/subscription/update", PROBE_TIMEOUT)
             .await
             .map(|_| ())
+    }
+
+    /// 节点池快照（`GET /pool`）。
+    pub async fn pool(&self) -> Result<PoolSnapshot, String> {
+        let value = self.call_json("GET", "/pool", REQUEST_TIMEOUT).await?;
+        PoolSnapshot::parse(&value)
+    }
+
+    /// 保存节点池设置（`POST /pool/settings`；空字段不下发，避免误清空）。
+    pub async fn set_pool_settings(
+        &self,
+        url: &str,
+        token: &str,
+        name: &str,
+    ) -> Result<PoolSnapshot, String> {
+        let mut params = Vec::new();
+        if !url.is_empty() {
+            params.push(format!("url={}", percent_encode(url)));
+        }
+        if !token.is_empty() {
+            params.push(format!("token={}", percent_encode(token)));
+        }
+        if !name.is_empty() {
+            params.push(format!("name={}", percent_encode(name)));
+        }
+        if params.is_empty() {
+            return Err("请至少填写节点池地址".to_string());
+        }
+        let path = format!("/pool/settings?{}", params.join("&"));
+        let value = self.call_json("POST", &path, REQUEST_TIMEOUT).await?;
+        PoolSnapshot::parse(&value)
+    }
+
+    /// 启用节点池共享（`POST /pool/enable?ack=1`）。
+    pub async fn pool_enable(&self) -> Result<PoolSnapshot, String> {
+        let value = self
+            .call_json("POST", "/pool/enable?ack=1", REQUEST_TIMEOUT)
+            .await?;
+        PoolSnapshot::parse(&value)
+    }
+
+    /// 停用节点池共享（`POST /pool/disable`）。
+    pub async fn pool_disable(&self) -> Result<PoolSnapshot, String> {
+        let value = self
+            .call_json("POST", "/pool/disable", REQUEST_TIMEOUT)
+            .await?;
+        PoolSnapshot::parse(&value)
     }
 
     /// 程序代理启动器快照（`GET /launcher`）。
