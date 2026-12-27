@@ -13,7 +13,8 @@
 因此路由器端使用 `armv7-unknown-linux-musleabihf` 静态二进制（无 libc 依赖），
 全部文件装在 `/data/boomingrouter/`，用 `/etc/crontabs/root` 每分钟调用
 `ensure.sh` 守护进程；TUN 的网络配置由 `br-daemon` 内部直接走 **rtnetlink**，
-不依赖 `ip`/`iproute2`。
+不依赖 `ip`/`iproute2`。`ensure.sh` 会同时打开 IPv4 / IPv6 转发，并在 `tun on`
+（`ipv6 on` 时额外用 `ip6tables`，若内核提供）下放行 TUN 接口的 FORWARD 转发。
 
 ## 1. 解锁 SSH（一次性）
 

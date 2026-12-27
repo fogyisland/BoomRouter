@@ -4,7 +4,7 @@
 # 本地混合代理（SOCKS5 + HTTP），0.0.0.0 表示允许局域网设备连接
 listen 0.0.0.0:10808
 # 控制接口与 Web 面板；务必配置 api_token，否则局域网内任何人都能修改配置
-api 0.0.0.0:9090
+api 0.0.0.0:49090
 api_token 请替换为随机字符串
 default proxy
 strategy manual
@@ -15,6 +15,13 @@ probe_timeout 8
 
 # TUN 透明代理：设备不支持 /dev/net/tun 时守护进程会打印警告并自动跳过
 tun on
+
+# IPv6 双栈：开启后 TUN 额外接管 ::/0，IPv6 流量与 IPv4 一样分流（默认 off）
+# ipv6 on
+
+# DNS 上游：TUN 模式下 53 端口查询由内核劫持并用这些上游解析（可多条，留空用内置默认）
+# dns 223.5.5.5
+# dns 119.29.29.29
 
 # 订阅（可选，每 3600 秒自动更新一次）
 # subscription https://example.com/sub

@@ -126,7 +126,7 @@ if [ ! -f "$CONF" ]; then
 # 监听所有接口，供局域网设备作为 SOCKS5 / HTTP 代理使用
 listen 0.0.0.0:10808
 # 控制接口与 Web 面板，使用 api_token 保护
-api 0.0.0.0:9090
+api 0.0.0.0:49090
 api_token $token
 default proxy
 strategy manual
@@ -137,11 +137,23 @@ probe_timeout 8
 # 透明代理：若设备不支持 /dev/net/tun，守护进程会打印警告并自动跳过 TUN，
 # 此时仅使用上面的本地代理端口，不影响其它功能
 tun on
+# 保留网段与内置中国 IP 直连（绕过大陆模式，配合 sh $BASE/br 随时切换）
+rule ip:0.0.0.0/8 direct
+rule ip:10.0.0.0/8 direct
+rule ip:100.64.0.0/10 direct
+rule ip:127.0.0.0/8 direct
+rule ip:169.254.0.0/16 direct
+rule ip:172.16.0.0/12 direct
+rule ip:192.168.0.0/16 direct
+rule ip:224.0.0.0/4 direct
+rule ip:240.0.0.0/4 direct
+rule geoip:cn direct
 # 节点示例（替换成自己的节点链接后重启守护进程）：
 # node vless://uuid@host:443?encryption=none&security=tls&sni=example.com&type=tcp#示例节点
 EOF
   chmod 600 "$CONF"
-  echo "[install] 已生成配置：$CONF"
+  echo "china" > "$BASE/mode"
+  echo "[install] 已生成配置：$CONF（默认绕过大陆模式）"
 else
   echo "[install] 保留已有配置：$CONF"
 fi
@@ -192,7 +204,7 @@ fi
 token=$(grep -E '^api_token ' "$CONF" 2>/dev/null | head -n 1 | cut -d' ' -f2- || true)
 echo "[install] 完成"
 echo "[install] 管理菜单：sh $BASE/br（交互式：启停/切换节点/测速/代理模式/订阅）"
-echo "[install] Web 面板：http://<路由器IP>:9090/ui?token=${token:-<未设置>}"
+echo "[install] Web 面板：http://<路由器IP>:49090/ui?token=${token:-<未设置>}"
 echo "[install] 本地代理：<路由器IP>:10808（SOCKS5 + HTTP 混合端口）"
 echo "[install] 日志：$LOG_DIR/daemon.log"
 echo "[install] 卸载：sh $BASE/uninstall.sh"

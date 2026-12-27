@@ -8,7 +8,7 @@
 set -u
 
 BASE=/data/boomingrouter
-BIN="$BASE/br-daemon"
+BIN="$BASE/bin/br-daemon"
 CONF="$BASE/br.conf"
 PIDFILE="$BASE/run/br-daemon.pid"
 LOG="$BASE/log/daemon.log"
@@ -23,10 +23,39 @@ if [ ! -e /dev/net/tun ]; then
   chmod 600 /dev/net/tun 2>/dev/null || true
 fi
 
-# 2) IPv4 转发（TUN 透明代理转发 LAN 流量需要）
+# 2) IPv4 / IPv6 转发（TUN 透明代理转发 LAN 流量需要）
 if [ -w /proc/sys/net/ipv4/ip_forward ]; then
   echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
 fi
+if [ -w /proc/sys/net/ipv6/conf/all/forwarding ]; then
+  echo 1 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || true
+fi
+
+# 2.5) 防火墙放行（参考 ShellCrash：确保 TUN 接口 FORWARD 不被默认 DROP 拦截）
+setup_firewall() {
+  if ! command -v iptables >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -e /dev/net/tun ] && grep -Eq '^[[:space:]]*tun[[:space:]]+on' "$CONF" 2>/dev/null; then
+    if ! iptables -C FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null; then
+      iptables -I FORWARD 1 -i BoomingRouter -j ACCEPT 2>/dev/null || true
+    fi
+    if ! iptables -C FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null; then
+      iptables -I FORWARD 1 -o BoomingRouter -j ACCEPT 2>/dev/null || true
+    fi
+  fi
+  # IPv6 双栈：配置里 ipv6 on 且内核提供 ip6tables 时放行 v6 FORWARD
+  if [ -e /dev/net/tun ] &&
+     grep -Eq '^[[:space:]]*ipv6[[:space:]]+on' "$CONF" 2>/dev/null &&
+     command -v ip6tables >/dev/null 2>&1; then
+    if ! ip6tables -C FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null; then
+      ip6tables -I FORWARD 1 -i BoomingRouter -j ACCEPT 2>/dev/null || true
+    fi
+    if ! ip6tables -C FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null; then
+      ip6tables -I FORWARD 1 -o BoomingRouter -j ACCEPT 2>/dev/null || true
+    fi
+  fi
+}
 
 # 3) 日志轮转：超过 2MB 时滚动为 daemon.log.1
 if [ -f "$LOG" ]; then
@@ -52,12 +81,15 @@ find_running() {
 existing=$(find_running 2>/dev/null || true)
 if [ -n "$existing" ]; then
   echo "$existing" > "$PIDFILE" 2>/dev/null || true
+  setup_firewall
   exit 0
 fi
 rm -f "$PIDFILE" 2>/dev/null || true
 
 [ -x "$BIN" ] || exit 1
 [ -f "$CONF" ] || exit 1
+
+setup_firewall
 
 # 5) 启动守护进程：脱离 cron 会话，输出追加到日志
 cd "$BASE" || exit 1

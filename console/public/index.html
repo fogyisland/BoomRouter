@@ -3,314 +3,1849 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BoomingRouter 节点池控制台</title>
+<title>BoomingRouter Cloud · 分布式宽带共享与安全中继商业平台</title>
 <style>
   :root {
-    --bg: #14161a; --card: #1d2026; --line: #2c3038;
-    --text: #e8eaed; --weak: #9aa0a8; --acc: #4f8cff;
-    --ok: #3fb96f; --warn: #d9a441; --bad: #e05252;
+    --bg: #050811;
+    --bg-2: #0a1020;
+    --grid: rgba(56, 189, 248, 0.045);
+    --surface: rgba(15, 23, 42, 0.78);
+    --surface-2: rgba(11, 17, 32, 0.96);
+    --line: rgba(148, 163, 184, 0.14);
+    --line-strong: rgba(56, 189, 248, 0.42);
+    --text: #e2e8f0;
+    --weak: #94a3b8;
+    --acc: #38bdf8;
+    --acc-2: #6366f1;
+    --ok: #10b981;
+    --ok-soft: rgba(16, 185, 129, 0.14);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.14);
+    --bad: #f43f5e;
+    --bad-soft: rgba(244, 63, 94, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
   * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
   body {
-    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
-    font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+    margin: 0;
+    min-height: 100vh;
+    color: var(--text);
+    font: 14px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background:
+      radial-gradient(1100px 520px at 12% -6%, rgba(56, 189, 248, 0.16), transparent 60%),
+      radial-gradient(900px 460px at 90% 2%, rgba(99, 102, 241, 0.14), transparent 60%),
+      linear-gradient(to right, var(--grid) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--grid) 1px, transparent 1px),
+      var(--bg);
+    background-size: auto, auto, 36px 36px, 36px 36px, auto;
   }
-  .wrap { max-width: 960px; margin: 0 auto; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  .sub { color: var(--weak); font-size: 12px; margin-bottom: 20px; }
+  a { color: inherit; text-decoration: none; }
+  .hidden { display: none !important; }
+
+  /* 顶部吸顶导航 */
+  .navbar {
+    position: sticky; top: 0; z-index: 40;
+    backdrop-filter: blur(16px);
+    background: rgba(5, 8, 17, 0.78);
+    border-bottom: 1px solid var(--line);
+  }
+  .nav-inner {
+    max-width: 1220px; margin: 0 auto; padding: 12px 20px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center;
+    font-weight: 800; font-size: 14px; color: #fff;
+    background: linear-gradient(135deg, var(--acc), var(--acc-2));
+    box-shadow: 0 0 22px rgba(56, 189, 248, 0.35);
+  }
+  .brand-title { font-size: 16px; font-weight: 700; letter-spacing: .2px; }
+  .brand-sub { font-size: 11.5px; color: var(--weak); }
+  .nav-links { display: flex; align-items: center; gap: 20px; font-size: 13px; color: var(--weak); }
+  .nav-links a:hover { color: var(--acc); }
+  .nav-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .wrap { max-width: 1220px; margin: 0 auto; padding: 24px 20px 64px; }
+  .section { margin-top: 44px; }
+  .section-head { text-align: center; margin-bottom: 24px; }
+  .section-kicker {
+    display: inline-block; padding: 3px 12px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    color: var(--acc); background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25);
+    margin-bottom: 8px;
+  }
+  .section-title { font-size: 26px; font-weight: 800; margin: 0 0 6px; color: #f8fafc; }
+  .section-desc { color: var(--weak); font-size: 14px; max-width: 640px; margin: 0 auto; }
+
+  /* Hero 首屏 */
+  .hero {
+    display: grid; grid-template-columns: 1.25fr 0.95fr; gap: 28px; align-items: stretch;
+    padding: 32px; border-radius: 20px;
+    background: linear-gradient(145deg, rgba(15, 23, 42, 0.92), rgba(10, 16, 32, 0.88));
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    box-shadow: 0 24px 60px rgba(2, 6, 23, 0.6);
+  }
+  .hero h1 {
+    font-size: 34px; line-height: 1.22; margin: 10px 0 14px; font-weight: 800;
+    background: linear-gradient(90deg, #f8fafc, #bae6fd 55%, #818cf8);
+    -webkit-background-clip: text; color: transparent;
+  }
+  .hero-lead { color: #cbd5e1; font-size: 15px; line-height: 1.75; margin-bottom: 20px; }
+  .hero-cta { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 22px; }
+  .hero-metrics {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;
+    padding-top: 16px; border-top: 1px solid var(--line);
+  }
+  .hm-val { font-size: 18px; font-weight: 800; font-family: var(--mono); color: #f8fafc; }
+  .hm-lbl { font-size: 11.5px; color: var(--weak); }
+
+  /* SVG 拓扑预览框 */
+  .topo-box {
+    margin-top: 18px; padding: 12px 14px; border-radius: 12px;
+    background: rgba(5, 8, 17, 0.65); border: 1px solid var(--line);
+  }
+
+  /* 通用卡片与网格 */
   .card {
-    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
-    padding: 16px 18px; margin-bottom: 16px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+    padding: 20px; margin-bottom: 16px; backdrop-filter: blur(12px);
+    box-shadow: 0 12px 32px rgba(2, 6, 23, 0.35);
   }
-  .card h2 { font-size: 15px; margin: 0 0 12px; }
-  .kv { display: flex; gap: 8px; flex-wrap: wrap; }
-  .kv span { color: var(--weak); }
-  .kv b { font-weight: 600; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); }
-  th { color: var(--weak); font-weight: 500; white-space: nowrap; }
-  tr:last-child td { border-bottom: none; }
-  .badge {
-    display: inline-block; padding: 1px 9px; border-radius: 999px;
-    font-size: 12px; color: #fff;
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+  .card h2 { font-size: 15.5px; font-weight: 600; margin: 0; color: #f8fafc; }
+  .sub { color: var(--weak); font-size: 12.5px; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+
+  .feature-card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px;
+    transition: border-color .2s, transform .2s;
   }
-  .on { background: var(--ok); } .off { background: var(--bad); }
-  .tunnel-on { color: var(--ok); } .tunnel-off { color: var(--weak); }
+  .feature-card:hover { border-color: var(--line-strong); transform: translateY(-2px); }
+  .f-icon {
+    width: 36px; height: 36px; border-radius: 9px; display: grid; place-items: center;
+    background: rgba(56, 189, 248, 0.12); color: var(--acc); font-weight: 700; font-family: var(--mono);
+    margin-bottom: 12px; border: 1px solid rgba(56, 189, 248, 0.25);
+  }
+  .feature-card h3 { margin: 0 0 6px; font-size: 15px; color: #f8fafc; }
+  .feature-card p { margin: 0; font-size: 13px; color: var(--weak); line-height: 1.65; }
+
+  /* 套餐卡片 */
+  .plan-card {
+    position: relative; background: var(--surface); border: 1px solid var(--line);
+    border-radius: 16px; padding: 24px 20px; display: flex; flex-direction: column;
+    justify-content: space-between; gap: 16px; transition: border-color .2s, transform .2s;
+  }
+  .plan-card.popular {
+    border-color: var(--acc);
+    background: linear-gradient(180deg, rgba(14, 165, 233, 0.12), rgba(15, 23, 42, 0.88));
+    box-shadow: 0 18px 42px rgba(14, 165, 233, 0.14);
+  }
+  .plan-card:hover { border-color: var(--line-strong); transform: translateY(-3px); }
+  .popular-tag {
+    position: absolute; top: -11px; right: 18px; padding: 2px 10px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; color: #fff;
+    background: linear-gradient(135deg, var(--acc), var(--acc-2));
+  }
+  .plan-price { font-size: 30px; font-weight: 800; font-family: var(--mono); color: #f8fafc; }
+  .plan-list { list-style: none; padding: 0; margin: 0; font-size: 13px; color: #cbd5e1; line-height: 2; }
+  .plan-list li::before { content: "✓ "; color: var(--ok); font-weight: 700; }
+
+  /* 收益计算器 */
+  .calc-box {
+    display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 24px; align-items: center;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 24px;
+  }
+  .calc-result {
+    background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 14px; padding: 20px;
+  }
+  .calc-num { font-size: 34px; font-weight: 800; font-family: var(--mono); color: var(--ok); margin: 6px 0; }
+  input[type="range"] { width: 100%; accent-color: var(--acc); cursor: pointer; }
+
+  /* 流程步骤 & FAQ */
+  .step-card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px;
+  }
+  .step-no { font-family: var(--mono); font-size: 12px; color: var(--acc); font-weight: 700; margin-bottom: 6px; }
+  details {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px 18px; margin-bottom: 10px;
+  }
+  summary { cursor: pointer; font-weight: 600; color: #f8fafc; }
+  details p { margin: 10px 0 0; color: var(--weak); font-size: 13px; line-height: 1.7; }
+
+  /* 表单、按钮、表格 */
+  .auth-card {
+    background: var(--surface-2); border: 1px solid var(--line-strong);
+    border-radius: 16px; padding: 22px; display: flex; flex-direction: column; justify-content: center;
+  }
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+  .tab {
+    flex: 1; text-align: center; padding: 8px; border-radius: 8px; cursor: pointer;
+    border: 1px solid var(--line); background: rgba(148, 163, 184, 0.08); color: var(--weak); font-weight: 600;
+  }
+  .tab.active { border-color: var(--line-strong); background: rgba(56, 189, 248, 0.16); color: var(--acc); }
+
   form { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
-  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field { display: flex; flex-direction: column; gap: 5px; flex: 1 1 170px; }
   .field label { font-size: 12px; color: var(--weak); }
-  input {
-    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
-    color: var(--text); padding: 7px 10px; font: inherit; min-width: 180px;
+  input:not([type="range"]), select {
+    width: 100%; background: rgba(7, 11, 20, 0.9); border: 1px solid var(--line); border-radius: 8px;
+    color: var(--text); padding: 9px 12px; font: inherit;
   }
-  button {
-    background: var(--acc); color: #fff; border: none; border-radius: 6px;
-    padding: 8px 18px; font: inherit; cursor: pointer;
+  input:not([type="range"]):focus, select:focus {
+    outline: none; border-color: var(--acc); box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16);
   }
-  button:disabled { opacity: .5; cursor: not-allowed; }
-  .msg { margin-top: 10px; font-size: 13px; word-break: break-all; white-space: pre-wrap; }
-  .msg.ok { color: var(--ok); } .msg.err { color: var(--bad); }
-  .login { display: flex; gap: 10px; align-items: center; }
-  .hidden { display: none; }
-  .empty { color: var(--weak); font-size: 13px; }
-  code { color: var(--acc); }
+  button, .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    background: linear-gradient(135deg, #0284c7, #4f46e5); color: #fff; border: none; border-radius: 8px;
+    padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button.sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
+  button.ghost, .btn.ghost { background: rgba(148, 163, 184, 0.1); border: 1px solid var(--line); color: var(--text); }
+  button.ok { background: #059669; }
+  button.bad { background: #e11d48; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .pill {
+    padding: 6px 13px; border-radius: 999px; font-size: 12.5px; cursor: pointer;
+    border: 1px solid var(--line); background: rgba(148, 163, 184, 0.08); color: var(--text);
+  }
+  .pill.active { border-color: var(--line-strong); background: rgba(56, 189, 248, 0.16); color: var(--acc); font-weight: 600; }
+
+  .stat-card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .stat-label { font-size: 12px; color: var(--weak); margin-bottom: 4px; }
+  .stat-val { font-size: 22px; font-weight: 700; font-family: var(--mono); color: #f8fafc; }
+  .stat-sub { font-size: 11px; color: var(--weak); margin-top: 2px; font-family: var(--mono); }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--weak); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; white-space: nowrap; }
+  tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
+
+  .badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
+  .b-ok { background: var(--ok-soft); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+  .b-warn { background: var(--warn-soft); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }
+  .b-bad { background: var(--bad-soft); color: #fb7185; border: 1px solid rgba(244, 63, 94, 0.3); }
+
+  code {
+    font-family: var(--mono); font-size: 12px; color: var(--acc);
+    background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.18);
+    padding: 2px 6px; border-radius: 5px;
+  }
+  .msg { margin-top: 8px; font-size: 12.5px; white-space: pre-wrap; word-break: break-all; font-family: var(--mono); }
+  .msg.ok { color: #34d399; }
+  .msg.err { color: #fb7185; }
+
+  .footer {
+    margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--line);
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+    color: var(--weak); font-size: 12px;
+  }
+
+  /* 参考 www 企业后台：左侧分组侧边栏 + 主工作区 + 页头 + Toast */
+  .admin-layout {
+    display: grid;
+    grid-template-columns: 236px minmax(0, 1fr);
+    gap: 20px;
+    align-items: start;
+  }
+  .admin-sidebar {
+    position: sticky; top: 78px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px 10px; backdrop-filter: blur(12px);
+  }
+  .sb-group {
+    font-size: 11px; font-weight: 700; color: var(--weak); letter-spacing: .6px;
+    padding: 10px 10px 4px; text-transform: uppercase;
+  }
+  .sb-item {
+    width: 100%; display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 9px 12px; border-radius: 9px; margin-bottom: 2px;
+    background: transparent; border: 1px solid transparent; color: var(--text);
+    font-size: 13px; font-weight: 500; cursor: pointer; text-align: left;
+  }
+  .sb-item:hover { background: rgba(56, 189, 248, 0.08); }
+  .sb-item.active {
+    background: rgba(56, 189, 248, 0.15); border-color: rgba(56, 189, 248, 0.35);
+    color: var(--acc); font-weight: 600;
+  }
+  .sb-badge {
+    font-family: var(--mono); font-size: 11px; padding: 1px 7px; border-radius: 999px;
+    background: rgba(245, 158, 11, 0.18); color: #fbbf24;
+  }
+  .admin-main { min-width: 0; }
+  .page-header {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+    margin-bottom: 16px; flex-wrap: wrap;
+  }
+  .page-header h2 { margin: 0 0 4px; font-size: 20px; font-weight: 700; color: #f8fafc; }
+  .page-desc { margin: 0; font-size: 12.5px; color: var(--weak); }
+  .toast-wrap {
+    position: fixed; top: 74px; right: 20px; z-index: 90;
+    display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+  }
+  .toast {
+    padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 600;
+    background: rgba(15, 23, 42, 0.96); border: 1px solid var(--line-strong);
+    color: #f8fafc; box-shadow: 0 12px 32px rgba(2, 6, 23, 0.6);
+  }
+  .toast.ok { border-color: rgba(16, 185, 129, 0.5); color: #34d399; }
+  .toast.err { border-color: rgba(244, 63, 94, 0.5); color: #fb7185; }
+
+  /* 站内通知铃铛与下拉面板 */
+  .notif-wrap { position: relative; display: inline-flex; }
+  .notif-badge {
+    position: absolute; top: -6px; right: -6px; background: #f43f5e; color: #fff;
+    font-size: 10px; min-width: 16px; height: 16px; line-height: 16px; border-radius: 8px;
+    text-align: center; padding: 0 4px; font-weight: 700;
+  }
+  .notif-panel {
+    position: absolute; right: 0; top: calc(100% + 10px); width: 360px; max-width: 84vw;
+    background: #0b1220; border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5); z-index: 60; overflow: hidden;
+  }
+  .notif-head {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 10px 14px; border-bottom: 1px solid var(--line);
+  }
+  .notif-list { max-height: 380px; overflow-y: auto; }
+  .notif-item { padding: 10px 14px; border-bottom: 1px solid rgba(148, 163, 184, 0.12); }
+  .notif-item:last-child { border-bottom: none; }
+  .notif-item.unread { background: rgba(56, 189, 248, 0.07); }
+  .notif-time { font-size: 11px; color: var(--weak); }
+  .n-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; flex: none; }
+  .n-info { background: #38bdf8; }
+  .n-success { background: #34d399; }
+  .n-warning { background: #fbbf24; }
+  .n-danger { background: #fb7185; }
+
+  @media (max-width: 960px) {
+    .hero, .calc-box, .grid-3, .grid-4, .grid-2, .admin-layout { grid-template-columns: 1fr; }
+    .admin-sidebar { position: static; }
+    .nav-links { display: none; }
+    .hero h1 { font-size: 26px; }
+  }
 </style>
 </head>
 <body>
+
+<nav class="navbar">
+  <div class="nav-inner">
+    <div class="brand">
+      <div class="logo">BR</div>
+      <div>
+        <div class="brand-title">BoomingRouter Cloud</div>
+        <div class="brand-sub">Edge Relay &amp; Bandwidth Settlement Platform</div>
+      </div>
+    </div>
+    <div class="nav-links" id="public-nav-links">
+      <a href="#features">核心能力</a>
+      <a href="#calculator">收益测算</a>
+      <a href="#pricing">月度套餐</a>
+      <a href="#workflow">接入流程</a>
+      <a href="#faq">常见问题</a>
+    </div>
+    <div class="nav-actions">
+      <div class="notif-wrap">
+        <button type="button" class="pill hidden" id="notif-btn" title="站内通知">🔔<span class="notif-badge hidden" id="notif-badge">0</span></button>
+        <div class="notif-panel hidden" id="notif-panel">
+          <div class="notif-head">
+            <b style="font-size:13px">站内通知</b>
+            <button type="button" class="sm ghost" id="notif-readall">全部已读</button>
+          </div>
+          <div class="notif-list" id="notif-list"></div>
+        </div>
+      </div>
+      <span class="sub" id="user-badge">访客模式</span>
+      <button type="button" class="pill hidden" id="nav-user-btn">我的工作台</button>
+      <button type="button" class="pill hidden" id="nav-admin-btn">管理员后台</button>
+      <button type="button" class="pill hidden" id="logout-btn">退出登录</button>
+    </div>
+  </div>
+</nav>
+
 <div class="wrap">
-  <h1>BoomingRouter 节点池控制台</h1>
-  <div class="sub">云端部署 · 注册设备 / 查看成员 / 签发访问票据</div>
-
-  <!-- 登录（服务器启用 console_password 时显示） -->
-  <div class="card" id="login-card">
-    <div class="login">
-      <div class="field">
-        <label>控制台口令</label>
-        <input type="password" id="login-password" placeholder="config.console_password">
+  <!-- 未登录商业官网首页 -->
+  <section id="public-view">
+    <div class="hero">
+      <div>
+        <span class="section-kicker">ENTERPRISE MESH RELAY · V1.0</span>
+        <h1>把闲置边缘宽带转化为可计量、可月结的稳定收益</h1>
+        <p class="hero-lead">
+          BoomingRouter Cloud 提供从节点准入、多协议安全转发到按月宽带计费的完整商业闭环。支持 Windows、Linux/路由器及 Android 多端协同接入，管理员可精细化管控全站令牌与结算周期。
+        </p>
+        <div class="hero-cta">
+          <a href="#pricing" class="btn">查看月度套餐</a>
+          <a href="#calculator" class="btn ghost">测算节点月收益</a>
+        </div>
+        <div class="hero-metrics">
+          <div><div class="hm-val">HMAC-SHA256</div><div class="hm-lbl">5 分钟短时访问票据</div></div>
+          <div><div class="hm-val">30 Days</div><div class="hm-lbl">标准化月度计费周期</div></div>
+          <div><div class="hm-val">70% ~ 75%</div><div class="hm-lbl">贡献者带宽分成比例</div></div>
+        </div>
+        <div class="topo-box">
+          <svg viewBox="0 0 640 76" width="100%" height="76" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="架构链路图">
+            <rect x="6" y="14" width="132" height="48" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-opacity=".5"/>
+            <text x="72" y="36" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="middle">使用方客户端</text>
+            <text x="72" y="52" fill="#94a3b8" font-size="10" text-anchor="middle">按月套餐 · 申请票据</text>
+            <line x1="138" y1="38" x2="210" y2="38" stroke="#38bdf8" stroke-width="2" stroke-dasharray="4 3"/>
+            <rect x="210" y="10" width="210" height="56" rx="10" fill="#0f172a" stroke="#6366f1" stroke-opacity=".7"/>
+            <text x="315" y="34" fill="#38bdf8" font-size="12.5" font-weight="700" text-anchor="middle">BoomingRouter 云端中继</text>
+            <text x="315" y="52" fill="#94a3b8" font-size="10" text-anchor="middle">鉴权 · 限速 · 月度计量账本</text>
+            <line x1="420" y1="38" x2="492" y2="38" stroke="#10b981" stroke-width="2" stroke-dasharray="4 3"/>
+            <rect x="492" y="14" width="142" height="48" rx="8" fill="#0f172a" stroke="#10b981" stroke-opacity=".6"/>
+            <text x="563" y="36" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="middle">贡献者边缘节点</text>
+            <text x="563" y="52" fill="#34d399" font-size="10" text-anchor="middle">独立 Token · 按月分成</text>
+          </svg>
+        </div>
       </div>
-      <button type="button" id="login-btn">进入</button>
-      <span class="msg err" id="login-msg"></span>
-    </div>
-  </div>
 
-  <div id="main" class="hidden">
-    <!-- 服务器状态 -->
-    <div class="card">
-      <h2>服务器状态</h2>
-      <div class="kv" id="server-kv"><span>加载中…</span></div>
-    </div>
+      <div class="auth-card" id="auth-box">
+        <div style="margin-bottom:14px">
+          <div style="font-size:17px;font-weight:700;color:#f8fafc">控制台安全接入</div>
+          <div class="sub">受邀注册体系 · 登录管理设备、套餐与月结收益</div>
+        </div>
+        <div class="tabs">
+          <div class="tab active" id="tab-login">账号登录</div>
+          <div class="tab" id="tab-register">邀请令牌注册</div>
+        </div>
+        <form id="login-form">
+          <div class="field" style="flex-basis:100%">
+            <label>用户名</label>
+            <input id="login-user" placeholder="请输入用户名" autocomplete="username" required>
+          </div>
+          <div class="field" style="flex-basis:100%">
+            <label>密码</label>
+            <input id="login-pass" type="password" placeholder="请输入密码" autocomplete="current-password" required>
+          </div>
+          <button type="submit" style="width:100%;padding:11px">立即登录</button>
+        </form>
+        <div class="msg err" id="login-msg"></div>
 
-    <!-- 成员列表 -->
-    <div class="card">
-      <h2>注册成员</h2>
-      <table id="agents-table">
-        <thead>
-          <tr>
-            <th>名称</th><th>成员标识</th><th>平台</th><th>状态</th>
-            <th>隧道</th><th>活跃连接</th><th>最近心跳</th><th>限额</th>
-          </tr>
-        </thead>
-        <tbody id="agents-body"></tbody>
-      </table>
-      <div class="empty hidden" id="agents-empty">暂无注册成员——在设备端启用节点池，或在下方手动登记。</div>
-    </div>
-
-    <!-- 手动注册 -->
-    <div class="card">
-      <h2>登记设备（手动注册）</h2>
-      <div class="sub" style="margin-bottom:10px">
-        为尚未安装客户端的设备预登记；返回的 <code>session_token</code> 可用于该设备后续心跳。
+        <form id="register-form" class="hidden">
+          <div class="field" style="flex-basis:100%">
+            <label>注册邀请令牌（向管理员获取）</label>
+            <input id="reg-invite" placeholder="INV-XXXXXX-XXXXXX" required>
+          </div>
+          <div class="field" style="flex-basis:100%">
+            <label>用户名（3~24 位字母数字）</label>
+            <input id="reg-user" placeholder="设置用户名" autocomplete="username" required>
+          </div>
+          <div class="field" style="flex-basis:100%">
+            <label>登录密码（至少 6 位）</label>
+            <input id="reg-pass" type="password" placeholder="设置登录密码" autocomplete="new-password" required>
+          </div>
+          <button type="submit" style="width:100%;padding:11px">验证令牌并创建账号</button>
+        </form>
+        <div class="msg err" id="reg-msg"></div>
       </div>
-      <form id="register-form">
-        <div class="field">
-          <label>成员标识 agent_id</label>
-          <input id="reg-agent-id" placeholder="如 study-room-pc" required>
+    </div>
+
+    <!-- 核心能力矩阵 -->
+    <div class="section" id="features">
+      <div class="section-head">
+        <span class="section-kicker">CORE CAPABILITIES</span>
+        <h2 class="section-title">全栈级商业运营与安全架构</h2>
+        <p class="section-desc">从边缘节点接入到月度财务结算，每个环节均由控制台与中继内核协同保障。</p>
+      </div>
+      <div class="grid-3">
+        <div class="feature-card">
+          <div class="f-icon">01</div>
+          <h3>受控邀请令牌注册</h3>
+          <p>平台关闭开放注册，新用户必须凭管理员签发的邀请令牌（支持限定次数与过期时间）注册入驻。</p>
         </div>
-        <div class="field">
-          <label>展示名称</label>
-          <input id="reg-name" placeholder="如 书房台式机">
+        <div class="feature-card">
+          <div class="f-icon">02</div>
+          <h3>独立设备密钥与审批</h3>
+          <p>每台贡献者设备单独申请 `agent_token`，管理员可随时审批或单台吊销，避免全站共享密钥风险。</p>
         </div>
-        <div class="field">
-          <label>平台</label>
-          <input id="reg-platform" placeholder="windows / android / linux">
+        <div class="feature-card">
+          <div class="f-icon">03</div>
+          <h3>多协议加密与反向隧道</h3>
+          <p>基于 Rust 异步内核实现低延迟反向隧道，无需公网 IP 即可安全承载家宽与路由器出口节点。</p>
         </div>
-        <button type="submit" id="reg-btn">注册</button>
+        <div class="feature-card">
+          <div class="f-icon">04</div>
+          <h3>带宽套餐与并发配额</h3>
+          <p>支持 10M / 50M / 100M 等多档位月付套餐，按套餐自动约束最大并发连接与使用周期。</p>
+        </div>
+        <div class="feature-card">
+          <div class="f-icon">05</div>
+          <h3>月结账期自动核算</h3>
+          <p>管理员按 `YYYY-MM` 一键触发月结，系统自动按节点带宽与分成比例入账至贡献者可提现余额。</p>
+        </div>
+        <div class="feature-card">
+          <div class="f-icon">06</div>
+          <h3>提现工单与操作审计</h3>
+          <p>贡献者可自助发起支付宝/微信/银行卡/USDT 提现工单，关键操作全程写入 SQLite 审计日志。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 交互式收益测算 -->
+    <div class="section" id="calculator">
+      <div class="section-head">
+        <span class="section-kicker">REVENUE ESTIMATOR</span>
+        <h2 class="section-title">贡献者月度收益测算</h2>
+        <p class="section-desc">拖动滑块预估您接入闲置宽带后，在标准结算周期内可获得的月度分成收益。</p>
+      </div>
+      <div class="calc-box">
+        <div>
+          <div style="margin-bottom:18px">
+            <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+              <span>单节点贡献带宽</span><b id="calc-bw-val" style="color:var(--acc);font-family:var(--mono)">10 Mbps</b>
+            </div>
+            <input type="range" id="calc-bw" min="10" max="200" step="10" value="10">
+          </div>
+          <div style="margin-bottom:18px">
+            <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+              <span>接入设备数量</span><b id="calc-dev-val" style="color:var(--acc);font-family:var(--mono)">1 台</b>
+            </div>
+            <input type="range" id="calc-dev" min="1" max="20" step="1" value="1">
+          </div>
+          <div class="sub">说明：测算以当前平台 10M 月付基准单价（¥29/月）及 70% 贡献者分成比例估算，实际以当期账单为准。</div>
+        </div>
+        <div class="calc-result">
+          <div class="sub">预估月度税前分成收益</div>
+          <div class="calc-num" id="calc-net">¥20.30 / 月</div>
+          <div class="sub" id="calc-detail">总带宽 10 Mbps · 套餐产值 ¥29.00 · 分成 70%</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 月度套餐 -->
+    <div class="section" id="pricing">
+      <div class="section-head">
+        <span class="section-kicker">MONTHLY PLANS</span>
+        <h2 class="section-title">透明的月度宽带服务套餐</h2>
+        <p class="section-desc">按 30 天周期订阅，登录后可在工作台一键开通并自助签发访问票据。</p>
+      </div>
+      <div class="grid-3" id="public-plans"></div>
+    </div>
+
+    <!-- 接入流程 -->
+    <div class="section" id="workflow">
+      <div class="section-head">
+        <span class="section-kicker">HOW IT WORKS</span>
+        <h2 class="section-title">四步开启宽带共享与结算</h2>
+      </div>
+      <div class="grid-4">
+        <div class="step-card"><div class="step-no">STEP 01</div><b>凭邀请令牌注册</b><p class="sub">向管理员获取邀请令牌完成注册，进入个人工作台。</p></div>
+        <div class="step-card"><div class="step-no">STEP 02</div><b>申请设备 Token</b><p class="sub">填写设备名称与贡献带宽提交申请，等待管理员审批激活。</p></div>
+        <div class="step-card"><div class="step-no">STEP 03</div><b>客户端一键挂载</b><p class="sub">在 Windows / 路由器 / 安卓端填入服务器地址与专属 Token 上线。</p></div>
+        <div class="step-card"><div class="step-no">STEP 04</div><b>月度结算提现</b><p class="sub">每个结算周期自动入账收益，达到门槛即可提交提现工单。</p></div>
+      </div>
+    </div>
+
+    <!-- 常见问题 -->
+    <div class="section" id="faq">
+      <div class="section-head">
+        <span class="section-kicker">FAQ</span>
+        <h2 class="section-title">常见问题解答</h2>
+      </div>
+      <details>
+        <summary>为什么必须凭管理员签发的邀请令牌才能注册？</summary>
+        <p>为防止恶意刷号与未授权节点涌入，平台采用零信任邀请制准入。只有持有有效邀请令牌的合作成员才能创建账号。</p>
+      </details>
+      <details>
+        <summary>贡献者没有公网 IP 也能接入节点池吗？</summary>
+        <p>可以。BoomingRouter 采用基于 9443 端口的反向加密隧道技术，设备主动向云端中继建立长连接，无需路由器端口映射。</p>
+      </details>
+      <details>
+        <summary>按月宽带套餐与结算周期如何运作？</summary>
+        <p>使用方按 30 天月度周期订阅指定带宽档位（如 10M/月），管理员在每月结算期触发核算，系统自动按设备贡献带宽与分成比例记入贡献者可提现余额。</p>
+      </details>
+    </div>
+  </section>
+
+  <!-- 普通用户 / 贡献者工作台 -->
+  <section id="user-view" class="hidden">
+    <div class="card hidden" id="u-notice-bar" style="padding:12px 18px;border-color:rgba(56,189,248,.35);background:rgba(56,189,248,.08)">
+      <span style="color:var(--acc);font-weight:700;margin-right:8px">平台公告</span>
+      <span id="u-notice-text" class="sub" style="color:var(--text)"></span>
+    </div>
+    <div class="grid-4" style="margin-bottom:16px">
+      <div class="stat-card">
+        <div class="stat-label">可提现余额</div>
+        <div class="stat-val" id="u-balance">¥0.00</div>
+        <div class="stat-sub" id="u-settled">累计结算 ¥0.00</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">当前月度套餐</div>
+        <div class="stat-val" id="u-plan" style="font-size:16px;padding-top:4px">未开通</div>
+        <div class="stat-sub" id="u-plan-exp">开通后可自助签发票据</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">我的贡献者 Token</div>
+        <div class="stat-val" id="u-tokens-count">0</div>
+        <div class="stat-sub">审核通过后可用于客户端接入</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">在线节点</div>
+        <div class="stat-val" id="u-online-count">0</div>
+        <div class="stat-sub">实时连接至中继隧道</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>申请贡献者设备 Token</h2></div>
+        <form id="u-token-form">
+          <div class="field"><label>设备名称</label><input id="u-tok-name" placeholder="如 家里路由器 / 办公PC" required></div>
+          <div class="field"><label>平台</label>
+            <select id="u-tok-platform">
+              <option value="windows">Windows</option>
+              <option value="linux">Linux / 路由器</option>
+              <option value="android">Android</option>
+            </select>
+          </div>
+          <div class="field"><label>贡献带宽 (Mbps)</label><input id="u-tok-bw" type="number" value="10" min="1" max="1000"></div>
+          <div class="field"><label>有效期</label>
+            <select id="u-tok-days">
+              <option value="0">长期有效</option>
+              <option value="30">30 天</option>
+              <option value="90">90 天</option>
+              <option value="365">365 天</option>
+            </select>
+          </div>
+          <button type="submit">提交申请</button>
+        </form>
+        <div class="msg" id="u-tok-msg"></div>
+        <div class="table-wrap" style="margin-top:12px">
+          <table>
+            <thead><tr><th>设备 / ID</th><th>带宽</th><th>状态</th><th>有效期</th><th>令牌 / 在线</th></tr></thead>
+            <tbody id="u-tokens-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>月度套餐与自助签发票据</h2></div>
+        <form id="u-sub-form" style="margin-bottom:14px">
+          <div class="field"><label>选择月度宽带套餐</label><select id="u-plan-select"></select></div>
+          <button type="submit">开通 / 续费 30 天（从余额扣费）</button>
+        </form>
+        <div class="msg" id="u-sub-msg"></div>
+        <div class="sub" id="u-usage" style="margin-top:6px"></div>
+        <hr style="border:none;border-top:1px solid var(--line);margin:14px 0">
+        <form id="u-ticket-form">
+          <div class="field"><label>指定节点（留空自动）</label><input id="u-tic-agent" placeholder="agent_id"></div>
+          <div class="field"><label>目标地址</label><input id="u-tic-target" placeholder="www.gstatic.com:80" required></div>
+          <button type="submit">自助签发</button>
+        </form>
+        <div class="msg" id="u-tic-msg"></div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>我的月度结算账单</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>账期</th><th>设备</th><th>套餐基准</th><th>分成</th><th>到账收益</th><th>状态</th></tr></thead>
+            <tbody id="u-settle-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>申请提现结算</h2></div>
+        <form id="u-payout-form">
+          <div class="field"><label>提现金额（元）</label><input id="u-pay-yuan" type="number" step="0.01" min="1" placeholder="如 20.00" required></div>
+          <div class="field"><label>收款渠道</label>
+            <select id="u-pay-channel">
+              <option value="支付宝">支付宝</option>
+              <option value="微信">微信</option>
+              <option value="USDT-TRC20">USDT-TRC20</option>
+              <option value="银行卡">银行卡</option>
+            </select>
+          </div>
+          <div class="field"><label>收款账号</label><input id="u-pay-account" placeholder="收款账号或钱包地址" required></div>
+          <button type="submit">提交提现</button>
+        </form>
+        <div class="msg" id="u-pay-msg"></div>
+        <div class="table-wrap" style="margin-top:12px">
+          <table>
+            <thead><tr><th>金额</th><th>渠道 / 账号</th><th>状态</th><th>备注</th></tr></thead>
+            <tbody id="u-payouts-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>余额充值（转账 + 人工确认到账）</h2></div>
+        <div class="sub" style="margin-bottom:10px">向平台收款账户转账后，在下方填写金额与转账凭证号，管理员确认到账后余额自动增加；开通套餐将从余额扣费。</div>
+        <form id="u-topup-form">
+          <div class="field"><label>充值金额（元）</label><input id="u-top-yuan" type="number" step="0.01" min="1" placeholder="如 29.00" required></div>
+          <div class="field"><label>转账渠道</label>
+            <select id="u-top-channel">
+              <option value="支付宝">支付宝</option>
+              <option value="微信">微信</option>
+              <option value="USDT-TRC20">USDT-TRC20</option>
+              <option value="银行卡">银行卡</option>
+            </select>
+          </div>
+          <div class="field"><label>转账凭证号</label><input id="u-top-ref" placeholder="转账订单号 / 流水号（便于核对）" required></div>
+          <button type="submit">提交充值申请</button>
+        </form>
+        <div class="msg" id="u-top-msg"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>我的充值记录</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>金额</th><th>渠道 / 凭证号</th><th>状态</th><th>管理员备注</th></tr></thead>
+            <tbody id="u-topups-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>客服工单与技术支持</h2></div>
+      <form id="u-support-form" style="margin-bottom:12px">
+        <div class="field" style="max-width:260px"><label>问题主题</label><input id="u-sup-subj" placeholder="如 节点掉线 / 结算咨询" required></div>
+        <div class="field"><label>详细描述</label><input id="u-sup-msg" placeholder="请描述您遇到的问题…" required></div>
+        <button type="submit">提交工单</button>
       </form>
-      <div class="msg" id="register-msg"></div>
+      <div class="msg" id="u-sup-res"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>主题</th><th>问题描述</th><th>状态</th><th>管理员回复</th></tr></thead>
+          <tbody id="u-support-body"></tbody>
+        </table>
+      </div>
     </div>
 
-    <!-- 票据签发 -->
-    <div class="card">
-      <h2>签发访问票据</h2>
-      <div class="sub" style="margin-bottom:10px">
-        端到端验证共享链路：为指定成员签发一张通往目标地址的短时票据。
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>修改登录密码</h2></div>
+        <form id="u-pwd-form">
+          <div class="field"><label>当前密码</label><input id="u-pwd-old" type="password" autocomplete="current-password" required></div>
+          <div class="field"><label>新密码（至少 6 位）</label><input id="u-pwd-new" type="password" autocomplete="new-password" minlength="6" required></div>
+          <button type="submit">更新密码</button>
+        </form>
+        <div class="msg" id="u-pwd-msg"></div>
+        <div class="sub" style="margin-top:8px">修改密码后，其他设备上的登录会话将被强制下线。</div>
       </div>
-      <form id="ticket-form">
-        <div class="field">
-          <label>成员标识（留空 = 自动选择）</label>
-          <input id="ticket-agent" placeholder="agent_id">
+      <div class="card">
+        <div class="card-head"><h2>登录会话管理</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>设备 / IP</th><th>最近活跃</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="u-sessions-body"></tbody>
+          </table>
         </div>
-        <div class="field">
-          <label>目标地址</label>
-          <input id="ticket-target" placeholder="如 www.gstatic.com:80" required>
+        <div style="margin-top:10px">
+          <button type="button" class="ghost" id="u-sessions-others">下线其他会话</button>
         </div>
-        <button type="submit" id="ticket-btn">签发</button>
-      </form>
-      <div class="msg" id="ticket-msg"></div>
+        <div class="msg" id="u-sess-msg"></div>
+      </div>
     </div>
-  </div>
+  </section>
+
+  <!-- 管理员后台（参考企业级左侧分组侧边栏 + 统一页头布局） -->
+  <section id="admin-view" class="hidden">
+    <div class="admin-layout">
+      <aside class="admin-sidebar" id="admin-tabs">
+        <div class="sb-group">商业运营</div>
+        <button type="button" class="sb-item active" data-atab="orders"><span>订单与订阅</span></button>
+        <button type="button" class="sb-item" data-atab="plans"><span>套餐定价</span></button>
+        <button type="button" class="sb-item" data-atab="settlements"><span>月结与提现</span><span class="sb-badge hidden" id="sb-pay-badge">0</span></button>
+        <button type="button" class="sb-item" data-atab="topups"><span>充值审核</span><span class="sb-badge hidden" id="sb-top-badge">0</span></button>
+
+        <div class="sb-group">用户与准入</div>
+        <button type="button" class="sb-item" data-atab="invites"><span>用户与邀请令牌</span></button>
+        <button type="button" class="sb-item" data-atab="tokens"><span>设备 Token 审核</span><span class="sb-badge hidden" id="sb-tok-badge">0</span></button>
+
+        <div class="sb-group">服务与系统</div>
+        <button type="button" class="sb-item" data-atab="support"><span>客服工单</span><span class="sb-badge hidden" id="sb-sup-badge">0</span></button>
+        <button type="button" class="sb-item" data-atab="settings"><span>平台设置</span></button>
+        <button type="button" class="sb-item" data-atab="relay"><span>中继节点与审计</span></button>
+      </aside>
+
+      <div class="admin-main">
+        <div class="page-header">
+          <div>
+            <h2 id="admin-page-title">订单与订阅</h2>
+            <p class="page-desc" id="admin-page-desc">全站商业订阅营收、月度套餐订单与续期管理。</p>
+          </div>
+          <button type="button" class="ghost" id="admin-refresh-btn">刷新数据</button>
+        </div>
+
+        <div class="grid-4" style="margin-bottom:16px">
+          <div class="stat-card">
+            <div class="stat-label">累计营收 / 平台净利</div>
+            <div class="stat-val" id="a-rev">¥0.00</div>
+            <div class="stat-sub" id="a-profit">平台毛利 ¥0.00 · 订阅 0</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">注册用户 / 在线节点</div>
+            <div class="stat-val" id="a-users">0 / 0</div>
+            <div class="stat-sub" id="a-tunnel">隧道 —</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">待审 Token / 提现工单</div>
+            <div class="stat-val" id="a-pending-tok">0 / 0</div>
+            <div class="stat-sub">需管理员审批</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">待处理客服工单</div>
+            <div class="stat-val" id="a-pending-pay">0</div>
+            <div class="stat-sub">用户咨询与售后</div>
+          </div>
+        </div>
+
+    <div class="atab-pane" id="atab-orders">
+      <div class="card">
+        <div class="card-head"><h2>商业订单与月度订阅流水</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>订单号</th><th>用户</th><th>订阅套餐</th><th>金额</th><th>到期时间</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="a-orders-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="atab-pane hidden" id="atab-invites">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>签发注册邀请令牌</h2></div>
+          <form id="a-inv-form">
+            <div class="field"><label>可用次数</label><input id="a-inv-uses" type="number" value="5" min="1"></div>
+            <div class="field"><label>有效天数（0=永久）</label><input id="a-inv-days" type="number" value="30" min="0"></div>
+            <div class="field"><label>备注</label><input id="a-inv-note" placeholder="如 首批合作用户"></div>
+            <button type="submit">生成注册 Token</button>
+          </form>
+          <div class="msg" id="a-inv-msg"></div>
+          <div class="table-wrap" style="margin-top:12px">
+            <table>
+              <thead><tr><th>注册 Token</th><th>已用/上限</th><th>备注</th><th>操作</th></tr></thead>
+              <tbody id="a-inv-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>注册用户管理</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>用户名</th><th>角色</th><th>余额</th><th>邀请码</th><th>状态</th><th>操作</th></tr></thead>
+              <tbody id="a-users-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="atab-pane hidden" id="atab-tokens">
+      <div class="card">
+        <div class="card-head"><h2>贡献者设备 Token 申请列表</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>所属用户</th><th>设备名 / agent_id</th><th>平台</th><th>带宽</th><th>Token</th><th>状态</th><th>有效期</th><th>操作</th></tr></thead>
+            <tbody id="a-tok-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="atab-pane hidden" id="atab-plans">
+      <div class="card">
+        <div class="card-head"><h2>新增 / 更新月度宽带套餐</h2></div>
+        <form id="a-plan-form">
+          <div class="field"><label>套餐名称</label><input id="a-pl-name" placeholder="如 10M 月付标准版" required></div>
+          <div class="field"><label>带宽 (Mbps)</label><input id="a-pl-bw" type="number" value="10" min="1" required></div>
+          <div class="field"><label>月费（元）</label><input id="a-pl-yuan" type="number" step="0.01" value="29.00" min="0" required></div>
+          <div class="field"><label>并发上限</label><input id="a-pl-conns" type="number" value="32" min="1" required></div>
+          <div class="field"><label>贡献者分成 (%)</label><input id="a-pl-share" type="number" value="70" min="0" max="100" required></div>
+          <button type="submit">添加套餐</button>
+        </form>
+        <div class="msg" id="a-pl-msg"></div>
+          <div class="table-wrap" style="margin-top:14px">
+          <table>
+            <thead><tr><th>套餐名</th><th>带宽</th><th>月费</th><th>并发</th><th>贡献者分成</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="a-plans-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="atab-pane hidden" id="atab-settlements">
+      <div class="card">
+        <div class="card-head"><h2>触发月度账期结算</h2></div>
+        <form id="a-settle-form">
+          <div class="field" style="max-width:220px"><label>结算账期（YYYY-MM）</label><input id="a-settle-period" placeholder="2026-12" required></div>
+          <button type="submit">一键核算入账</button>
+        </form>
+        <div class="msg" id="a-settle-msg"></div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>提现审批工单</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>用户</th><th>金额</th><th>收款信息</th><th>状态</th><th>操作</th></tr></thead>
+              <tbody id="a-pay-body"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>近期结算明细</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>账期</th><th>用户</th><th>节点</th><th>毛额</th><th>分成收益</th></tr></thead>
+              <tbody id="a-settle-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="atab-pane hidden" id="atab-topups">
+      <div class="card">
+        <div class="card-head"><h2>充值工单审核</h2></div>
+        <div class="sub" style="margin-bottom:10px">核对收款账户流水后确认到账，确认后余额自动增加并计入真实营收账本。</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>用户</th><th>金额</th><th>渠道 / 凭证号</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="a-topups-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="atab-pane hidden" id="atab-support">
+      <div class="card">
+        <div class="card-head"><h2>用户客服工单处理</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>ID</th><th>用户</th><th>主题 / 详情</th><th>状态</th><th>回复</th></tr></thead>
+            <tbody id="a-support-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="atab-pane hidden" id="atab-settings">
+      <div class="card">
+        <div class="card-head"><h2>商业平台全局配置</h2></div>
+        <form id="a-set-form">
+          <div class="field" style="flex-basis:100%"><label>用户工作台顶部公告</label><input id="a-cfg-notice"></div>
+          <div class="field"><label>最低提现门槛（元）</label><input id="a-cfg-minpay" type="number" step="0.01" min="1"></div>
+          <div class="field"><label>默认分成比例（%）</label><input id="a-cfg-share" type="number" min="0" max="100"></div>
+          <div class="field"><label>月结结算模式</label>
+            <select id="a-cfg-mode">
+              <option value="tier">带宽档位折算（tier）</option>
+              <option value="metered">真实流量计量（metered）</option>
+            </select>
+          </div>
+          <div class="field"><label>计量单价（元 / GB）</label><input id="a-cfg-meterprice" type="number" step="0.01" min="0.01" placeholder="如 5.00"></div>
+          <div class="field"><label>用户套餐含量（GB / 期）</label><input id="a-cfg-usergb" type="number" step="0.1" min="0" placeholder="如 1"></div>
+          <div class="field"><label>用户超量单价（元 / GB）</label><input id="a-cfg-userprice" type="number" step="0.01" min="0.01" placeholder="如 9.00"></div>
+          <div class="field"><label>用户超量计费</label>
+            <select id="a-cfg-userover">
+              <option value="1">开启（月结时扣费）</option>
+              <option value="0">关闭（仅计量不扣费）</option>
+            </select>
+          </div>
+          <div class="field"><label>开放邀请注册</label>
+            <select id="a-cfg-reg"><option value="1">开启</option><option value="0">暂停</option></select>
+          </div>
+          <button type="submit">保存平台设置</button>
+        </form>
+        <div class="msg" id="a-set-msg"></div>
+      </div>
+
+      <div class="card" style="margin-top:18px">
+        <div class="card-head"><h2>站内通知广播</h2></div>
+        <div class="sub" style="margin-bottom:10px">向单个用户或全体活跃用户发送站内通知，用户可在顶部铃铛中查看（30 秒轮询）。</div>
+        <form id="a-notify-form">
+          <div class="field"><label>接收对象</label>
+            <select id="a-ntf-target">
+              <option value="all">全体活跃用户</option>
+              <option value="user">指定用户 ID</option>
+            </select>
+          </div>
+          <div class="field" id="a-ntf-user-wrap" style="display:none"><label>用户 ID</label><input id="a-ntf-user" type="number" min="1" placeholder="用户列表中的数字 ID"></div>
+          <div class="field"><label>类型</label>
+            <select id="a-ntf-type">
+              <option value="info">通知</option>
+              <option value="success">成功</option>
+              <option value="warning">警告</option>
+              <option value="danger">严重</option>
+            </select>
+          </div>
+          <div class="field" style="flex-basis:100%"><label>标题</label><input id="a-ntf-title" placeholder="如：平台将于周日 02:00 例行维护" required></div>
+          <div class="field" style="flex-basis:100%"><label>正文（可选）</label><input id="a-ntf-body" placeholder="补充说明，可留空"></div>
+          <button type="submit">发送通知</button>
+        </form>
+        <div class="msg" id="a-ntf-msg"></div>
+      </div>
+    </div>
+
+    <div class="atab-pane hidden" id="atab-relay">
+      <div class="card">
+        <div class="card-head"><h2>br-relay 在线隧道节点</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>名称</th><th>agent_id</th><th>平台</th><th>状态</th><th>隧道</th><th>活跃连接</th></tr></thead>
+            <tbody id="a-relay-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>系统安全审计日志（最近 80 条）</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>详情</th><th>IP</th></tr></thead>
+            <tbody id="a-audits-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="toast-wrap" id="toast-wrap"></div>
+
+  <footer class="footer">
+    <div>© 2026 BoomingRouter Cloud · 分布式宽带共享与安全中继平台</div>
+    <div>零信任令牌准入 · 反向加密隧道 · SQLite 持久化账本</div>
+  </footer>
 </div>
 
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
-let password = sessionStorage.getItem('br-console-password') || '';
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+const yuan = (cents) => `¥${(Number(cents || 0) / 100).toFixed(2)}`;
 
-function authHeaders() {
-  return password ? { 'x-console-password': password } : {};
-}
+let currentUser = null;
 
-async function api(path, options = {}) {
-  const response = await fetch(path, {
-    ...options,
-    headers: { ...authHeaders(), ...(options.headers || {}) },
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
   });
-  const payload = await response.json().catch(() => ({ error: 'invalid JSON response' }));
-  if (!response.ok) {
-    throw new Error(payload.error || `HTTP ${response.status}`);
-  }
-  return payload;
+  const data = await res.json().catch(() => ({ error: '响应格式异常' }));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
 }
 
-function fmtTime(unixSecs) {
-  if (!unixSecs) return '—';
-  const seconds = Math.floor(Date.now() / 1000) - unixSecs;
-  if (seconds < 60) return `${seconds}s 前`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m 前`;
-  return `${Math.floor(seconds / 3600)}h 前`;
+function updateCalc() {
+  const bw = Number($('calc-bw').value || 10);
+  const dev = Number($('calc-dev').value || 1);
+  $('calc-bw-val').textContent = `${bw} Mbps`;
+  $('calc-dev-val').textContent = `${dev} 台`;
+  const grossYuan = (bw / 10) * 29 * dev;
+  const netYuan = grossYuan * 0.7;
+  $('calc-net').textContent = `¥${netYuan.toFixed(2)} / 月`;
+  $('calc-detail').textContent = `总带宽 ${bw * dev} Mbps · 套餐产值 ¥${grossYuan.toFixed(2)} · 分成 70%`;
+}
+$('calc-bw').addEventListener('input', updateCalc);
+$('calc-dev').addEventListener('input', updateCalc);
+updateCalc();
+
+async function loadPublicPlans() {
+  const { plans } = await api('/api/plans');
+  $('public-plans').innerHTML = plans.map((p, idx) => `
+    <div class="plan-card ${idx === 1 ? 'popular' : ''}">
+      ${idx === 1 ? '<div class="popular-tag">推荐方案</div>' : ''}
+      <div>
+        <div style="font-weight:700;font-size:17px;color:#f8fafc;margin-bottom:6px">${esc(p.name)}</div>
+        <div class="plan-price">${yuan(p.price_cents)}<span style="font-size:12px;color:var(--weak);font-weight:400"> / 月</span></div>
+      </div>
+      <ul class="plan-list">
+        <li>独享/共享带宽上限：${p.bandwidth_mbps} Mbps</li>
+        <li>最大并发隧道连接：${p.max_conns}</li>
+        <li>标准化服务账期：30 天自动结算</li>
+        <li>支持多终端票据自助签发</li>
+      </ul>
+      <a href="#auth-box" class="btn ${idx === 1 ? '' : 'ghost'}" style="width:100%">登录 / 注册开通</a>
+    </div>
+  `).join('');
+  $('u-plan-select').innerHTML = plans.map((p) =>
+    `<option value="${p.id}">${esc(p.name)}（${p.bandwidth_mbps}M · ${yuan(p.price_cents)}/月）</option>`
+  ).join('');
 }
 
-function fmtLimits(policy) {
-  if (!policy) return '默认';
-  const parts = [];
-  if (policy.max_conns) parts.push(`并发 ${policy.max_conns}`);
-  if (policy.max_bandwidth_kbps) parts.push(`${policy.max_bandwidth_kbps} kbps`);
-  if (policy.daily_quota_mb) parts.push(`${policy.daily_quota_mb} MB/日`);
-  return parts.length ? parts.join(' · ') : '默认';
+function showMode(mode) {
+  $('public-view').classList.add('hidden');
+  $('public-nav-links').classList.add('hidden');
+  $('user-view').classList.toggle('hidden', mode !== 'user');
+  $('admin-view').classList.toggle('hidden', mode !== 'admin');
+  $('nav-user-btn').classList.toggle('active', mode === 'user');
+  $('nav-admin-btn').classList.toggle('active', mode === 'admin');
+  if (mode === 'user') refreshUser();
+  if (mode === 'admin') refreshAdmin();
 }
 
-async function refresh() {
-  let snapshot;
+async function bootstrap() {
+  await loadPublicPlans();
   try {
-    snapshot = await api('/api/agents');
-  } catch (error) {
-    $('server-kv').innerHTML = `<span>状态获取失败：${error.message}</span>`;
-    if (error.message.includes('password')) { showLogin(); }
-    return;
+    const me = await api('/api/me');
+    currentUser = me.user;
+    $('user-badge').textContent = `${currentUser.username} (${currentUser.role === 'admin' ? '管理员' : '会员'})`;
+    $('nav-user-btn').classList.remove('hidden');
+    $('logout-btn').classList.remove('hidden');
+    $('notif-btn').classList.remove('hidden');
+    $('nav-admin-btn').classList.toggle('hidden', currentUser.role !== 'admin');
+    showMode(currentUser.role === 'admin' ? 'admin' : 'user');
+    refreshNotifications();
+  } catch {
+    currentUser = null;
+    $('user-badge').textContent = '访客模式';
+    $('nav-user-btn').classList.add('hidden');
+    $('nav-admin-btn').classList.add('hidden');
+    $('logout-btn').classList.add('hidden');
+    $('notif-btn').classList.add('hidden');
+    $('notif-panel').classList.add('hidden');
+    notifOpen = false;
+    $('public-nav-links').classList.remove('hidden');
+    $('public-view').classList.remove('hidden');
+    $('user-view').classList.add('hidden');
+    $('admin-view').classList.add('hidden');
   }
+}
 
-  const agents = snapshot.agents || [];
-  $('server-kv').innerHTML =
-    `<span>成员</span><b>${agents.length}</b>` +
-    `<span>数据面</span><b>${snapshot.tunnel || '—'}</b>` +
-    `<span>在线判定</span><b>${snapshot.heartbeat_timeout_secs || '—'}s</b>` +
-    `<span>服务端时间</span><b>${snapshot.now ? new Date(snapshot.now * 1000).toLocaleTimeString() : '—'}</b>`;
-
-  const body = $('agents-body');
-  body.innerHTML = '';
-  for (const agent of agents) {
-    const row = document.createElement('tr');
-    const tunnel = agent.tunnel_connected
-      ? '<span class="tunnel-on">已连接</span>'
-      : '<span class="tunnel-off">未连接</span>';
-    row.innerHTML =
-      `<td>${escapeHtml(agent.name || agent.agent_id)}</td>` +
-      `<td><code>${escapeHtml(agent.agent_id)}</code></td>` +
-      `<td>${escapeHtml(agent.platform || '—')}</td>` +
-      `<td><span class="badge ${agent.online ? 'on' : 'off'}">${agent.online ? '在线' : '离线'}</span></td>` +
-      `<td>${tunnel}</td>` +
-      `<td>${agent.active_conns ?? 0}</td>` +
-      `<td>${fmtTime(agent.last_seen)}</td>` +
-      `<td>${fmtLimits(agent.policy)}</td>`;
-    body.appendChild(row);
+async function refreshUser() {
+  const me = await api('/api/me');
+  const setRes = await api('/api/my/settlements');
+  $('u-balance').textContent = yuan(me.user.balance_cents);
+  $('u-settled').textContent = `累计结算 ${yuan(me.settled_total_cents)}`;
+  if (me.subscription) {
+    $('u-plan').textContent = me.subscription.plan_name;
+    $('u-plan-exp').textContent = `到期：${new Date(me.subscription.period_end * 1000).toLocaleDateString()}`;
+  } else {
+    $('u-plan').textContent = '未开通';
+    $('u-plan-exp').textContent = '开通后可自助签发票据';
   }
-  $('agents-empty').classList.toggle('hidden', agents.length > 0);
+  // 流量用量：套餐含量与超量预估（计量数据来自 br-relay，不可达时提示）。
+  const usageEl = $('u-usage');
+  if (me.usage) {
+    const overage =
+      me.usage.overage_gb > 0
+        ? ` · 超量 ${me.usage.overage_gb.toFixed(3)} GB（预估 ¥${(me.usage.overage_estimate_cents / 100).toFixed(2)}，月结时从余额扣除）`
+        : ' · 未产生超量';
+    usageEl.textContent = `累计流量 ${me.usage.gb_total.toFixed(3)} GB · 套餐含量 ${me.usage.included_gb} GB${overage}`;
+  } else {
+    usageEl.textContent = '流量用量暂不可读取（计量服务未连接）';
+  }
+  $('u-tokens-count').textContent = String(me.tokens.length);
+  $('u-online-count').textContent = String(me.tokens.filter((t) => t.live && t.live.online).length);
+
+  $('u-tokens-body').innerHTML = me.tokens.map((t) => {
+    const st = t.status === 'active' ? '<span class="badge b-ok">已激活</span>'
+      : t.status === 'pending' ? '<span class="badge b-warn">待审核</span>'
+      : t.status === 'expired' ? '<span class="badge b-bad">已过期</span>'
+      : '<span class="badge b-bad">已吊销</span>';
+    const online = t.live && t.live.online ? '<span class="badge b-ok">在线</span>' : '<span class="sub">离线</span>';
+    const expiryText = tokenExpiryText(t);
+    const ops = t.status === 'active'
+      ? `<button type="button" class="sm ghost" onclick="rotateToken(${t.id})">轮换令牌</button>`
+      : '';
+    return `<tr>
+      <td><b>${esc(t.name)}</b><br><code>${esc(t.agent_id)}</code></td>
+      <td>${t.bandwidth_mbps}M</td>
+      <td>${st}</td>
+      <td class="sub">${expiryText}<br>${ops}</td>
+      <td><code>${esc(t.token)}</code><br>${online}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="5" class="sub">暂无设备 Token，可在上方提交申请</td></tr>';
+
+  $('u-settle-body').innerHTML = setRes.settlements.map((s) => `
+    <tr>
+      <td><code>${esc(s.period)}</code></td>
+      <td>${esc(s.agent_id)}</td>
+      <td>${esc(s.plan_name)} (${s.bandwidth_mbps}M)</td>
+      <td>${s.share_pct}%</td>
+      <td><b>${yuan(s.net_cents)}</b></td>
+      <td><span class="badge b-ok">${esc(s.status)}</span></td>
+    </tr>
+  `).join('') || '<tr><td colspan="6" class="sub">暂无月度结算记录</td></tr>';
+
+  $('u-payouts-body').innerHTML = setRes.payouts.map((p) => {
+    const cls = p.status === 'paid' ? 'b-ok' : p.status === 'pending' ? 'b-warn' : 'b-bad';
+    return `<tr>
+      <td><b>${yuan(p.amount_cents)}</b></td>
+      <td>${esc(p.channel)} · ${esc(p.account)}</td>
+      <td><span class="badge ${cls}">${esc(p.status)}</span></td>
+      <td>${esc(p.admin_note || '—')}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="4" class="sub">暂无提现记录</td></tr>';
+
+  const topRes = await api('/api/my/topups');
+  $('u-topups-body').innerHTML = topRes.topups.map((t) => {
+    const cls = t.status === 'approved' ? 'b-ok' : t.status === 'pending' ? 'b-warn' : 'b-bad';
+    const label = t.status === 'approved' ? '已到账' : t.status === 'pending' ? '待审核' : '已驳回';
+    return `<tr>
+      <td><b>${yuan(t.amount_cents)}</b></td>
+      <td>${esc(t.channel)} · <code>${esc(t.reference)}</code></td>
+      <td><span class="badge ${cls}">${label}</span></td>
+      <td>${esc(t.admin_note || '—')}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="4" class="sub">暂无充值记录</td></tr>';
+
+  if (me.site_notice) {
+    $('u-notice-bar').classList.remove('hidden');
+    $('u-notice-text').textContent = me.site_notice;
+  } else {
+    $('u-notice-bar').classList.add('hidden');
+  }
+  $('u-support-body').innerHTML = (me.support_tickets || []).map((t) => `
+    <tr>
+      <td><b>${esc(t.subject)}</b></td>
+      <td>${esc(t.message)}</td>
+      <td><span class="badge ${t.status === 'open' ? 'b-warn' : 'b-ok'}">${esc(t.status)}</span></td>
+      <td>${esc(t.admin_reply || '等待回复')}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="4" class="sub">暂无工单记录</td></tr>';
+
+  // 登录会话管理：设备摘要 / IP / 最近活跃 / 下线操作。
+  const sessRes = await api('/api/my/sessions');
+  $('u-sessions-body').innerHTML = sessRes.sessions.map((s) => {
+    const active = s.is_current ? '<span class="badge b-ok">当前会话</span>' : '<span class="badge b-warn">活跃</span>';
+    const op = s.is_current ? '<span class="sub">本机</span>' : `<button type="button" class="sm bad" onclick="revokeSession(${s.id})">下线</button>`;
+    const seen = new Date((s.last_seen_at || s.created_at) * 1000).toLocaleString();
+    return `<tr>
+      <td>${esc(shortenUa(s.user_agent))}<br><code>${esc(s.ip || '未知 IP')}</code></td>
+      <td class="sub">${esc(seen)}</td>
+      <td>${active}</td>
+      <td>${op}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="4" class="sub">暂无活跃会话</td></tr>';
 }
 
-function escapeHtml(text) {
-  return String(text).replace(/[&<>"']/g, (ch) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-  }[ch]));
+/** 设备 Token 有效期展示：pending 显示审批后天数，其余显示到期日期。 */
+function tokenExpiryText(token) {
+  if (token.status === 'pending') {
+    return token.valid_days > 0 ? `审批后 ${token.valid_days} 天` : '长期有效';
+  }
+  if (!token.expires_at) return '长期有效';
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const days = Math.ceil((token.expires_at - nowSecs) / 86400);
+  const date = new Date(token.expires_at * 1000).toLocaleDateString();
+  if (token.expires_at <= nowSecs) return `${date}（已过期）`;
+  return `${date}（剩 ${days} 天）`;
 }
 
-function showLogin() {
-  $('login-card').classList.remove('hidden');
-  $('main').classList.add('hidden');
+/** 把 User-Agent 压缩成可读摘要（平台片段 + 末段浏览器信息），最长 60 字符。 */
+function shortenUa(userAgent) {
+  const raw = String(userAgent || '').trim();
+  if (!raw) return '未知设备';
+  const paren = raw.match(/\(([^)]+)\)/);
+  const platform = paren ? paren[1].split(';')[0].trim() : '';
+  const tail = raw.split(/\s+/).slice(-2).join(' ');
+  const summary = `${platform}${platform && tail ? ' · ' : ''}${tail}`.slice(0, 60);
+  return summary || raw.slice(0, 60);
 }
 
-async function tryEnter(candidate) {
-  password = candidate;
-  sessionStorage.setItem('br-console-password', password);
-  await api('/api/agents');
-  $('login-card').classList.add('hidden');
-  $('main').classList.remove('hidden');
+async function refreshAdmin() {
+  const [ov, inv, usr, tok, pl, st, ord, sup, cfg, aud, top] = await Promise.all([
+    api('/api/admin/overview'),
+    api('/api/admin/invites'),
+    api('/api/admin/users'),
+    api('/api/admin/tokens'),
+    api('/api/admin/plans'),
+    api('/api/admin/settlements'),
+    api('/api/admin/orders'),
+    api('/api/admin/support'),
+    api('/api/admin/settings'),
+    api('/api/admin/audits'),
+    api('/api/admin/topups'),
+  ]);
+  const agents = ov.relay.agents || [];
+  $('a-rev').textContent = `${yuan(ov.kpis.gross_revenue_cents)} / ${yuan(ov.kpis.platform_profit_cents)}`;
+  $('a-profit').textContent = `当月有效订阅 ${ov.kpis.active_subscriptions} 笔 (${yuan(ov.kpis.monthly_revenue_cents)})`;
+  $('a-users').textContent = `${ov.kpis.users} / ${agents.filter((a) => a.online).length}`;
+  $('a-tunnel').textContent = `在线隧道 ${agents.length} · ${ov.relay.tunnel || '—'}`;
+  $('a-pending-tok').textContent = `${ov.kpis.pending_tokens} / ${ov.kpis.pending_payouts}`;
+  $('a-pending-pay').textContent = String(ov.kpis.open_support || 0);
+  if (!$('a-settle-period').value) $('a-settle-period').value = ov.current_period;
+
+  $('a-orders-body').innerHTML = ord.orders.map((o) => {
+    const cls = o.status === 'active' ? 'b-ok' : 'b-bad';
+    return `<tr>
+      <td><code>#${o.id}</code></td>
+      <td>${esc(o.username)}</td>
+      <td>${esc(o.plan_name)} (${o.bandwidth_mbps}M)</td>
+      <td><b>${yuan(o.price_cents)}</b></td>
+      <td>${new Date(o.period_end * 1000).toLocaleDateString()}</td>
+      <td><span class="badge ${cls}">${esc(o.status)}</span></td>
+      <td><button type="button" class="sm ok" onclick="orderAction(${o.id},'extend')">+30天</button> <button type="button" class="sm bad" onclick="orderAction(${o.id},'cancel')">终止</button></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="7" class="sub">暂无订阅订单</td></tr>';
+
+  $('a-inv-body').innerHTML = inv.invites.map((i) => `
+    <tr>
+      <td><code>${esc(i.code)}</code></td>
+      <td>${i.used_count} / ${i.max_uses}</td>
+      <td>${esc(i.note || '—')}</td>
+      <td><button type="button" class="sm bad" onclick="revokeInvite('${esc(i.code)}')">作废</button></td>
+    </tr>
+  `).join('');
+
+  $('a-users-body').innerHTML = usr.users.map((u) => `
+    <tr>
+      <td><b>${esc(u.username)}</b></td>
+      <td>${esc(u.role)}</td>
+      <td>${yuan(u.balance_cents)}</td>
+      <td><code>${esc(u.invite_code_used || '—')}</code></td>
+      <td><span class="badge ${u.status === 'active' ? 'b-ok' : 'b-bad'}">${esc(u.status)}</span></td>
+      <td>
+        <button type="button" class="sm ok" onclick="adjustBalance(${u.id})">调账</button>
+        ${u.role === 'admin' ? '' : `<button type="button" class="sm ghost" onclick="toggleUser(${u.id})">启/停</button>`}
+      </td>
+    </tr>
+  `).join('');
+
+  $('a-tok-body').innerHTML = tok.tokens.map((t) => {
+    const cls = t.status === 'active' ? 'b-ok' : t.status === 'pending' ? 'b-warn' : 'b-bad';
+    const statusLabel = { active: '已激活', pending: '待审核', expired: '已过期', revoked: '已吊销' }[t.status] || t.status;
+    const expiryBtn = ['active', 'expired', 'pending'].includes(t.status)
+      ? ` <button type="button" class="sm ghost" onclick="setTokenExpiry(${t.id})">有效期</button>`
+      : '';
+    const ops = t.status === 'pending'
+      ? `<button type="button" class="sm ok" onclick="approveToken(${t.id})">通过</button> <button type="button" class="sm bad" onclick="revokeToken(${t.id})">拒绝</button>${expiryBtn}`
+      : t.status === 'active'
+      ? `<button type="button" class="sm bad" onclick="revokeToken(${t.id})">吊销</button>${expiryBtn}`
+      : t.status === 'expired'
+      ? `${expiryBtn}`
+      : '—';
+    return `<tr>
+      <td>${esc(t.username)}</td>
+      <td>${esc(t.name)}<br><code>${esc(t.agent_id)}</code></td>
+      <td>${esc(t.platform)}</td>
+      <td>${t.bandwidth_mbps}M</td>
+      <td><code>${esc(t.token)}</code></td>
+      <td><span class="badge ${cls}">${esc(statusLabel)}</span></td>
+      <td class="sub">${esc(tokenExpiryText(t))}</td>
+      <td>${ops}</td>
+    </tr>`;
+  }).join('');
+
+  $('a-plans-body').innerHTML = pl.plans.map((p) => `
+    <tr>
+      <td><b>${esc(p.name)}</b></td>
+      <td>${p.bandwidth_mbps} Mbps</td>
+      <td>${yuan(p.price_cents)}/月</td>
+      <td>${p.max_conns}</td>
+      <td>${p.contributor_share_pct}%</td>
+      <td><span class="badge ${p.enabled ? 'b-ok' : 'b-bad'}">${p.enabled ? '上架' : '下架'}</span></td>
+      <td><button type="button" class="sm ghost" onclick="togglePlan(${p.id})">${p.enabled ? '下架' : '上架'}</button></td>
+    </tr>
+  `).join('');
+
+  $('a-pay-body').innerHTML = st.payouts.map((p) => {
+    const cls = p.status === 'paid' ? 'b-ok' : p.status === 'pending' ? 'b-warn' : 'b-bad';
+    const ops = p.status === 'pending'
+      ? `<button type="button" class="sm ok" onclick="handlePayout(${p.id},'paid')">已打款</button> <button type="button" class="sm bad" onclick="handlePayout(${p.id},'rejected')">驳回</button>`
+      : esc(p.admin_note || '—');
+    return `<tr>
+      <td>${esc(p.username)}</td>
+      <td><b>${yuan(p.amount_cents)}</b></td>
+      <td>${esc(p.channel)} · ${esc(p.account)}</td>
+      <td><span class="badge ${cls}">${esc(p.status)}</span></td>
+      <td>${ops}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="5" class="sub">暂无提现工单</td></tr>';
+
+  $('a-settle-body').innerHTML = st.settlements.map((s) => `
+    <tr>
+      <td><code>${esc(s.period)}</code></td>
+      <td>${esc(s.username)}</td>
+      <td>${esc(s.agent_id)}</td>
+      <td>${yuan(s.gross_cents)}</td>
+      <td><b>${yuan(s.net_cents)}</b> (${s.share_pct}%)</td>
+    </tr>
+  `).join('') || '<tr><td colspan="5" class="sub">暂无结算记录</td></tr>';
+
+  $('a-support-body').innerHTML = sup.tickets.map((t) => `
+    <tr>
+      <td><code>#${t.id}</code></td>
+      <td>${esc(t.username)}</td>
+      <td><b>${esc(t.subject)}</b><br><span class="sub">${esc(t.message)}</span></td>
+      <td><span class="badge ${t.status === 'open' ? 'b-warn' : 'b-ok'}">${esc(t.status)}</span></td>
+      <td>${t.admin_reply ? `${esc(t.admin_reply)} ` : ''}<button type="button" class="sm ok" onclick="replySupport(${t.id})">回复/结单</button></td>
+    </tr>
+  `).join('') || '<tr><td colspan="5" class="sub">暂无用户工单</td></tr>';
+
+  $('a-topups-body').innerHTML = top.topups.map((t) => {
+    const cls = t.status === 'approved' ? 'b-ok' : t.status === 'pending' ? 'b-warn' : 'b-bad';
+    const label = t.status === 'approved' ? '已到账' : t.status === 'pending' ? '待审核' : '已驳回';
+    const ops = t.status === 'pending'
+      ? `<button type="button" class="sm ok" onclick="handleTopup(${t.id},'approved')">确认到账</button> <button type="button" class="sm bad" onclick="handleTopup(${t.id},'rejected')">驳回</button>`
+      : esc(t.admin_note || '—');
+    return `<tr>
+      <td>${esc(t.username)}</td>
+      <td><b>${yuan(t.amount_cents)}</b></td>
+      <td>${esc(t.channel)} · <code>${esc(t.reference)}</code></td>
+      <td><span class="badge ${cls}">${label}</span></td>
+      <td>${ops}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="5" class="sub">暂无充值工单</td></tr>';
+
+  $('a-cfg-notice').value = cfg.settings.site_notice || '';
+  $('a-cfg-minpay').value = (Number(cfg.settings.min_payout_cents || 1000) / 100).toFixed(2);
+  $('a-cfg-share').value = cfg.settings.default_share_pct || '70';
+  $('a-cfg-mode').value = cfg.settings.settlement_mode || 'tier';
+  $('a-cfg-meterprice').value = (Number(cfg.settings.metered_price_cents_per_gb || 500) / 100).toFixed(2);
+  $('a-cfg-usergb').value = cfg.settings.user_included_gb !== undefined ? cfg.settings.user_included_gb : '1';
+  $('a-cfg-userprice').value = (Number(cfg.settings.user_overage_price_cents_per_gb || 900) / 100).toFixed(2);
+  $('a-cfg-userover').value = cfg.settings.user_overage_enabled === '0' ? '0' : '1';
+  $('a-cfg-reg').value = cfg.settings.allow_register || '1';
+
+  $('a-relay-body').innerHTML = agents.map((a) => `
+    <tr>
+      <td>${esc(a.name || a.agent_id)}</td>
+      <td><code>${esc(a.agent_id)}</code></td>
+      <td>${esc(a.platform)}</td>
+      <td><span class="badge ${a.online ? 'b-ok' : 'b-bad'}">${a.online ? '在线' : '离线'}</span></td>
+      <td>${a.tunnel_connected ? '已建立' : '未建立'}</td>
+      <td>${a.active_conns || 0}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="6" class="sub">暂无中继在线节点</td></tr>';
+
+  $('a-audits-body').innerHTML = aud.logs.map((l) => `
+    <tr>
+      <td class="sub">${new Date(l.created_at * 1000).toLocaleString()}</td>
+      <td>${esc(l.username || `#${l.user_id}`)}</td>
+      <td><code>${esc(l.action)}</code></td>
+      <td class="sub">${esc(l.detail)}</td>
+      <td class="sub">${esc(l.ip)}</td>
+    </tr>
+  `).join('');
+
+  const setBadge = (id, count) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = String(count || 0);
+    el.classList.toggle('hidden', !(count > 0));
+  };
+  setBadge('sb-pay-badge', ov.kpis.pending_payouts);
+  setBadge('sb-top-badge', ov.kpis.pending_topups);
+  setBadge('sb-tok-badge', ov.kpis.pending_tokens);
+  setBadge('sb-sup-badge', ov.kpis.open_support);
+}
+
+function toast(message, type = 'ok') {
+  const wrap = $('toast-wrap');
+  if (!wrap) return;
+  const item = document.createElement('div');
+  item.className = `toast ${type}`;
+  item.textContent = message;
+  wrap.appendChild(item);
+  setTimeout(() => item.remove(), 3200);
+}
+
+// ---- 站内通知：铃铛角标 + 下拉面板（30 秒轮询拉取） ----
+let notifOpen = false;
+
+function renderNotifList(items) {
+  $('notif-list').innerHTML = items.map((n) => `
+    <div class="notif-item ${n.read_at ? '' : 'unread'}">
+      <div style="display:flex;align-items:center">
+        <span class="n-dot n-${esc(n.type)}"></span><b>${esc(n.title)}</b>
+      </div>
+      ${n.body ? `<div class="sub" style="margin:4px 0 0 16px">${esc(n.body)}</div>` : ''}
+      <div class="notif-time" style="margin-left:16px">${new Date(n.created_at * 1000).toLocaleString()}</div>
+    </div>
+  `).join('') || '<div class="notif-item sub">暂无通知</div>';
+}
+
+async function refreshNotifications() {
+  if (!currentUser) return;
+  try {
+    const data = await api('/api/my/notifications');
+    const badge = $('notif-badge');
+    badge.textContent = String(data.unread);
+    badge.classList.toggle('hidden', !(data.unread > 0));
+    if (notifOpen) renderNotifList(data.notifications);
+  } catch {
+    // 数据暂时不可达时静默跳过，等待下一轮轮询。
+  }
+}
+
+$('notif-btn').onclick = () => {
+  notifOpen = !notifOpen;
+  $('notif-panel').classList.toggle('hidden', !notifOpen);
+  if (notifOpen) refreshNotifications();
+};
+
+$('notif-readall').onclick = async () => {
+  try {
+    await api('/api/my/notifications/read', { method: 'POST', body: JSON.stringify({ all: true }) });
+    refreshNotifications();
+  } catch (err) { toast(err.message, 'err'); }
+};
+
+// 点击面板区域以外时收起（面板内部点击不收起）。
+document.addEventListener('click', (e) => {
+  if (!notifOpen) return;
+  if (e.target.closest('.notif-wrap')) return;
+  notifOpen = false;
+  $('notif-panel').classList.add('hidden');
+});
+
+setInterval(refreshNotifications, 30000);
+
+window.orderAction = async (id, action) => { await api('/api/admin/orders/action', { method:'POST', body: JSON.stringify({ id, action }) }); refreshAdmin(); };
+window.togglePlan = async (id) => { await api('/api/admin/plans/toggle', { method:'POST', body: JSON.stringify({ id }) }); await loadPublicPlans(); refreshAdmin(); };
+window.adjustBalance = async (user_id) => {
+  const yuanStr = prompt('请输入调账金额（元，正数增加、负数扣减）：', '10.00');
+  if (!yuanStr) return;
+  const delta_cents = Math.round(Number(yuanStr) * 100);
+  if (!delta_cents) return;
+  const reason = prompt('调账备注原因：', '人工核对调账') || '人工调账';
+  await api('/api/admin/users/balance', { method:'POST', body: JSON.stringify({ user_id, delta_cents, reason }) });
+  refreshAdmin();
+};
+window.replySupport = async (id) => {
+  const reply = prompt('请输入工单回复内容：');
+  if (!reply) return;
+  await api('/api/admin/support/reply', { method:'POST', body: JSON.stringify({ id, reply, close: true }) });
+  refreshAdmin();
+};
+
+window.revokeInvite = async (code) => { await api('/api/admin/invites/revoke', { method:'POST', body: JSON.stringify({ code }) }); refreshAdmin(); };
+window.toggleUser = async (user_id) => { await api('/api/admin/users/toggle', { method:'POST', body: JSON.stringify({ user_id }) }); refreshAdmin(); };
+window.approveToken = async (id) => { await api('/api/admin/tokens/approve', { method:'POST', body: JSON.stringify({ id }) }); refreshAdmin(); };
+window.revokeToken = async (id) => { await api('/api/admin/tokens/revoke', { method:'POST', body: JSON.stringify({ id }) }); refreshAdmin(); };
+window.rotateToken = async (id) => {
+  if (!confirm('轮换将生成新令牌，旧令牌立即失效，该设备会被强制下线并需改用新令牌重新接入。继续轮换？')) return;
+  try {
+    const r = await api('/api/my/tokens/rotate', { method:'POST', body: JSON.stringify({ id }) });
+    try {
+      await navigator.clipboard.writeText(r.token);
+      toast('新令牌已复制到剪贴板');
+    } catch {
+      // 剪贴板权限不可用时（非 HTTPS / 旧浏览器），下方弹窗仍会展示完整令牌。
+    }
+    prompt('请立即保存新令牌（旧令牌已失效，仅展示一次）：', r.token);
+    refreshUser();
+  } catch (err) { toast(err.message, 'err'); }
+};
+window.setTokenExpiry = async (id) => {
+  const input = prompt('设置有效期天数（0 = 长期有效；已过期 Token 设置后将恢复激活）：', '90');
+  if (input === null) return;
+  const validDays = Math.floor(Number(input));
+  if (!Number.isFinite(validDays) || validDays < 0) { toast('有效期须为非负整数天数', 'err'); return; }
+  await api('/api/admin/tokens/expiry', { method:'POST', body: JSON.stringify({ id, valid_days: validDays }) });
+  toast('有效期已更新');
+  refreshAdmin();
+};
+window.revokeSession = async (id) => {
+  try {
+    await api('/api/my/sessions/revoke', { method:'POST', body: JSON.stringify({ id }) });
+    toast('会话已下线');
+    refreshUser();
+  } catch (err) { toast(err.message, 'err'); }
+};
+window.handlePayout = async (id, action) => { await api('/api/admin/payouts/handle', { method:'POST', body: JSON.stringify({ id, action }) }); refreshAdmin(); };
+window.handleTopup = async (id, action) => {
+  const note = action === 'rejected' ? (prompt('驳回原因（可选）：') || '') : '已核对到账';
+  await api('/api/admin/topups/review', { method:'POST', body: JSON.stringify({ id, action, note }) });
+  refreshAdmin();
+};
+
+$('tab-login').onclick = () => {
+  $('tab-login').classList.add('active'); $('tab-register').classList.remove('active');
+  $('login-form').classList.remove('hidden'); $('register-form').classList.add('hidden');
+};
+$('tab-register').onclick = () => {
+  $('tab-register').classList.add('active'); $('tab-login').classList.remove('active');
+  $('register-form').classList.remove('hidden'); $('login-form').classList.add('hidden');
+};
+
+$('nav-user-btn').onclick = () => showMode('user');
+$('nav-admin-btn').onclick = () => showMode('admin');
+$('logout-btn').onclick = async () => { await api('/api/auth/logout', { method:'POST' }); bootstrap(); };
+
+const ADMIN_META = {
+  orders: ['订单与订阅', '全站商业订阅营收、月度套餐订单与续期/终止管理。'],
+  plans: ['套餐定价', '管理月度宽带档位、价格、并发上限与贡献者分成比例。'],
+  settlements: ['月结与提现', '按自然月（YYYY-MM）核算贡献者分成入账并审核提现打款工单。'],
+  topups: ['充值审核', '核对用户提交的转账凭证并确认到账，确认后余额自动增加并计入营收账本。'],
+  invites: ['用户与邀请令牌', '签发受控注册邀请令牌，管理全站用户状态与手动余额调账。'],
+  tokens: ['设备 Token 审核', '审批贡献者申请的独立设备接入令牌（br_ag_...），支持单台吊销。'],
+  support: ['客服工单', '处理用户与贡献者提交的售后工单并回复结单。'],
+  settings: ['平台设置', '配置用户工作台公告、最低提现门槛、默认分成比例与注册开关。'],
+  relay: ['中继节点与审计', '实时查看 br-relay 在线隧道连接状态与全站安全操作审计日志。'],
+};
+
+$('admin-refresh-btn').onclick = () => refreshAdmin().then(() => toast('数据已刷新'));
+
+$('admin-tabs').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-atab]');
+  if (!btn) return;
+  const tab = btn.dataset.atab;
+  for (const el of $('admin-tabs').querySelectorAll('[data-atab]')) el.classList.toggle('active', el === btn);
+  for (const pane of document.querySelectorAll('.atab-pane')) pane.classList.toggle('hidden', pane.id !== `atab-${tab}`);
+  const meta = ADMIN_META[tab];
+  if (meta) {
+    $('admin-page-title').textContent = meta[0];
+    $('admin-page-desc').textContent = meta[1];
+  }
+});
+
+$('login-form').onsubmit = async (e) => {
+  e.preventDefault();
   $('login-msg').textContent = '';
-  refresh();
-}
-
-$('login-btn').addEventListener('click', () => {
-  const candidate = $('login-password').value.trim();
-  if (!candidate) { $('login-msg').textContent = '请输入口令'; return; }
-  tryEnter(candidate).catch((error) => {
-    $('login-msg').textContent = `口令无效：${error.message}`;
-  });
-});
-$('login-password').addEventListener('keydown', (event) => {
-  if (event.key === 'Enter') { $('login-btn').click(); }
-});
-
-$('register-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const button = $('reg-btn');
-  button.disabled = true;
-  $('register-msg').className = 'msg';
-  $('register-msg').textContent = '提交中…';
   try {
-    const result = await api('/api/register', {
+    await api('/api/auth/login', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: $('login-user').value.trim(), password: $('login-pass').value }),
+    });
+    await bootstrap();
+  } catch (err) { $('login-msg').textContent = err.message; }
+};
+
+$('register-form').onsubmit = async (e) => {
+  e.preventDefault();
+  $('reg-msg').textContent = '';
+  try {
+    await api('/api/auth/register', {
+      method: 'POST',
       body: JSON.stringify({
-        agent_id: $('reg-agent-id').value.trim(),
-        name: $('reg-name').value.trim(),
-        platform: $('reg-platform').value.trim() || 'unknown',
+        invite_code: $('reg-invite').value.trim(),
+        username: $('reg-user').value.trim(),
+        password: $('reg-pass').value,
       }),
     });
-    $('register-msg').className = 'msg ok';
-    $('register-msg').textContent =
-      `注册成功：${result.agent_id}\nsession_token: ${result.session_token}\n` +
-      `心跳间隔 ${result.heartbeat_interval_secs}s，有效期至 ${new Date(result.expires_at * 1000).toLocaleString()}`;
-    $('register-form').reset();
-    refresh();
-  } catch (error) {
-    $('register-msg').className = 'msg err';
-    $('register-msg').textContent = `注册失败：${error.message}`;
-  } finally {
-    button.disabled = false;
-  }
-});
+    await bootstrap();
+  } catch (err) { $('reg-msg').textContent = err.message; }
+};
 
-$('ticket-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const button = $('ticket-btn');
-  button.disabled = true;
-  $('ticket-msg').className = 'msg';
-  $('ticket-msg').textContent = '签发中…';
+$('u-token-form').onsubmit = async (e) => {
+  e.preventDefault();
+  $('u-tok-msg').className = 'msg';
   try {
-    const result = await api('/api/ticket', {
+    const r = await api('/api/my/tokens', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        agent_id: $('ticket-agent').value.trim(),
-        target: $('ticket-target').value.trim(),
+        name: $('u-tok-name').value.trim(),
+        platform: $('u-tok-platform').value,
+        bandwidth_mbps: Number($('u-tok-bw').value),
+        valid_days: Number($('u-tok-days').value),
       }),
     });
-    $('ticket-msg').className = 'msg ok';
-    $('ticket-msg').textContent =
-      `票据已签发：${result.ticket}\n成员 ${result.agent_id || '(自动)'} · ` +
-      `有效至 ${new Date(result.expires_at * 1000).toLocaleTimeString()} · 隧道 ${result.relay?.url || '—'}`;
-  } catch (error) {
-    $('ticket-msg').className = 'msg err';
-    $('ticket-msg').textContent = `签发失败：${error.message}`;
-  } finally {
-    button.disabled = false;
-  }
-});
+    $('u-tok-msg').className = 'msg ok';
+    $('u-tok-msg').textContent = `已提交申请：${r.agent_id}（状态：${r.status}）`;
+    refreshUser();
+  } catch (err) { $('u-tok-msg').className = 'msg err'; $('u-tok-msg').textContent = err.message; }
+};
 
-// 首次加载：先试一次无口令访问，401 则停留在登录框。
-tryEnter(password).catch(() => showLogin());
-setInterval(() => {
-  if (!$('main').classList.contains('hidden')) { refresh(); }
-}, 5000);
+$('u-sub-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/my/subscribe', { method:'POST', body: JSON.stringify({ plan_id: Number($('u-plan-select').value) }) });
+    $('u-sub-msg').className = 'msg ok';
+    $('u-sub-msg').textContent = '月度宽带套餐已开通/续费 30 天';
+    refreshUser();
+  } catch (err) { $('u-sub-msg').className = 'msg err'; $('u-sub-msg').textContent = err.message; }
+};
+
+$('u-ticket-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    const r = await api('/api/my/tickets', {
+      method: 'POST',
+      body: JSON.stringify({ agent_id: $('u-tic-agent').value.trim(), target: $('u-tic-target').value.trim() }),
+    });
+    $('u-tic-msg').className = 'msg ok';
+    $('u-tic-msg').textContent = `票据：${r.ticket}（隧道 ${r.relay?.url || '—'}）`;
+  } catch (err) { $('u-tic-msg').className = 'msg err'; $('u-tic-msg').textContent = err.message; }
+};
+
+$('u-payout-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    const cents = Math.round(Number($('u-pay-yuan').value) * 100);
+    await api('/api/my/payouts', {
+      method: 'POST',
+      body: JSON.stringify({ amount_cents: cents, channel: $('u-pay-channel').value, account: $('u-pay-account').value.trim() }),
+    });
+    $('u-pay-msg').className = 'msg ok';
+    $('u-pay-msg').textContent = '提现工单已提交，等待管理员审核打款';
+    $('u-payout-form').reset();
+    refreshUser();
+  } catch (err) { $('u-pay-msg').className = 'msg err'; $('u-pay-msg').textContent = err.message; }
+};
+
+$('u-topup-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    const cents = Math.round(Number($('u-top-yuan').value) * 100);
+    await api('/api/my/topups', {
+      method: 'POST',
+      body: JSON.stringify({ amount_cents: cents, channel: $('u-top-channel').value, reference: $('u-top-ref').value.trim() }),
+    });
+    $('u-top-msg').className = 'msg ok';
+    $('u-top-msg').textContent = '充值工单已提交，管理员核对到账后余额将自动增加';
+    $('u-topup-form').reset();
+    refreshUser();
+  } catch (err) { $('u-top-msg').className = 'msg err'; $('u-top-msg').textContent = err.message; }
+};
+
+$('a-inv-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    const r = await api('/api/admin/invites', {
+      method: 'POST',
+      body: JSON.stringify({
+        max_uses: Number($('a-inv-uses').value),
+        valid_days: Number($('a-inv-days').value),
+        note: $('a-inv-note').value.trim(),
+      }),
+    });
+    $('a-inv-msg').className = 'msg ok';
+    $('a-inv-msg').textContent = `已生成注册邀请 Token：${r.code}`;
+    refreshAdmin();
+  } catch (err) { $('a-inv-msg').className = 'msg err'; $('a-inv-msg').textContent = err.message; }
+};
+
+$('a-plan-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/admin/plans', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: $('a-pl-name').value.trim(),
+        bandwidth_mbps: Number($('a-pl-bw').value),
+        price_cents: Math.round(Number($('a-pl-yuan').value) * 100),
+        max_conns: Number($('a-pl-conns').value),
+        contributor_share_pct: Number($('a-pl-share').value),
+      }),
+    });
+    $('a-pl-msg').className = 'msg ok';
+    $('a-pl-msg').textContent = '套餐已保存';
+    await loadPublicPlans();
+    refreshAdmin();
+  } catch (err) { $('a-pl-msg').className = 'msg err'; $('a-pl-msg').textContent = err.message; }
+};
+
+$('a-settle-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    const r = await api('/api/admin/settlements/run', {
+      method: 'POST',
+      body: JSON.stringify({ period: $('a-settle-period').value.trim() }),
+    });
+    const modeLabel = r.mode === 'metered' ? '计量模式（真实流量）' : '档位模式（带宽折算）';
+    let overageNote = '';
+    if (r.overage_enabled === false) {
+      overageNote = '；用户超量计费已关闭';
+    } else {
+      overageNote = `；用户超量扣费 ${r.overage_billed} 笔`;
+      if (r.overage_skipped && r.overage_skipped.length > 0) {
+        overageNote += `（${r.overage_skipped.length} 笔余额不足已跳过，下期补扣）`;
+      }
+    }
+    $('a-settle-msg').className = 'msg ok';
+    $('a-settle-msg').textContent = `账期 ${r.period} 结算完成（${modeLabel}），贡献者新入账 ${r.created} 条记录${overageNote}`;
+    refreshAdmin();
+  } catch (err) { $('a-settle-msg').className = 'msg err'; $('a-settle-msg').textContent = err.message; }
+};
+
+$('u-support-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/my/support', {
+      method: 'POST',
+      body: JSON.stringify({ subject: $('u-sup-subj').value.trim(), message: $('u-sup-msg').value.trim() }),
+    });
+    $('u-sup-res').className = 'msg ok';
+    $('u-sup-res').textContent = '工单已提交，管理员处理后将在此显示回复';
+    $('u-support-form').reset();
+    refreshUser();
+  } catch (err) { $('u-sup-res').className = 'msg err'; $('u-sup-res').textContent = err.message; }
+};
+
+// ---- 账号与安全：修改密码（其他会话自动下线）与登录会话管理 ----
+$('u-pwd-form').onsubmit = async (e) => {
+  e.preventDefault();
+  $('u-pwd-msg').className = 'msg';
+  try {
+    const r = await api('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ old_password: $('u-pwd-old').value, new_password: $('u-pwd-new').value }),
+    });
+    $('u-pwd-msg').className = 'msg ok';
+    $('u-pwd-msg').textContent = `密码已更新，已下线其他 ${r.revoked_sessions || 0} 个会话`;
+    $('u-pwd-form').reset();
+  } catch (err) { $('u-pwd-msg').className = 'msg err'; $('u-pwd-msg').textContent = err.message; }
+};
+
+$('u-sessions-others').onclick = async () => {
+  if (!confirm('确认下线除当前浏览器之外的所有登录会话？')) return;
+  $('u-sess-msg').className = 'msg';
+  try {
+    const r = await api('/api/my/sessions/revoke', { method: 'POST', body: JSON.stringify({ all_others: true }) });
+    $('u-sess-msg').className = 'msg ok';
+    $('u-sess-msg').textContent = `已下线 ${r.removed} 个其他会话`;
+    refreshUser();
+  } catch (err) { $('u-sess-msg').className = 'msg err'; $('u-sess-msg').textContent = err.message; }
+};
+
+// ---- 管理员站内通知广播 ----
+$('a-ntf-target').onchange = () => {
+  $('a-ntf-user-wrap').style.display = $('a-ntf-target').value === 'user' ? '' : 'none';
+};
+
+$('a-notify-form').onsubmit = async (e) => {
+  e.preventDefault();
+  $('a-ntf-msg').className = 'msg';
+  try {
+    const payload = {
+      title: $('a-ntf-title').value.trim(),
+      body: $('a-ntf-body').value.trim(),
+      type: $('a-ntf-type').value,
+    };
+    if ($('a-ntf-target').value === 'user') {
+      payload.user_id = Number($('a-ntf-user').value);
+    } else {
+      payload.all = true;
+    }
+    const r = await api('/api/admin/notify', { method: 'POST', body: JSON.stringify(payload) });
+    $('a-ntf-msg').className = 'msg ok';
+    $('a-ntf-msg').textContent = `通知已发送（触达 ${r.sent} 人）`;
+    $('a-notify-form').reset();
+    $('a-ntf-user-wrap').style.display = 'none';
+  } catch (err) { $('a-ntf-msg').className = 'msg err'; $('a-ntf-msg').textContent = err.message; }
+};
+
+$('a-set-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/admin/settings', {
+      method: 'POST',
+      body: JSON.stringify({
+        site_notice: $('a-cfg-notice').value.trim(),
+        min_payout_cents: Math.round(Number($('a-cfg-minpay').value) * 100),
+        default_share_pct: Number($('a-cfg-share').value),
+        settlement_mode: $('a-cfg-mode').value,
+        metered_price_cents_per_gb: Math.round(Number($('a-cfg-meterprice').value) * 100),
+        user_included_gb: Number($('a-cfg-usergb').value),
+        user_overage_price_cents_per_gb: Math.round(Number($('a-cfg-userprice').value) * 100),
+        user_overage_enabled: $('a-cfg-userover').value,
+        allow_register: $('a-cfg-reg').value,
+      }),
+    });
+    $('a-set-msg').className = 'msg ok';
+    $('a-set-msg').textContent = '平台设置已保存';
+    refreshAdmin();
+  } catch (err) { $('a-set-msg').className = 'msg err'; $('a-set-msg').textContent = err.message; }
+};
+
+bootstrap();
 </script>
 </body>
 </html>

@@ -28,7 +28,15 @@ for dir in /proc/[0-9]*; do
   fi
 done
 
-# 2) 移除 cron 守护行
+# 2) 清理防火墙放行规则与 cron 守护行
+if command -v iptables >/dev/null 2>&1; then
+  while iptables -C FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null; do
+    iptables -D FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null || break
+  done
+  while iptables -C FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null; do
+    iptables -D FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null || break
+  done
+fi
 if [ -f "$CRON_FILE" ]; then
   grep -Fv "$BASE/ensure.sh" "$CRON_FILE" > "$CRON_FILE.tmp" 2>/dev/null || true
   mv -f "$CRON_FILE.tmp" "$CRON_FILE" 2>/dev/null || true

@@ -47,7 +47,7 @@
 | `session_token` | string | 必填，短期会话令牌 |
 | `heartbeat_interval_secs` | int | 心跳间隔，服务端可指定，客户端钳制到 `5..=3600`，缺省 `30` |
 | `expires_at` | int | 会话过期时间（Unix 秒，0 = 未指定） |
-| `relay` | object? | 反向隧道接入点 `{ "url": "wss://relay.example/pool", "token": "..." }` |
+| `relay` | object? | 反向隧道接入点 `{ "url": "wss://relay.example/pool", "token": "...", "tls_sha256": "<证书指纹>" }`；`tls_sha256` 为数据面 TLS 证书的 SHA-256 十六进制（64 字符），空表示数据面未启用 TLS |
 | `policy` | object? | 限流策略，见下 |
 
 `policy` 字段：
@@ -82,7 +82,7 @@
 | `action` | string | `keep`（继续）/ `drain`（停止接新连接，等存量结束）/ `deregister`（立即下线） |
 | `heartbeat_interval_secs` | int? | 调整后的心跳间隔（`5..=3600`） |
 | `expires_at` | int? | 更新后的会话过期时间 |
-| `relay` | object? | 更新后的反向隧道接入点 |
+| `relay` | object? | 更新后的反向隧道接入点（结构同 2.1，含 `tls_sha256`） |
 | `policy` | object? | 更新后的限流策略 |
 
 `drain` 语义：客户端保留会话并继续心跳，但不再接受新连接；服务端随后可通过 `deregister` 结束会话。
@@ -108,6 +108,7 @@
 | `now` | number | 服务端当前 Unix 秒 |
 | `heartbeat_timeout_secs` | number | 在线判定阈值（秒） |
 | `tunnel` | string | 数据面接入地址 |
+| `tunnel_tls_sha256` | string | 数据面 TLS 证书指纹（空表示未启用 TLS） |
 | `agents` | array | 注册表条目，按负载排序 |
 
 每个 `agents[]` 条目：
@@ -124,6 +125,57 @@
 | `policy` | object | 下发限流策略（`max_bandwidth_kbps` / `max_conns` / `daily_quota_mb` / `blocked_ports`） |
 
 该端点只读，不含 `session_token`；供部署在云端的 Node 控制台（`console/`）轮询展示。
+
+### 2.5 `POST /admin/policy`（管理端，非本协议核心）
+
+面向 Web 控制台的策略下发；鉴权使用 `Authorization: Bearer <agent_token>`（同 2.4）。
+
+请求体：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `agent_id` | string | 目标成员标识 |
+| `max_bandwidth_kbps` | number | 带宽上限（kbps，`0` 不限，≤ 10,000,000） |
+| `max_conns` | number | 并发隧道上限（`0` 不限，≤ 4096） |
+| `daily_quota_mb` | number | 日流量配额（MB，`0` 不限，≤ 1,048,576） |
+| `blocked_ports` | number[] | 封禁端口列表（1..=65535，去重，≤ 64 个），缺省为空 |
+
+所有策略字段均可选；越界值返回 `400`，`agent_id` 不存在返回 `404`。
+
+响应 `200`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `ok` | bool | 固定 `true` |
+| `agent_id` | string | 回显 |
+| `policy` | object | 实际生效的策略（同 2.4 的 `policy`） |
+
+语义：策略写入内存并持久化到 relay.db（重启不丢）；agent 在下一个心跳响应中收到
+新策略后热更新，由 agent 侧 `PolicyEnforcer` 强制执行——`OPEN` 前校验封禁端口 /
+并发上限 / 日配额（超出回 `err:` 帧），双向数据经全局限速令牌桶整形，日配额按
+UTC 日清零。
+
+### 2.6 `POST /admin/kick`（管理端，非本协议核心）
+
+面向 Web 控制台的强制下线；鉴权使用 `Authorization: Bearer <agent_token>`（同 2.4）。
+
+请求体：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `agent_id` | string | 要下线的成员标识 |
+
+响应 `200`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `ok` | bool | 固定 `true` |
+| `agent_id` | string | 回显 |
+| `removed` | bool | 是否实际移除了注册信息（不在线时为 `false`，幂等） |
+
+语义：不校验会话令牌，直接删除注册信息并清空持久化记录。控制台在**吊销设备令牌**
+或**停用账号**后调用，立即切断该 agent 的中继会话；agent 下一次心跳收到
+「unknown agent」后按会话失效处理（重新注册需要有效的设备令牌，形成吊销闭环）。
 
 ## 3. 状态码与客户端行为
 

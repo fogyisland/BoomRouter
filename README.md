@@ -31,8 +31,10 @@
 - **VMess**：`vmess://`（Base64 JSON）链接可解析；AEAD 握手已实现（自研嵌套 HMAC-SHA256 KDF、
   AES-128-GCM 头封装、`aes-128-gcm` / `chacha20-poly1305` 分块载荷）；经典 UDP
   （`Command=UDP`，每条报文一个载荷块，上限 8174 字节）已实现。
-- **WireGuard / Hysteria2 / TUIC**：链接与参数可解析（`wireguard://`、`hy2://`、`tuic://`），
-  拨号实现待补（分别依赖系统 WireGuard 接口与自研 QUIC 传输层）。
+- **WireGuard**：`wireguard://` 纯用户态实现（Noise_IKpsk2 握手 + ChaCha20-Poly1305 传输 +
+  隧道内 DNS 解析与用户态 TCP/UDP 会话），无需系统驱动与管理员权限；目标地址暂只支持 IPv4。
+- **Hysteria2**：`hy2://` QUIC 传输（TCP 双向流 + UDP 数据报会话）；Salamander 混淆暂不支持。
+- **TUIC**：`tuic://` v5（QUIC 传输，TCP 双向流 + UDP Datagram 会话，连接池复用）。
 - **TLS 1.3 客户端**：自研最小实现，套件
   `TLS_AES_128_GCM_SHA256` / `TLS_AES_256_GCM_SHA384` / `TLS_CHACHA20_POLY1305_SHA256`。
 - **浏览器指纹**：ClientHello 轮廓可选 `chrome` / `edge` / `firefox` / `safari` / `ios` /
@@ -45,7 +47,8 @@
 ### 平台管理
 
 - 本地 **SQLite** 历史库：日志、流量采样、测速结果、订阅历史，按保留期自动清理。
-- **分流规则**：`domain:` / `full:` / `keyword:` / `ip:<cidr>` / `port:` / `process:<exe>`，
+- **分流规则**：`domain:` / `full:` / `keyword:` / `ip:<cidr>` / `geoip:cn`（内置中国 IPv4
+  地址段，数据随二进制发布）/ `port:` / `process:<exe>`，
   动作为 `direct | proxy | block`，首条命中优先。
 - **按应用代理**：识别发起连接的本地进程（`GetExtendedTcpTable` + PID 反查），
   例如 `rule process:chrome.exe direct`。
@@ -62,7 +65,8 @@
 - **桌面快捷方式**：通过 `IShellLinkW` 生成 `.lnk`。
 - **系统托盘图标**：右键菜单可打开面板、开关系统代理 / 开机自启、退出守护进程。
 - **终端管理界面（TUI）**：`br-cli tui`，实时展示节点、流量、规则与日志。
-- **TUN 透明代理**：IPv4 的 TCP / UDP 经代理转发（需要管理员权限与 `wintun.dll`）。
+- **TUN 透明代理**：IPv4 / IPv6 双栈的 TCP / UDP 经代理转发（需要管理员权限与 `wintun.dll`）；
+  内置 DNS 内核劫持 53 端口查询（A / AAAA + 缓存），`ipv6 on` 开启双栈路由。
 
 ### 云端节点池（跳板，高风险）
 
@@ -201,6 +205,14 @@ rule process:chrome.exe direct
 - `probe_target <host:port>`、`probe_interval <秒>`、`probe_timeout <秒>`：测速参数。
 - `tray on`：显示系统托盘图标。
 - `tun on`：启用 TUN 透明代理（可选 `tun <适配器名>` 指定适配器名称）。
+- `dns <IP>`：DNS 上游服务器（可多条）。TUN 模式下 53 端口的查询会被内置 DNS
+  内核劫持并用这些上游解析后本地应答（A/AAAA 均支持，带 120 秒缓存）；
+  无法识别的报文或解析失败时回退直连转发。留空使用内置默认（223.5.5.5 / 119.29.29.29）。
+  该项支持热更新（`POST /config/set?key=dns&value=223.5.5.5,1.1.1.1`），对新 UDP 流立即生效。
+- `ipv6 on|off`：TUN 的 IPv6 双栈开关（默认 `off`）。开启后适配器额外配置
+  `fd00:4242:4242::1/64` ULA 地址与 `::/0` 默认路由（Windows / Linux / Android 一致），
+  IPv6 流量与 IPv4 一样走 TUN 分流；上游物理网络没有 IPv6 时自动降级为仅 IPv4。
+  该项需重启守护进程生效。
 - `pool on|off`：是否允许作为跳板节点注册到云端节点池（默认 `off`，需同时配置 `pool_url` 与 `pool_token`）。
   跳板出口不可信、稳定性不可靠，仅适合应急/补充用途，长期使用请优先选择通用机场（商业节点）；
   云端接口契约见 `docs/pool-api.md`。配套指令：
@@ -210,10 +222,11 @@ rule process:chrome.exe direct
   - `pool_agent_id <id>`：agent 稳定标识（默认自动生成并回写）。
   需要管理员权限，并把 `wintun.dll`（<https://www.wintun.net/>）放在 `br-daemon.exe` 同目录。
   启用后守护进程会自动完成系统侧的配置，并在退出时全部回滚：
-  - 给适配器配置 `10.0.0.1/24`，并把接口度量值调到 `5`；
-  - 安装 `0.0.0.0/0` 默认路由，让流量优先进入 TUN；
-  - 为代理服务器地址添加 `/32` 主机路由绕过 TUN，避免代理流量回灌形成死循环
-    （切换节点后每 30 秒自动刷新）。
+  - 给适配器配置 `10.0.0.1/24`（`ipv6 on` 时额外配置 `fd00:4242:4242::1/64`），
+    并把接口度量值调到 `5`；
+  - 安装 `0.0.0.0/0`（`ipv6 on` 时额外安装 `::/0`）默认路由，让流量优先进入 TUN；
+  - 为代理服务器地址添加 `/32`（IPv6 节点为 `/128`）主机路由绕过 TUN，
+    避免代理流量回灌形成死循环（切换节点后每 30 秒自动刷新）。
   - `tun` 开关在守护进程启动时生效，修改配置后需要重启守护进程。
   - Linux（路由器）下 `tun on` 会打开 `/dev/net/tun`，使用独立策略路由表 `2022` 接管 LAN
     转发流量（通过 rtnetlink 直接下发，不依赖 `ip` 命令）；本机流量通过 `pref 2021 iif lo lookup main`
@@ -239,7 +252,8 @@ rule process:chrome.exe direct
   - `ip:10.0.0.0/8`
   - `port:443` / `port:8000-9000`
   - `process:chrome.exe`（按客户端进程分流，仅 Windows）
-  - `regexp:` / `geosite:` / `geoip:` 暂不支持，解析时报错
+  - `geoip:cn`（内置中国 IPv4 地址段直连判定，IPv6 目标不命中）
+  - `regexp:` / `geosite:` 及其他 `geoip:` 国家暂不支持，解析时报错
 
 配置由守护进程按每秒比对 `(mtime, len)` 自动重载；重载失败保留旧配置并记录错误日志。
 
@@ -337,11 +351,14 @@ bash scripts/check-router.sh armv7-unknown-linux-musleabihf
 - `xhttp` 目前只实现 `stream-one` 模式（HTTP/2），`packet-up` / `stream-up` 会被显式拒绝。
 - `Vision` 与 `mux` / `VLESS Encryption` 互斥（Vision 需要直连 TLS 记录层）。
 - 与 Xray 服务端互通时，`httpupgrade` 传输在服务端关闭连接前会保留约 1 秒（Xray 服务端行为，不影响数据）。
-- TUN 透明代理当前只处理 IPv4 的 TCP / UDP，IPv6 报文会被丢弃。
+- TUN 透明代理支持 IPv4 / IPv6 双栈的 TCP / UDP；IPv6 双栈默认关闭，配置 `ipv6 on` 开启
+  （上游物理网络无 IPv6 时自动降级为仅 IPv4）。TCP 不处理 IPv6 扩展头链
+  （带 Fragment / Routing 头的报文会被丢弃，普通流量不受影响）。
 - TUN 模式（Windows）依赖 `wintun.dll` 与管理员权限；本仓库不附带该 DLL，请自行从
   <https://www.wintun.net/> 下载后放在 `br-daemon.exe` 同目录。
 - TUN 模式（Linux / 路由器）依赖 `/dev/net/tun`（OpenWrt 需 `kmod-tun`）与 root / CAP_NET_ADMIN；
   地址、路由与策略规则通过 rtnetlink 直接下发，不依赖 `ip` 命令；本机流量不走 TUN。
-- Android 版不接管 IPv6 路由，IPv6 流量可能绕过 VPN；DNS（UDP 53）强制直连。
+- TUN 模式下 UDP 53 的 DNS 查询由内置 DNS 内核劫持解析（A / AAAA，带缓存），
+  无法识别的报文或解析失败时回退直连转发；`dns` 配置可指定上游。
 - TUN 的用户态 TCP 实现只做代理所需的最小功能：不重传、不做拥塞控制与窗口伸缩，
   乱序数据会缓存等待前面的片段。

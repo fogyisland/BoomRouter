@@ -121,6 +121,22 @@ do_stop() {
     echo "[br] 超时未退出，强制终止"
     kill -9 "$pid" 2>/dev/null || true
   fi
+  if command -v iptables >/dev/null 2>&1; then
+    while iptables -C FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null; do
+      iptables -D FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null || break
+    done
+    while iptables -C FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null; do
+      iptables -D FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null || break
+    done
+  fi
+  if command -v ip6tables >/dev/null 2>&1; then
+    while ip6tables -C FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null; do
+      ip6tables -D FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null || break
+    done
+    while ip6tables -C FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null; do
+      ip6tables -D FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null || break
+    done
+  fi
   echo "[br] 已停止"
 }
 
@@ -196,16 +212,15 @@ emit_managed_rules() {
     echo "rule ip:$cidr direct" >> "$target"
   done
   if [ "$mode" = "china" ]; then
-    if [ ! -f "$CHINA_LIST" ]; then
-      echo "[br] 警告：缺少 $CHINA_LIST，绕过大陆模式退化为仅保留网段直连" >&2
-      return 0
+    echo "rule geoip:cn direct" >> "$target"
+    if [ -f "$CHINA_LIST" ]; then
+      while IFS= read -r domain; do
+        case "$domain" in
+          ""|\#*) continue ;;
+        esac
+        echo "rule domain:$domain direct" >> "$target"
+      done < "$CHINA_LIST"
     fi
-    while IFS= read -r domain; do
-      case "$domain" in
-        ""|\#*) continue ;;
-      esac
-      echo "rule domain:$domain direct" >> "$target"
-    done < "$CHINA_LIST"
   fi
 }
 
@@ -226,7 +241,9 @@ rewrite_config() {
       sub(/\r$/, "")
       if ($1 == "rule") {
         spec = $2
-        if (spec ~ /^ip:/) {
+        if (spec == "geoip:cn") {
+          next
+        } else if (spec ~ /^ip:/) {
           cidr = substr(spec, 4)
           if (cidr == "0.0.0.0/8" || cidr == "10.0.0.0/8" || cidr == "100.64.0.0/10" ||
               cidr == "127.0.0.0/8" || cidr == "169.254.0.0/16" || cidr == "172.16.0.0/12" ||

@@ -126,7 +126,7 @@ else {
 $sample = @'
 # BoomingRouter 示例配置：复制成 br.conf 后按需修改
 listen 127.0.0.1:10808
-api 127.0.0.1:9090
+api 127.0.0.1:49090
 default proxy
 strategy manual
 history_days 7
@@ -241,29 +241,6 @@ if ((Test-Path $routerDist) -and (Test-Path $routerDeploy)) {
 }
 else {
     Write-Warning '[package] dist\router not found: run scripts/build-router.sh in WSL to include router builds'
-}
-
-# Windows 桌面图形客户端（WPF）：scripts/build-wpf.ps1 会调用 dotnet publish 并复制
-# Windows\ 里的 br-daemon.exe / br-cli.exe / br.conf.sample，再把产物同步进 Windows\wpf\。
-$wpfScript = Join-Path $root 'scripts\build-wpf.ps1'
-if (Test-Path $wpfScript) {
-    Write-Host '[package] building WPF desktop client ...'
-    & $wpfScript
-    if ($LASTEXITCODE -ne 0) {
-        throw '[package] build-wpf.ps1 failed'
-    }
-    $wpfApp = Join-Path $root 'dist\wpf\app'
-    $wpfUp = Join-Path $windowsUp 'wpf'
-    New-Item -ItemType Directory -Force -Path $wpfUp | Out-Null
-    Copy-Item (Join-Path $wpfApp '*') -Destination $wpfUp -Recurse -Force
-    $wpfZip = Join-Path $root 'dist\wpf\BoomingRouter-Windows.zip'
-    if (Test-Path $wpfZip) {
-        Copy-Item $wpfZip -Destination (Join-Path $windowsUp 'BoomingRouter-Windows.zip') -Force
-    }
-    Write-Host '[package] bundled WPF desktop client (Windows\wpf + BoomingRouter-Windows.zip)'
-}
-else {
-    Write-Warning '[package] scripts\build-wpf.ps1 not found: skipped WPF desktop client'
 }
 
 # Android APK（scripts/build-android.ps1 + package-apk.ps1 的产物）

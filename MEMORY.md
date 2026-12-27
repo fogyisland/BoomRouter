@@ -1,0 +1,93 @@
+# 项目记忆（跨会话续作索引）
+
+> 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
+> 最后更新：2026-12-27 09:20（租户管理补齐轮完成）
+
+## 下一步（候选，待用户定顺序）
+
+- console 体验补齐候选：邮件/SMTP 通知外发、通知分页、会话设备名识别增强、
+  br-relay 侧令牌校验下沉（当前纯 console 查库）、备份恢复演练脚本。
+- 未决：无明确用户指令，等用户排下一轮。
+
+## 环境与命令硬规则
+
+- **所有构建/测试/打包必须带 `-Direct`**：git 全局代理 `http://127.0.0.1:10810` 已失效，直连 crates.io 正常。
+- 打包同步：`.\scripts\package.ps1 -Direct`（脚本自带质量门禁：clippy → test → release build → 同步 `Up/`）。
+- **PowerShell 传参坑**：`.\scripts\build.ps1` 的 param 块会把裸 `--` 和 `-D` 吞掉当参数绑定。
+  传 clippy 参数必须加引号：
+  ```powershell
+  .\scripts\build.ps1 -Direct clippy --workspace --all-targets '--' '-D' warnings
+  ```
+  直接调 `cargo.exe`（如 `& "$env:USERPROFILE\.cargo\bin\cargo.exe" clippy -p br-core -- -D warnings`）不受影响。
+- `vendor\wintun.dll` 缺失是已知**非阻塞**警告（打包时提示，需从 wintun.net 手动下载）。
+- 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
+
+## 最近完成的轮次
+
+### 2026-12-27 · 租户管理补齐（已完成，Up/ 已同步）
+
+- `Up/` 更新时间：**2026/12/27 9:16:12，46 文件 / 124.6 MB**（较上轮 +2：notify.js、backup.js）。
+- 四件套全部落地（仅动 console/ 与文档，无 Rust 改动）：
+  1. **Token 过期/轮换**：`agent_tokens` 新列 `expires_at/valid_days/rotated_at`（旧库 `ensureColumns`
+     幂等迁移）；有效期激活时起算（pending 不计时）；`resolveDeviceToken` 实判 `expires_at` 拒绝
+     （巡检 5 分钟只做状态标记+通知+kick，无真空期漏洞）；`POST /api/my/tokens/rotate` 用户自助
+     轮换（旧值立即作废+kick）；`POST /api/admin/tokens/expiry` 管理员延期（过期实判 → 恢复激活）。
+  2. **站内通知**：新表 `notifications` + `console/notify.js`（notifyUser/notifyAdmins/notifyBroadcast，
+     广播扇出为每用户一行）；触发点：Token 审批/拒绝/吊销/过期/延期、充值到账/驳回、提现打款/驳回、
+     月结+超量汇总（按用户聚合一条）、工单回复、余额调整；用户提交充值/提现/工单 → 提醒管理员；
+     注册 → 提醒管理员。前端铃铛 30s 轮询 + 面板 + 全部已读；管理员「平台设置 → 站内通知广播」。
+  3. **会话管理**：`sessions` 新列 `last_seen_at/user_agent`；`GET /api/my/sessions`（rowid 做 id，
+     不回传 token）、`POST /api/my/sessions/revoke`（单条 / all_others）；改密码自动下线其他会话；
+     管理员停用用户立即清会话；last_seen ≥60s 节流写库。补上了缺失的改密码 UI（账号与安全双卡）。
+  4. **备份脚本**：`console/backup.js`（`VACUUM INTO` 在线快照 + config.json 留档 + `--keep` 保留策略，
+     快照与 config 各自保留 N 份）；`npm run backup`；文档含 crontab/schtasks 示例。
+- 测试：`D:\Temp\opencode\br-console-smoke\` 下 smoke.js（40 断言全过：登录/邀请注册/申请/审批/
+  轮换/网关鉴权 401 vs 502/会话增删/通知读写/广播/改密码/过期拒绝+延期恢复）、migrate-test.js
+  （旧库迁移）、ui-smoke.py（Playwright 全流程 + 截图，铃铛/有效期列/会话卡均验证）。
+- 坑：PowerShell `node -e` 内联双引号转义会破坏命令（写 .js 文件再跑）；`with_server.py` 可托管
+  console 冒烟；登录前 `/api/me` 的 401 console.error 是预期行为。
+
+### 2026-12-26 · IPv6 + DNS 内核（已完成，Up/ 已同步）
+
+- `Up/` 更新时间：**2026/12/26 23:10:23，44 文件 / 124.5 MB**。
+- 新模块 `crates/br-core/src/dns.rs`：DNS 报文编解码（压缩指针、CNAME 跳过、RCODE 校验）、
+  `DnsResolver`（A+AAAA 并行、120s TTL 缓存、上限 2048 条）、7 个单测。
+  注意：本轮修了 `build_response` ANCOUNT 高字节重复写入的 bug（round-trip 测试捕获）。
+- TUN 全链路双栈：`TcpFlow` `[u8;16]`+族标志、`TcpKey`/`UdpKey` 纯 `SocketAddr`、
+  Linux netlink（AF_UNSPEC dump、v6 地址/规则/`::/0`、bypass /128）、
+  Windows iphlpapi（ULA `fd00:4242:4242::1/64`、`::/0`、v6 bypass、分族度量值）、
+  Android `BoomingVpnService.kt`（读 `ipv6 on` 配置，与内核 `IPV6_ADDRESS` 常量一致）。
+- DNS 劫持：53 端口不再强制直连 → `UdpUpstream::Dns`（按 qtype 过滤应答；非查询/解析失败/记录
+  类型不匹配时经 `fallback` 直连转发）。resolver 是 `TunService` 共享实例，
+  `dns` 配置热更新时重建（`shared_dns_resolver()`，`spawn_udp_flow` 已改 `&mut self`）。
+- WireGuard：IPv6 目标出站（`WgTunnel.local_v6`）、隧道内 DNS 改用 `br_core::dns`（A→AAAA 回退）、
+  `build_tcp_packet(is_ipv6, source, remote, segment)` 分族封装。
+- 配置：`dns <ip>`（HOT，多条去重校验）、`ipv6 on|off`（RESTART）；顺手修复 `settings.rs`
+  RESTART match 缺 `tun` 臂的 `unreachable!` panic。
+- be6500 脚本：`ensure.sh` 加 IPv6 转发 + ip6tables FORWARD 放行；`br` stop 时清理 ip6tables 规则。
+- 已知边界：TCP 不处理 IPv6 扩展头链（带 Fragment/Routing 头丢弃）；上游无 v6 自动降级仅 IPv4。
+
+### 更早轮次（概要）
+
+- 数据面 9443 TLS：tokio-rustls 0.26 + rcgen 0.13，服务端自签 ECDSA P-256 持久化
+  relay.db `tls_identity`，SHA-256 指纹经注册/心跳、`/relay/tickets`、`/admin/agents` 三处下发；
+  9443 双模式（首字节 `0x16` 嗅探）；两端指纹 pin。
+- 策略下发轮：策略 per-agent；日配额 UTC 日清零（console 月结是自然月，两者口径不同）。
+- 双边市场计费轮、计费闭环轮、P0 安全轮（更早，细节看 git log / 会话 checkpoint）。
+
+## 测试与编译经验
+
+- daemon 测试：心跳需前进时间才触发；br-relay 测试：`Registry::new` db 参数是 `&Path`。
+- clippy `-D warnings` 常拦：unused import、`large_enum_variant`、`clone_on_copy`（UdpKey 是 Copy）、
+  `too_many_arguments`（netlink 函数已加 allow）、deprecated（`ring::default_provider` 用
+  `#[allow(deprecated)]` + 注释）。
+- rustls 0.26 API 教训：`WebPkiSupportedAlgorithms` 是 Copy；
+  `Error::Other(OtherError(Arc::new(io::Error)))`；`TlsStream<IO>` 自动 Unpin。
+- dns.rs 教训：`resolve` 的错误要带域名上下文（测试断言 error.to_string() 含域名）；
+  DNS 报文头 12 字节必须逐字段构造，不要把计数字段的半个 u16 留在字面量里。
+- Windows 联合体字段写入不需要 unsafe 块（`sin6_addr.u.Byte = ...` 直接赋值即可）。
+
+## 工作区状态
+
+- 大量用户未提交改动，**不可覆盖用户工作**；历轮改动也未提交（与用户改动混在同一工作区）。
+- git status 约 90 个变更/未跟踪文件（2026-12-27）。

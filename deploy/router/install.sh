@@ -59,7 +59,7 @@ if [ ! -f "$CONF" ]; then
     echo "[install] br.conf.sample not found, creating a minimal config"
     cat > "$CONF" <<'EOF'
 listen 0.0.0.0:10808
-api 0.0.0.0:9090
+api 0.0.0.0:49090
 default proxy
 strategy manual
 tun on
@@ -98,5 +98,5 @@ else
 fi
 
 echo "[install] done"
-echo "[install] web panel: http://<router-ip>:9090/ui"
+echo "[install] web panel: http://<router-ip>:49090/ui"
 echo "[install] local proxy: <router-ip>:10808 (SOCKS5 + HTTP)"

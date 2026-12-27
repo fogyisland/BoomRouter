@@ -44,8 +44,12 @@ cd /opt/br-relay
 cp br-relay.conf.sample br-relay.conf
 # 编辑 br-relay.conf：
 #   agent_token  → 随机长字符串（设备端 pool_token 必须与之一致）
-#   ticket_key   → 随机 16 位以上字符串
+#   api_token    → 随机字符串（保护 /relay/nodes、/relay/tickets，
+#                  与控制台 config.json 的 api_token 一致）
+#   ticket_key   → 随机 16 位以上字符串（票据 HMAC 密钥；轮换会使未过期票据全部失效）
 #   db           → 会话持久化路径，如 /var/lib/br-relay/relay.db
+#                  （同时保存 agent/客户端流量计量，换路径会清零计量）
+#   listen       → 公网部署建议 127.0.0.1:9090（nginx 终结 TLS 后转发）
 chmod 600 br-relay.conf
 cp br-relay.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now br-relay
@@ -59,7 +63,9 @@ cp config.sample.json config.json
 # 编辑 config.json：
 #   relay_url        → http://127.0.0.1:9090（与 br-relay 同机）
 #   agent_token      → 与上面 br-relay.conf 的 agent_token 一致
+#   api_token        → 与上面 br-relay.conf 的 api_token 一致（网关转发时透传）
 #   console_password → 强口令（公网必填！）
+#   force_https      → true（nginx TLS 终结后强制 http→https 跳转，Cookie 加 Secure）
 # 默认端口 8089 定义在 package.json（npm start / node server.js 均生效），
 # 可用 config.json 的 port 或环境变量 BR_CONSOLE_PORT 覆盖。
 chmod 600 config.json
@@ -114,6 +120,51 @@ ufw allow 9443/tcp
 ### 7. 安全清单
 
 - [ ] `console_password` 已设置强口令
-- [ ] `agent_token` / `ticket_key` 均为随机值，`br-relay.conf` 与 `config.json` 权限 600
+- [ ] `agent_token` / `api_token` / `ticket_key` 均为随机值，`br-relay.conf` 与 `config.json` 权限 600
+- [ ] `api_token` 已在 `br-relay.conf` 与 `config.json` 中配置且一致（br-relay 对 `/relay/nodes`、`/relay/tickets` 强制鉴权）
 - [ ] 8089 / 9090 不直接暴露公网（nginx 统一入口，仅 443 对外）
+- [ ] 数据面 9443 已启用 TLS（自签证书持久化在 relay.db，指纹经控制面下发，agent/客户端按指纹 pin；旧版明文客户端仍可连接，全部升级后可通过防火墙只放行 TLS 流量）
+- [ ] 控制台 `force_https = true`（http 请求自动 308 跳 https，会话 Cookie 带 Secure）
 - [ ] 票据 5 分钟过期由服务端强制，无需额外配置
+- [ ] 已配置 console 数据库定时备份（`node /opt/br-console/backup.js`，见 `console/README.md` 数据备份一节）
+
+### 8. 数据面 TLS（隧道层加密）
+
+数据面 9443 在原明文协议外叠加 TLS 1.3，双模式并行、平滑迁移：
+
+- **证书**：br-relay 首次启动自动生成自签证书（ECDSA P-256），DER 持久化到 relay.db 的
+  `tls_identity` 表（重启不换证书；删除该表会重新生成，两端需重连一次以刷新指纹）。
+- **指纹下发**：SHA-256 证书指纹经控制面下发——agent 从注册/心跳响应的
+  `relay.tls_sha256` 读取；客户端从 `/relay/tickets` 响应的 `relay.tls_sha256` 读取；
+  管理端可从 `GET /admin/agents` 的 `tunnel_tls_sha256` 核对。
+- **两端 pin**：agent 反向隧道与客户端票据隧道均按指纹校验服务端证书（不做 CA 校验），
+  指纹不匹配直接断开；指纹缺失时回退明文连接（兼容未升级的旧 agent）。
+- **服务端双模式**：首字节 `0x16`（TLS ClientHello）走 TLS，否则按原明文协议处理，
+  新旧客户端可同时接入。
+- 手动验证：启动 br-relay 后日志会打印 `tunnel tls enabled, certificate fingerprint: ...`，
+  该值应与 `GET /admin/agents` 返回的 `tunnel_tls_sha256` 一致。
+
+### 9. 流量计量（用户/节点双向）
+
+- 节点计量：每 agent 的累计转发字节持久化在 relay.db 的 `agent_traffic` 表，控制台经 `GET /admin/agents`（agent_token）读取，用于贡献者 metered 结算。
+- 用户计量：票据签发时带 `client: "u<用户ID>"` 标签，每用户的累计转发字节持久化在 `client_traffic` 表，控制台经 `GET /admin/clients`（agent_token）读取，用于套餐含量（默认 1GB）与超量扣费（默认 ¥9/GB）。
+- 计量为自首次注册以来的累计字节；月结在 console 侧用水量位（`overage_bills.bytes_after`）切片，勿删除 relay.db，否则计量清零。
+
+### 10. 节点策略下发（限速 / 配额 / 封禁端口）
+
+管理端经 `POST /admin/policy`（Bearer agent_token）对任意在线 agent 下发限流策略：
+
+```json
+{
+  "agent_id": "agent-xxxx",
+  "max_bandwidth_kbps": 10240,
+  "max_conns": 16,
+  "daily_quota_mb": 2048,
+  "blocked_ports": [25, 445]
+}
+```
+
+- 字段均为可选，`0` 表示不限制（`blocked_ports` 缺省为空数组）；越界值返回 400（上限：带宽 10 Gbps、并发 4096、日配额 1 TB、封禁端口 64 个）。
+- 策略即时写入内存并持久化到 relay.db（重启不丢）；agent 在下一个心跳响应中收到新策略后热更新。
+- agent 侧由 `PolicyEnforcer` 强制执行：`OPEN` 前校验封禁端口 / 并发上限 / 日配额（超出回 `err:` 帧），双向数据经全局限速令牌桶整形，日配额按 UTC 日清零。
+- `GET /admin/agents` 快照中的 `policy` 字段即当前生效策略，可据此核对下发结果。
