@@ -99,9 +99,9 @@ pub enum UiCommand {
     PruneHistory,
     /// 清空全部历史记录。
     ClearHistory,
-    /// 拉起本地 `br-daemon` 核心服务。
+    /// 拉起本地 `BOOMRouter-daemon` 核心服务。
     StartDaemon,
-    /// 停止本地 `br-daemon` 核心服务。
+    /// 停止本地 `BOOMRouter-daemon` 核心服务。
     StopDaemon,
 }
 
@@ -146,7 +146,7 @@ pub fn spawn(
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>();
     let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
     std::thread::Builder::new()
-        .name("br-desktop-backend".to_string())
+        .name("BOOMRouter-desktop-backend".to_string())
         .spawn(move || run(client, config_path, command_rx, event_tx, ctx))
         .expect("spawn backend thread");
     (command_tx, event_rx)
@@ -321,7 +321,7 @@ async fn start_daemon_and_wait(
                 event_tx,
                 ctx,
                 UiEvent::Notice(format!(
-                    "核心服务启动后立即退出{detail}，请检查 br.conf 配置或端口占用"
+                    "核心服务启动后立即退出{detail}，请检查 BOOMRouter.conf 配置或端口占用"
                 )),
             );
             return false;

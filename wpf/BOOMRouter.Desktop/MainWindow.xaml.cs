@@ -4,10 +4,10 @@ using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
-using BoomingRouter.Desktop.Services;
+using BOOMRouter.Desktop.Services;
 using Microsoft.Web.WebView2.Core;
 
-namespace BoomingRouter.Desktop;
+namespace BOOMRouter.Desktop;
 
 /// <summary>主窗口：状态与节点侧栏 + 内嵌 WebView2 控制面板 + 托盘图标。</summary>
 public partial class MainWindow : Window
@@ -39,7 +39,7 @@ public partial class MainWindow : Window
         _daemon = new DaemonManager(_api);
         _webViewDataFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "BoomingRouter", "WebView2");
+            "BOOMRouter", "WebView2");
         _api.SetBaseUrl(_daemon.ApiAddress);
         _api.Token = _daemon.ReadToken();
         ConfigPathText.Text = _daemon.ConfigPath;
@@ -147,7 +147,7 @@ public partial class MainWindow : Window
         }
         if (_tray is not null)
         {
-            _tray.Text = running ? "BoomingRouter（运行中）" : "BoomingRouter（已停止）";
+            _tray.Text = running ? "BOOMRouter（运行中）" : "BOOMRouter（已停止）";
         }
         ProbeButton.IsEnabled = running;
         SubButton.IsEnabled = running;

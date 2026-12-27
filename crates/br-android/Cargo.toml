@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "BoomingRouter Android JNI 库：把守护进程嵌入 VpnService"
+description = "BOOMRouter Android JNI 库：把守护进程嵌入 VpnService"
 
 [lib]
 name = "br_android"

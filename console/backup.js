@@ -13,7 +13,7 @@
  *
  * 可选项：
  *   --remote  备份完成后用 rclone 把快照与 config 副本上传到远端（对象存储 / SFTP 等，
- *             如 "b2:br-console-backup"）。也可在 config.json 里配置 backup.remote。
+ *             如 "b2:BOOMRouter-console-backup"）。也可在 config.json 里配置 backup.remote。
  *             要求本机已安装 rclone 并完成远程配置（rclone config）；任一文件上传
  *             失败都会以非零码退出，便于定时任务告警。
  *   --verify  恢复演练：把指定快照（缺省取备份目录内最新）复制到临时目录，模拟真实
@@ -22,9 +22,9 @@
  *
  * 定时任务示例：
  *   Linux crontab：
- *     17 3 * * * cd /opt/br-console && node backup.js --verify >> backup.log 2>&1
+ *     17 3 * * * cd /opt/BOOMRouter-console && node backup.js --verify >> backup.log 2>&1
  *   Windows 计划任务（管理员 PowerShell）：
- *     schtasks /Create /TN "BRConsoleBackup" /SC DAILY /ST 03:17 /TR "node C:\br-console\backup.js --verify"
+ *     schtasks /Create /TN "BRConsoleBackup" /SC DAILY /ST 03:17 /TR "node C:\BOOMRouter-console\backup.js --verify"
  */
 
 const fs = require('node:fs');

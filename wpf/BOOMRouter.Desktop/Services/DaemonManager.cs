@@ -2,13 +2,13 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 
-namespace BoomingRouter.Desktop.Services;
+namespace BOOMRouter.Desktop.Services;
 
-/// <summary>管理 br-daemon.exe 子进程：定位二进制、准备配置、启动、监控与停止。</summary>
+/// <summary>管理 BOOMRouter-daemon.exe 子进程：定位二进制、准备配置、启动、监控与停止。</summary>
 public sealed class DaemonManager : IDisposable
 {
     private const string FallbackConfig = """
-        # BoomingRouter 配置（由桌面端首次启动生成）
+        # BOOMRouter 配置（由桌面端首次启动生成）
         listen 127.0.0.1:10808
         api 127.0.0.1:9090
         default proxy
@@ -36,16 +36,16 @@ public sealed class DaemonManager : IDisposable
         DaemonPath = ResolveDaemonPath(AppDirectory);
         DataDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "BoomingRouter");
-        ConfigPath = Path.Combine(DataDirectory, "br.conf");
+            "BOOMRouter");
+        ConfigPath = Path.Combine(DataDirectory, "BOOMRouter.conf");
         EnvPath = Path.Combine(DataDirectory, ".env");
         LogPath = Path.Combine(DataDirectory, "daemon.log");
     }
 
-    /// <summary>程序所在目录（br-daemon.exe 与配置模板所在位置）。</summary>
+    /// <summary>程序所在目录（BOOMRouter-daemon.exe 与配置模板所在位置）。</summary>
     public string AppDirectory { get; }
 
-    /// <summary>br-daemon.exe 的完整路径。</summary>
+    /// <summary>BOOMRouter-daemon.exe 的完整路径。</summary>
     public string DaemonPath { get; }
 
     /// <summary>用户数据目录（配置与日志）。</summary>
@@ -54,17 +54,17 @@ public sealed class DaemonManager : IDisposable
     /// <summary>当前配置文件路径。</summary>
     public string ConfigPath { get; }
 
-    /// <summary>端口配置文件路径（.env，优先级高于 br.conf）。</summary>
+    /// <summary>端口配置文件路径（.env，优先级高于 BOOMRouter.conf）。</summary>
     public string EnvPath { get; }
 
     /// <summary>.env 模板内容（首次运行时写入，供用户改端口）。</summary>
-    private const string EnvTemplate = @"# BoomingRouter 端口配置（与 br.conf 同目录；本文件优先级高于 br.conf）
+    private const string EnvTemplate = @"# BOOMRouter 端口配置（与 BOOMRouter.conf 同目录；本文件优先级高于 BOOMRouter.conf）
 # 改这里即可让守护进程与桌面端一起换端口（改完需重启客户端）。
 # BR_API=127.0.0.1:19091        # 控制接口完整地址
-# BR_API_PORT=19091             # 只改控制接口端口（host 沿用 br.conf）
+# BR_API_PORT=19091             # 只改控制接口端口（host 沿用 BOOMRouter.conf）
 # BR_LISTEN=127.0.0.1:10810     # 代理入站完整地址
 # BR_LISTEN_PORT=10810          # 只改代理入站端口
-# BR_API_TOKEN=                  # 控制接口令牌（覆盖 br.conf 的 api_token）
+# BR_API_TOKEN=                  # 控制接口令牌（覆盖 BOOMRouter.conf 的 api_token）
 ";
 
     /// <summary>守护进程日志文件路径。</summary>
@@ -86,11 +86,12 @@ public sealed class DaemonManager : IDisposable
         {
             Directory.CreateDirectory(DataDirectory);
             EnsureEnvFile();
+            MigrateLegacyConfig();
             if (File.Exists(ConfigPath))
             {
                 return true;
             }
-            var samplePath = Path.Combine(AppDirectory, "br.conf.sample");
+            var samplePath = Path.Combine(AppDirectory, "BOOMRouter.conf.sample");
             if (File.Exists(samplePath))
             {
                 File.Copy(samplePath, ConfigPath);
@@ -171,7 +172,7 @@ public sealed class DaemonManager : IDisposable
             {
                 return;
             }
-            var samplePath = Path.Combine(AppDirectory, "br.env.sample");
+            var samplePath = Path.Combine(AppDirectory, "BOOMRouter.env.sample");
             if (File.Exists(samplePath))
             {
                 File.Copy(samplePath, EnvPath);
@@ -182,6 +183,23 @@ public sealed class DaemonManager : IDisposable
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             AppendLog($"准备 .env 失败：{error.Message}");
+        }
+    }
+
+    /// <summary>把改名前的 br.conf 迁移到 BOOMRouter.conf（避免节点列表看起来「消失」）。</summary>
+    private void MigrateLegacyConfig()
+    {
+        try
+        {
+            var legacyConfig = Path.Combine(DataDirectory, "br.conf");
+            if (!File.Exists(ConfigPath) && File.Exists(legacyConfig))
+            {
+                File.Move(legacyConfig, ConfigPath);
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            AppendLog($"迁移旧配置文件失败：{error.Message}");
         }
     }
 
@@ -284,7 +302,7 @@ public sealed class DaemonManager : IDisposable
         _api.Token = ReadToken();
         if (!File.Exists(DaemonPath))
         {
-            LastError = $"找不到 br-daemon.exe：{DaemonPath}";
+            LastError = $"找不到 BOOMRouter-daemon.exe：{DaemonPath}";
             return false;
         }
         // 如果控制接口已有响应，说明已有实例在运行，直接接管
@@ -316,7 +334,7 @@ public sealed class DaemonManager : IDisposable
             _isStopping = false;
             if (!process.Start())
             {
-                LastError = "无法启动 br-daemon.exe";
+                LastError = "无法启动 BOOMRouter-daemon.exe";
                 process.Dispose();
                 return false;
             }
@@ -326,7 +344,7 @@ public sealed class DaemonManager : IDisposable
         }
         catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         {
-            LastError = $"启动 br-daemon.exe 失败：{error.Message}";
+            LastError = $"启动 BOOMRouter-daemon.exe 失败：{error.Message}";
             return false;
         }
 
@@ -506,12 +524,12 @@ public sealed class DaemonManager : IDisposable
 
     private static string ResolveDaemonPath(string appDirectory)
     {
-        var direct = Path.Combine(appDirectory, "br-daemon.exe");
+        var direct = Path.Combine(appDirectory, "BOOMRouter-daemon.exe");
         if (File.Exists(direct))
         {
             return direct;
         }
-        var nested = Path.Combine(appDirectory, "daemon", "br-daemon.exe");
+        var nested = Path.Combine(appDirectory, "daemon", "BOOMRouter-daemon.exe");
         if (File.Exists(nested))
         {
             return nested;

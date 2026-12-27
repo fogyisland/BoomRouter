@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# BoomingRouter RelayServer 一键部署（Ubuntu / Debian + systemd）
+# BOOMRouter RelayServer 一键部署（Ubuntu / Debian + systemd）
 #
 # 用法：
 #   sudo bash install.sh                            # 默认装到 /opt/boomingrouter，令牌全部随机生成
@@ -33,7 +33,7 @@ FORCE=0
 CONSOLE_PORT=8089
 RELAY_PORT=9090
 TUNNEL_PORT=9443
-RELAY_DB="/var/lib/br-relay/relay.db"
+RELAY_DB="/var/lib/BOOMRouter-relay/relay.db"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -156,10 +156,10 @@ case "$(uname -m)" in
   *) die "不支持的架构：$(uname -m)（仅提供 x86_64 / aarch64 / armv7）" ;;
 esac
 
-for required in "$SRC/$ARCH_DIR/br-relay" "$SRC/console/server.js" "$SRC/console/config.sample.json"; do
+for required in "$SRC/$ARCH_DIR/BOOMRouter-relay" "$SRC/console/server.js" "$SRC/console/config.sample.json"; do
   [ -f "$required" ] || die "部署包不完整，缺少：$required（请上传整个 RelayServer 目录）"
 done
-say "架构 $(uname -m) → 使用 $ARCH_DIR/br-relay"
+say "架构 $(uname -m) → 使用 $ARCH_DIR/BOOMRouter-relay"
 
 # ---------- 1. Node ----------
 NODE="$(find_node || true)"
@@ -173,17 +173,17 @@ fi
 say "Node：$NODE（$("$NODE" -v)）"
 
 # ---------- 2. 铺目录 ----------
-mkdir -p "$DEST/br-relay" "$DEST/br-console" "$(dirname "$RELAY_DB")"
-install -m 0755 "$SRC/$ARCH_DIR/br-relay" "$DEST/br-relay/br-relay"
-cp -a "$SRC/console/." "$DEST/br-console/"
+mkdir -p "$DEST/BOOMRouter-relay" "$DEST/BOOMRouter-console" "$(dirname "$RELAY_DB")"
+install -m 0755 "$SRC/$ARCH_DIR/BOOMRouter-relay" "$DEST/BOOMRouter-relay/BOOMRouter-relay"
+cp -a "$SRC/console/." "$DEST/BOOMRouter-console/"
 for doc in nginx.sample.conf README.md; do
   if [ -f "$SRC/$doc" ]; then cp -a "$SRC/$doc" "$DEST/$doc"; fi
 done
-say "已铺设 $DEST/{br-relay,br-console}"
+say "已铺设 $DEST/{BOOMRouter-relay,BOOMRouter-console}"
 
 # ---------- 3. 配置（已有则沿用，--force 才重生成） ----------
-RELAY_CONF="$DEST/br-relay/br-relay.conf"
-CONSOLE_CONF="$DEST/br-console/config.json"
+RELAY_CONF="$DEST/BOOMRouter-relay/BOOMRouter-relay.conf"
+CONSOLE_CONF="$DEST/BOOMRouter-console/config.json"
 # .env 里的端口与密钥优先（缺失才用默认值 / 随机生成）。
 RELAY_LISTEN_ADDR="$(env_value BR_RELAY_LISTEN)"
 [ -n "$RELAY_LISTEN_ADDR" ] || RELAY_LISTEN_ADDR="127.0.0.1:${RELAY_PORT}"
@@ -251,45 +251,34 @@ fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n");
 ' "$CONSOLE_CONF" "http://${RELAY_LISTEN_ADDR}" "$AGENT_TOKEN" "$API_TOKEN" \
     "$ADMIN_USER" "$ADMIN_PASSWORD" "$CONSOLE_PORT"
 
-  say "已生成 br-relay.conf 与 console/config.json（令牌随机）"
+  say "已生成 BOOMRouter-relay.conf 与 console/config.json（令牌随机）"
 fi
 chmod 600 "$RELAY_CONF" "$CONSOLE_CONF"
 
 # ---------- 4. 预检 ----------
-if [ -f "$DEST/br-console/scripts/preflight.js" ]; then
-  "$NODE" "$DEST/br-console/scripts/preflight.js" || die "预检未通过（上面已列出具体原因）"
+if [ -f "$DEST/BOOMRouter-console/scripts/preflight.js" ]; then
+  "$NODE" "$DEST/BOOMRouter-console/scripts/preflight.js" || die "预检未通过（上面已列出具体原因）"
 fi
 
 # ---------- 5. systemd ----------
 CONSOLE_ENTRY="scripts/start.js"
-if [ ! -f "$DEST/br-console/$CONSOLE_ENTRY" ]; then CONSOLE_ENTRY="server.js"; fi
+if [ ! -f "$DEST/BOOMRouter-console/$CONSOLE_ENTRY" ]; then CONSOLE_ENTRY="server.js"; fi
 
 if [ "$USE_SYSTEMD" -eq 1 ]; then
-  cat >/etc/systemd/system/br-relay.service <<EOF
+  # 只装一个 systemd 单元：控制台进程负责托管 BOOMRouter-relay 子进程
+  # （宝塔里也只需建一个 Node 项目）。relay 的独立单元仅供手动使用，不启用，
+  # 避免两个进程抢同一端口。
+  cat >/etc/systemd/system/BOOMRouter-console.service <<EOF
 [Unit]
-Description=BoomingRouter Relay Server (node pool control + tunnel)
+Description=BOOMRouter 云端服务（Web 控制台 + 托管 BOOMRouter-relay）
 After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=$DEST/br-relay
-ExecStart=$DEST/br-relay/br-relay --config $RELAY_CONF
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-  cat >/etc/systemd/system/br-console.service <<EOF
-[Unit]
-Description=BoomingRouter Pool Web Console
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=$DEST/br-console
-ExecStart=$NODE $DEST/br-console/$CONSOLE_ENTRY
+WorkingDirectory=$DEST/BOOMRouter-console
+ExecStart=$NODE $DEST/BOOMRouter-console/$CONSOLE_ENTRY
+Environment=BOOM_ROUTER_RELAY_BIN=$DEST/BOOMRouter-relay/BOOMRouter-relay
+Environment=BOOM_ROUTER_RELAY_CONFIG=$RELAY_CONF
 Restart=on-failure
 RestartSec=3
 
@@ -298,19 +287,19 @@ WantedBy=multi-user.target
 EOF
 
   systemctl daemon-reload
-  systemctl enable --now br-relay br-console
-  say "已启动 br-relay / br-console"
+  systemctl enable --now BOOMRouter-console
+  say "已启动 BOOMRouter-console（内含托管的 BOOMRouter-relay 子进程）"
 
   if command -v curl >/dev/null 2>&1; then
-    wait_http "http://127.0.0.1:${RELAY_CONTROL_PORT}/health" 200 "br-relay 控制面" br-relay || true
-    wait_http "http://127.0.0.1:${CONSOLE_PORT}/" 200 "Web 控制台" br-console || true
+    wait_http "http://127.0.0.1:${RELAY_CONTROL_PORT}/health" 200 "BOOMRouter-relay 控制面" BOOMRouter-console || true
+    wait_http "http://127.0.0.1:${CONSOLE_PORT}/" 200 "Web 控制台" BOOMRouter-console || true
   else
     say "未安装 curl，跳过健康检查（可手动 curl http://127.0.0.1:${RELAY_CONTROL_PORT}/health）"
   fi
 else
-  say "--no-systemd：未安装/启动服务。手动启动："
-  say "  $DEST/br-relay/br-relay --config $RELAY_CONF"
-  say "  (cd $DEST/br-console && $NODE $CONSOLE_ENTRY)"
+  say "--no-systemd：未安装/启动服务。手动启动（一个进程拉起全部服务）："
+  say "  (cd $DEST/BOOMRouter-console && BOOM_ROUTER_RELAY_BIN=$DEST/BOOMRouter-relay/BOOMRouter-relay \\"
+  say "     BOOM_ROUTER_RELAY_CONFIG=$RELAY_CONF $NODE $CONSOLE_ENTRY)"
 fi
 
 # ---------- 6. 交付信息 ----------
@@ -326,7 +315,7 @@ fi
 echo
 echo "管理员账号    : ${ADMIN_USER}"
 if [ "$REUSE" -eq 1 ]; then
-  echo "管理员密码    : 沿用现有（忘记可在控制台改密，或 journalctl -u br-console 查首次启动日志）"
+  echo "管理员密码    : 沿用现有（忘记可在控制台改密，或 journalctl -u BOOMRouter-console 查首次启动日志）"
 elif [ -n "$ADMIN_PASSWORD" ]; then
   echo "管理员密码    : ${ADMIN_PASSWORD}"
 fi
@@ -343,10 +332,10 @@ echo "  2) 站点设置 → SSL → Let's Encrypt 一键申请，并打开「强
 echo "  3) 安全 → 系统防火墙 放行 ${TUNNEL_PORT}/tcp（云厂商安全组也要放行）"
 echo
 echo "配好 SSL 与反代后，把 force_https 改成 true 并重启控制台："
-echo "  sed -i 's/\"force_https\": false/\"force_https\": true/' $CONSOLE_CONF && systemctl restart br-console"
+echo "  sed -i 's/\"force_https\": false/\"force_https\": true/' $CONSOLE_CONF && systemctl restart BOOMRouter-console"
 echo
 echo "日常运维："
-echo "  日志   : journalctl -u br-console -f   /   journalctl -u br-relay -f"
-echo "  备份   : (cd $DEST/br-console && $NODE backup.js --verify)   # 建议加到宝塔计划任务"
-echo "  卸载   : systemctl disable --now br-relay br-console && rm -f /etc/systemd/system/br-{relay,console}.service"
+echo "  日志   : journalctl -u BOOMRouter-console -f   /   journalctl -u BOOMRouter-relay -f"
+echo "  备份   : (cd $DEST/BOOMRouter-console && $NODE backup.js --verify)   # 建议加到宝塔计划任务"
+echo "  卸载   : systemctl disable --now BOOMRouter-relay BOOMRouter-console && rm -f /etc/systemd/system/br-{relay,console}.service"
 echo "=================================================="

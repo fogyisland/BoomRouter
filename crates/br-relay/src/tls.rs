@@ -72,7 +72,7 @@ fn load_or_create_persisted(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok(identity)
 }
 
-/// 生成新的自签证书（ECDSA P-256，CN=br-relay）。
+/// 生成新的自签证书（ECDSA P-256，CN=BOOMRouter-relay）。
 fn generate_identity() -> Result<(Vec<u8>, Vec<u8>)> {
     let key_pair = rcgen::KeyPair::generate()
         .map_err(|error| Error::Internal(format!("generate tls key pair: {error}")))?;
@@ -80,7 +80,7 @@ fn generate_identity() -> Result<(Vec<u8>, Vec<u8>)> {
         .map_err(|error| Error::Internal(format!("tls certificate params: {error}")))?;
     params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, "br-relay");
+        .push(rcgen::DnType::CommonName, "BOOMRouter-relay");
     params.subject_alt_names = vec![
         rcgen::SanType::DnsName("localhost".to_string().try_into().map_err(|_| {
             Error::Internal("tls san dns name".to_string())
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn persisted_identity_survives_restart() {
-        let dir = std::env::temp_dir().join(format!("br-relay-tls-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("BOOMRouter-relay-tls-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("relay.db");

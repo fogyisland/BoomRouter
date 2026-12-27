@@ -1,4 +1,4 @@
-# BoomingRouter 路由器版 · 小米 BE6500（RN02）部署说明
+# BOOMRouter 路由器版 · 小米 BE6500（RN02）部署说明
 
 适用于 **小米 BE6500 标准版（型号 RN02，原厂 MiWiFi 固件，实测 1.0.64）**：
 
@@ -12,7 +12,7 @@
 
 因此路由器端使用 `armv7-unknown-linux-musleabihf` 静态二进制（无 libc 依赖），
 全部文件装在 `/data/boomingrouter/`，用 `/etc/crontabs/root` 每分钟调用
-`ensure.sh` 守护进程；TUN 的网络配置由 `br-daemon` 内部直接走 **rtnetlink**，
+`ensure.sh` 守护进程；TUN 的网络配置由 `BOOMRouter-daemon` 内部直接走 **rtnetlink**，
 不依赖 `ip`/`iproute2`。`ensure.sh` 会同时打开 IPv4 / IPv6 转发，并在 `tun on`
 （`ipv6 on` 时额外用 `ip6tables`，若内核提供）下放行 TUN 接口的 FORWARD 转发。
 
@@ -47,8 +47,8 @@ BE6500 原厂固件默认关闭 SSH，需要借助 Web 管理页的 `set_global_
 ```
 Linux/
   boomingrouter-be6500.tar.gz          # 推荐：脚本 + armv7 二进制 + 管理菜单，一个包
-  be6500/                              # 散件脚本（install.sh / br / ensure.sh / uninstall.sh / README.md / br.conf.sample / br-china-domains.txt）
-  armv7-unknown-linux-musleabihf/      # 散件二进制（br-daemon / br-cli）
+  be6500/                              # 散件脚本（install.sh / br / ensure.sh / uninstall.sh / README.md / BOOMRouter.conf.sample / br-china-domains.txt）
+  armv7-unknown-linux-musleabihf/      # 散件二进制（BOOMRouter-daemon / BOOMRouter-cli）
 ```
 
 推荐用单包：
@@ -70,10 +70,10 @@ sh install.sh
 
 安装脚本会：
 
-1. 把 `br-daemon` / `br-cli` 复制到 `/data/boomingrouter/bin/`；
+1. 把 `BOOMRouter-daemon` / `BOOMRouter-cli` 复制到 `/data/boomingrouter/bin/`；
 2. 安装交互管理菜单 `br` 与「绕过大陆」域名表 `br-china-domains.txt`，
    并尽力软链到 `/usr/bin/br`（重启后失效，持久入口是 `sh /data/boomingrouter/br`）；
-3. 首次安装生成 `/data/boomingrouter/br.conf`（随机 `api_token`、`listen 0.0.0.0:10808`、
+3. 首次安装生成 `/data/boomingrouter/BOOMRouter.conf`（随机 `api_token`、`listen 0.0.0.0:10808`、
    `api 0.0.0.0:9090`、`tun on`）；
 4. 在 `/etc/crontabs/root` 追加 `* * * * * /bin/sh /data/boomingrouter/ensure.sh`；
 5. 立即执行一次 `ensure.sh` 启动守护进程并打印面板地址（含 token）。
@@ -111,20 +111,20 @@ sh /data/boomingrouter/br        # 交互菜单
 
 实现细节：
 
-- 模式状态存放在 `/data/boomingrouter/mode`（br-cli 保存配置时会重写整个文件、
-  丢弃注释，所以模式标记不能写进 br.conf）；
+- 模式状态存放在 `/data/boomingrouter/mode`（BOOMRouter-cli 保存配置时会重写整个文件、
+  丢弃注释，所以模式标记不能写进 BOOMRouter.conf）；
 - 托管规则按内容识别：保留网段固定 9 条 `rule ip:`，绕过大陆模式按域名表逐条
   `rule domain:`；切换模式时只回收这些规则，**你自己添加的自定义规则永远原样保留**；
-- 切换模式后调用 `br-cli reload` 热重载；daemon 未运行时下次启动自动生效。
+- 切换模式后调用 `BOOMRouter-cli reload` 热重载；daemon 未运行时下次启动自动生效。
 
 ## 4. 验证
 
 ```bash
 # 进程与日志
-cat /data/boomingrouter/run/br-daemon.pid
+cat /data/boomingrouter/run/BOOMRouter-daemon.pid
 tail -n 50 /data/boomingrouter/log/daemon.log
 
-# 控制接口（把 <token> 换成 /data/boomingrouter/br.conf 里的 api_token）
+# 控制接口（把 <token> 换成 /data/boomingrouter/BOOMRouter.conf 里的 api_token）
 wget -qO- "http://127.0.0.1:9090/status?token=<token>"
 wget -qO- "http://127.0.0.1:9090/stats?token=<token>"
 
@@ -139,14 +139,14 @@ cat /proc/sys/net/ipv4/ip_forward
 ## 5. 编辑配置与节点
 
 ```bash
-vi /data/boomingrouter/br.conf        # 添加 node vless://... 或 subscription
+vi /data/boomingrouter/BOOMRouter.conf        # 添加 node vless://... 或 subscription
 wget -qO- --post-data='' "http://127.0.0.1:9090/reload?token=<token>"
 ```
 
 修改 `listen` / `api` / `tun` 这类启动期参数后需要重启守护进程：
 
 ```bash
-kill $(cat /data/boomingrouter/run/br-daemon.pid)
+kill $(cat /data/boomingrouter/run/BOOMRouter-daemon.pid)
 sh /data/boomingrouter/ensure.sh
 ```
 

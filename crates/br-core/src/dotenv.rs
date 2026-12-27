@@ -1,15 +1,15 @@
 //! 极简 `.env` 解析与端口覆盖。
 //!
-//! `.env` 与 `br.conf` 同目录（Windows 默认 `%APPDATA%\BoomingRouter\.env`），
+//! `.env` 与 `BOOMRouter.conf` 同目录（Windows 默认 `%APPDATA%\BOOMRouter\.env`），
 //! 作用是把「后端端口」收敛到单一来源：守护进程按它绑定控制接口与代理入站，
 //! 桌面端 / 网页面板按它连接——改一处即可整体换端口。
 //!
 //! 支持的键（大小写不敏感）：
-//! - `BR_API=host:port`      控制接口完整地址，覆盖 `br.conf` 的 `api`
-//! - `BR_API_PORT=port`      只改控制接口端口（host 沿用 `br.conf`）
-//! - `BR_LISTEN=host:port`   代理入站完整地址，覆盖 `br.conf` 的 `listen`
+//! - `BR_API=host:port`      控制接口完整地址，覆盖 `BOOMRouter.conf` 的 `api`
+//! - `BR_API_PORT=port`      只改控制接口端口（host 沿用 `BOOMRouter.conf`）
+//! - `BR_LISTEN=host:port`   代理入站完整地址，覆盖 `BOOMRouter.conf` 的 `listen`
 //! - `BR_LISTEN_PORT=port`   只改代理入站端口
-//! - `BR_API_TOKEN=token`     控制接口令牌，覆盖 `br.conf` 的 `api_token`
+//! - `BR_API_TOKEN=token`     控制接口令牌，覆盖 `BOOMRouter.conf` 的 `api_token`
 //!
 //! 解析规则：`KEY=VALUE`、`#` 注释、可选 `export` 前缀、值可带单/双引号。
 
@@ -54,7 +54,7 @@ pub fn load(path: &Path) -> BTreeMap<String, String> {
     }
 }
 
-/// `.env` 路径：与配置文件同目录同名（`br.conf` → `.env`）。
+/// `.env` 路径：与配置文件同目录同名（`BOOMRouter.conf` → `.env`）。
 pub fn env_path(config_path: &Path) -> PathBuf {
     config_path
         .parent()
@@ -63,7 +63,7 @@ pub fn env_path(config_path: &Path) -> PathBuf {
 }
 
 /// 替换地址里的端口（`127.0.0.1:10808` + `19090` → `127.0.0.1:19090`）。
-/// 供 br-relay 等组件复用（`.env` 里只给端口时沿用原 host）。
+/// 供 BOOMRouter-relay 等组件复用（`.env` 里只给端口时沿用原 host）。
 pub fn replace_port(address: &str, port: &str) -> Option<String> {
     let address = address.trim();
     let (host, _) = address.rsplit_once(':')?;
@@ -73,7 +73,7 @@ pub fn replace_port(address: &str, port: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
-/// `.env` 带来的端口类覆盖项（同时记住 `br.conf` 的原值，便于保存配置时还原）。
+/// `.env` 带来的端口类覆盖项（同时记住 `BOOMRouter.conf` 的原值，便于保存配置时还原）。
 #[derive(Debug, Clone, Default)]
 pub struct EnvOverrides {
     /// 覆盖后的控制接口地址。
@@ -82,16 +82,16 @@ pub struct EnvOverrides {
     pub listen: Option<String>,
     /// 覆盖后的控制接口令牌。
     pub api_token: Option<String>,
-    /// `br.conf` 里的原始控制接口地址。
+    /// `BOOMRouter.conf` 里的原始控制接口地址。
     pub base_api: String,
-    /// `br.conf` 里的原始代理入站地址。
+    /// `BOOMRouter.conf` 里的原始代理入站地址。
     pub base_listen: String,
-    /// `br.conf` 里的原始控制接口令牌。
+    /// `BOOMRouter.conf` 里的原始控制接口令牌。
     pub base_api_token: Option<String>,
 }
 
 impl EnvOverrides {
-    /// 根据 `.env` 内容与 `br.conf` 原始配置计算覆盖项。
+    /// 根据 `.env` 内容与 `BOOMRouter.conf` 原始配置计算覆盖项。
     ///
     /// 完整地址（`BR_API` / `BR_LISTEN`）优先于只给端口（`BR_API_PORT` / `BR_LISTEN_PORT`）。
     pub fn from_env(env: &BTreeMap<String, String>, base: &Config) -> Self {
@@ -147,7 +147,7 @@ impl EnvOverrides {
         }
     }
 
-    /// 保存配置前还原 `br.conf` 的原值：端口以 `.env` 为准，不该被回写进配置文件。
+    /// 保存配置前还原 `BOOMRouter.conf` 的原值：端口以 `.env` 为准，不该被回写进配置文件。
     pub fn restore(&self, config: &mut Config) {
         config.api = self.base_api.clone();
         config.listen = self.base_listen.clone();
@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn env_path_is_sibling_of_config() {
-        let path = env_path(Path::new("C:/Users/x/AppData/Roaming/BoomingRouter/br.conf"));
-        assert!(path.ends_with("BoomingRouter/.env") || path.ends_with("BoomingRouter\\.env"));
+        let path = env_path(Path::new("C:/Users/x/AppData/Roaming/BOOMRouter/BOOMRouter.conf"));
+        assert!(path.ends_with("BOOMRouter/.env") || path.ends_with("BOOMRouter\\.env"));
     }
 }

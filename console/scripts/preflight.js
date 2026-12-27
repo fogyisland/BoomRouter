@@ -77,12 +77,12 @@ function checkConfig() {
     problems.push('config.json 的 relay_url 必须是 http(s) URL，例如 http://127.0.0.1:9090。');
   }
   if (isPlaceholder(config.agent_token)) {
-    problems.push('config.json 的 agent_token 仍是占位值（必须与 br-relay.conf 的 agent_token 一致）。');
+    problems.push('config.json 的 agent_token 仍是占位值（必须与 BOOMRouter-relay.conf 的 agent_token 一致）。');
   }
   if (isPlaceholder(config.api_token)) {
     warnings.push(
-      'config.json 的 api_token 未配置：br-relay 对 /relay/nodes、/relay/tickets 的鉴权将只依赖 console 网关；' +
-        '公网部署建议设置并与 br-relay.conf 保持一致。'
+      'config.json 的 api_token 未配置：BOOMRouter-relay 对 /relay/nodes、/relay/tickets 的鉴权将只依赖 console 网关；' +
+        '公网部署建议设置并与 BOOMRouter-relay.conf 保持一致。'
     );
   }
   if (isPlaceholder(config.admin_password) && isPlaceholder(config.console_password)) {
@@ -134,7 +134,7 @@ try {
   problems.push(`预检自身异常：${error.message}`);
 }
 
-console.log('[preflight] BoomingRouter console 部署预检');
+console.log('[preflight] BOOMRouter console 部署预检');
 console.log(`[preflight] Node v${process.versions.node}，项目目录 ${ROOT}`);
 for (const warning of warnings) console.log(`[preflight] 提示: ${warning}`);
 for (const problem of problems) console.error(`[preflight] 错误: ${problem}`);

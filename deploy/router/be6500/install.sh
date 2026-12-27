@@ -1,5 +1,5 @@
 #!/bin/sh
-# BoomingRouter · 小米 BE6500（RN02，MiWiFi 原厂固件）安装脚本
+# BOOMRouter · 小米 BE6500（RN02，MiWiFi 原厂固件）安装脚本
 #
 # 用法：SSH 登录路由器（root）后执行
 #   sh install.sh
@@ -7,7 +7,7 @@
 # 设计要点：
 #   * MiWiFi 的 / 是只读 squashfs、/etc 是重启清空的 ramfs，
 #     只有 /data 持久化，因此程序、配置、日志、脚本全部装到 /data/boomingrouter；
-#   * 不依赖 opkg / iproute2 / ip 命令：网络配置由 br-daemon 内部
+#   * 不依赖 opkg / iproute2 / ip 命令：网络配置由 BOOMRouter-daemon 内部
 #     rtnetlink 完成，TUN 设备节点缺失时尝试 mknod 创建；
 #   * 通过 /etc/crontabs/root 每分钟调用 ensure.sh 拉起并守护进程
 #     （MiWiFi 上 /etc/crontabs 是持久绑定挂载，重启后定时任务仍存在）。
@@ -18,7 +18,7 @@ BASE=/data/boomingrouter
 BIN_DIR="$BASE/bin"
 LOG_DIR="$BASE/log"
 RUN_DIR="$BASE/run"
-CONF="$BASE/br.conf"
+CONF="$BASE/BOOMRouter.conf"
 CRON_FILE=/etc/crontabs/root
 CRON_LINE="* * * * * /bin/sh $BASE/ensure.sh"
 
@@ -46,14 +46,14 @@ if [ -z "$SRC_DIR" ]; then
     "$SCRIPT_DIR/../bin" \
     "$SCRIPT_DIR/.."
   do
-    if [ -f "$candidate/br-daemon" ] && [ -f "$candidate/br-cli" ]; then
+    if [ -f "$candidate/BOOMRouter-daemon" ] && [ -f "$candidate/BOOMRouter-cli" ]; then
       SRC_DIR="$candidate"
       break
     fi
   done
 fi
-if [ -z "$SRC_DIR" ] || [ ! -f "$SRC_DIR/br-daemon" ] || [ ! -f "$SRC_DIR/br-cli" ]; then
-  echo "[install] 找不到 armv7 产物（br-daemon / br-cli）" >&2
+if [ -z "$SRC_DIR" ] || [ ! -f "$SRC_DIR/BOOMRouter-daemon" ] || [ ! -f "$SRC_DIR/BOOMRouter-cli" ]; then
+  echo "[install] 找不到 armv7 产物（BOOMRouter-daemon / BOOMRouter-cli）" >&2
   echo "[install] 请使用 boomingrouter-be6500.tar.gz 解压后运行其中的 install.sh，" >&2
   echo "[install] 或通过 BR_SRC_DIR 指定 armv7-unknown-linux-musleabihf 目录" >&2
   exit 1
@@ -67,8 +67,8 @@ esac
 
 # ---------- 2. 停止旧进程 ----------
 stop_old() {
-  if [ -f "$RUN_DIR/br-daemon.pid" ]; then
-    old_pid=$(cat "$RUN_DIR/br-daemon.pid" 2>/dev/null || true)
+  if [ -f "$RUN_DIR/BOOMRouter-daemon.pid" ]; then
+    old_pid=$(cat "$RUN_DIR/BOOMRouter-daemon.pid" 2>/dev/null || true)
     if [ -n "${old_pid:-}" ] && [ -d "/proc/$old_pid" ]; then
       kill "$old_pid" 2>/dev/null || true
     fi
@@ -76,7 +76,7 @@ stop_old() {
   for dir in /proc/[0-9]*; do
     pid=${dir#/proc/}
     [ -r "$dir/cmdline" ] || continue
-    if tr '\0' ' ' < "$dir/cmdline" 2>/dev/null | grep -Fq "$BIN_DIR/br-daemon"; then
+    if tr '\0' ' ' < "$dir/cmdline" 2>/dev/null | grep -Fq "$BIN_DIR/BOOMRouter-daemon"; then
       kill "$pid" 2>/dev/null || true
     fi
   done
@@ -88,11 +88,11 @@ mkdir -p "$BIN_DIR" "$LOG_DIR" "$RUN_DIR"
 stop_old
 
 # ---------- 3. 复制二进制（先写临时文件再原子替换，避免 Text file busy） ----------
-cp -f "$SRC_DIR/br-daemon" "$BIN_DIR/br-daemon.new"
-cp -f "$SRC_DIR/br-cli" "$BIN_DIR/br-cli.new"
-chmod 755 "$BIN_DIR/br-daemon.new" "$BIN_DIR/br-cli.new"
-mv -f "$BIN_DIR/br-daemon.new" "$BIN_DIR/br-daemon"
-mv -f "$BIN_DIR/br-cli.new" "$BIN_DIR/br-cli"
+cp -f "$SRC_DIR/BOOMRouter-daemon" "$BIN_DIR/BOOMRouter-daemon.new"
+cp -f "$SRC_DIR/BOOMRouter-cli" "$BIN_DIR/BOOMRouter-cli.new"
+chmod 755 "$BIN_DIR/BOOMRouter-daemon.new" "$BIN_DIR/BOOMRouter-cli.new"
+mv -f "$BIN_DIR/BOOMRouter-daemon.new" "$BIN_DIR/BOOMRouter-daemon"
+mv -f "$BIN_DIR/BOOMRouter-cli.new" "$BIN_DIR/BOOMRouter-cli"
 
 for name in ensure.sh uninstall.sh br; do
   if [ -f "$SCRIPT_DIR/$name" ]; then
@@ -111,8 +111,8 @@ if [ ! -f "$BASE/ensure.sh" ]; then
   echo "[install] 缺少 ensure.sh，请从部署包中完整复制脚本后重试" >&2
   exit 1
 fi
-if [ -f "$SCRIPT_DIR/br.conf.sample" ]; then
-  cp -f "$SCRIPT_DIR/br.conf.sample" "$BASE/br.conf.sample"
+if [ -f "$SCRIPT_DIR/BOOMRouter.conf.sample" ]; then
+  cp -f "$SCRIPT_DIR/BOOMRouter.conf.sample" "$BASE/BOOMRouter.conf.sample"
 fi
 
 # ---------- 4. 生成默认配置 ----------
@@ -122,7 +122,7 @@ if [ ! -f "$CONF" ]; then
     token="br$(date +%s)$$"
   fi
   cat > "$CONF" <<EOF
-# BoomingRouter 路由器配置（由安装脚本生成）
+# BOOMRouter 路由器配置（由安装脚本生成）
 # 监听所有接口，供局域网设备作为 SOCKS5 / HTTP 代理使用
 listen 0.0.0.0:10808
 # 控制接口与 Web 面板，使用 api_token 保护
@@ -184,8 +184,8 @@ fi
 sh "$BASE/ensure.sh"
 sleep 2
 
-if [ -f "$RUN_DIR/br-daemon.pid" ]; then
-  pid=$(cat "$RUN_DIR/br-daemon.pid" 2>/dev/null || true)
+if [ -f "$RUN_DIR/BOOMRouter-daemon.pid" ]; then
+  pid=$(cat "$RUN_DIR/BOOMRouter-daemon.pid" 2>/dev/null || true)
   if [ -n "${pid:-}" ] && [ -d "/proc/$pid" ]; then
     echo "[install] 守护进程已启动（pid $pid）"
   else

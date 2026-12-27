@@ -1,4 +1,4 @@
-namespace BoomingRouter.Desktop.Services;
+namespace BOOMRouter.Desktop.Services;
 
 /// <summary>`GET /status` 的响应。</summary>
 public sealed class StatusInfo

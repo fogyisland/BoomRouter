@@ -2,7 +2,7 @@
 //!
 //! 链接形态：`wireguard://<私钥>@<host>:<port>?address=10.0.0.2/32&public_key=..&allowed_ips=0.0.0.0/0#<名称>`
 //!
-//! 说明：BoomingRouter 的 WireGuard 节点依赖**系统 WireGuard 接口**
+//! 说明：BOOMRouter 的 WireGuard 节点依赖**系统 WireGuard 接口**
 //! （Linux 的 `wg` / `wg-quick`，Windows 的 WireGuard for Windows）：
 //! 内核负责隧道加解密与路由，本实现只负责配置接口并把代理流量送进隧道。
 

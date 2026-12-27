@@ -4,7 +4,7 @@ using System.Windows;
 using Drawing = System.Drawing;
 using WinForms = System.Windows.Forms;
 
-namespace BoomingRouter.Desktop;
+namespace BOOMRouter.Desktop;
 
 /// <summary>托盘图标、窗口关闭拦截与退出流程。</summary>
 public partial class MainWindow
@@ -23,7 +23,7 @@ public partial class MainWindow
             _tray = new WinForms.NotifyIcon
             {
                 Icon = Drawing.SystemIcons.Application,
-                Text = "BoomingRouter（已停止）",
+                Text = "BOOMRouter（已停止）",
                 ContextMenuStrip = menu,
                 Visible = true,
             };
@@ -62,14 +62,14 @@ public partial class MainWindow
         if (_tray is null)
         {
             // 托盘确实不可用：最小化到任务栏而不是直接退出（点 X 不该让代理消失）。
-            // 退出请用窗口内的「退出 BoomingRouter」按钮。
+            // 退出请用窗口内的「退出 BOOMRouter」按钮。
             e.Cancel = true;
             if (!_trayFallbackNotified)
             {
                 _trayFallbackNotified = true;
                 System.Windows.MessageBox.Show(this,
-                    $"系统托盘不可用（{_trayError}），窗口已最小化到任务栏。\n\n代理仍在后台运行；需要退出请还原窗口后点击「退出 BoomingRouter」。",
-                    "BoomingRouter", MessageBoxButton.OK, MessageBoxImage.Information);
+                    $"系统托盘不可用（{_trayError}），窗口已最小化到任务栏。\n\n代理仍在后台运行；需要退出请还原窗口后点击「退出 BOOMRouter」。",
+                    "BOOMRouter", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             WindowState = WindowState.Minimized;
             return;
@@ -80,7 +80,7 @@ public partial class MainWindow
         if (!_balloonShown)
         {
             _balloonShown = true;
-            _tray.ShowBalloonTip(1500, "BoomingRouter", "已最小化到托盘，代理继续在后台运行。", WinForms.ToolTipIcon.Info);
+            _tray.ShowBalloonTip(1500, "BOOMRouter", "已最小化到托盘，代理继续在后台运行。", WinForms.ToolTipIcon.Info);
         }
     }
 

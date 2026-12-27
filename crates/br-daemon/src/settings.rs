@@ -112,7 +112,7 @@ pub fn set_field(state: &AppState, key: &str, value: &str) -> Result<SetOutcome>
         if value.is_empty() {
             return Err(Error::config(format!("{key} must not be empty")));
         }
-        // 端口由 `.env` 管理时，改 br.conf 不生效，直接提示去改 `.env`。
+        // 端口由 `.env` 管理时，改 BOOMRouter.conf 不生效，直接提示去改 `.env`。
         let env = state.env_overrides();
         if (key == "api" && env.api.is_some()) || (key == "listen" && env.listen.is_some()) {
             return Err(Error::config(format!(

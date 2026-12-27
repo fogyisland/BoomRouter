@@ -11,7 +11,7 @@ use windows::Win32::System::Registry::{
 use super::AutostartState;
 
 const SUB_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const VALUE_NAME: &str = "BoomingRouter";
+const VALUE_NAME: &str = "BOOMRouter";
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()

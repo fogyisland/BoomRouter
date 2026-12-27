@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn theme_mode_persists_round_trip() {
-        let path = std::env::temp_dir().join("br-desktop-theme-test.json");
+        let path = std::env::temp_dir().join("BOOMRouter-desktop-theme-test.json");
         let _ = std::fs::remove_file(&path);
         // 文件不存在 → 报错而非默认值（调用方决定回退）。
         assert!(load_mode(&path).is_err());

@@ -385,7 +385,7 @@ async fn send_once(
     };
 
     let mut head = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BoomingRouter/0.1\r\nAccept: */*\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BOOMRouter/0.1\r\nAccept: */*\r\nConnection: close\r\nContent-Length: {}\r\n",
         options.method,
         url.path,
         url.host_header(),

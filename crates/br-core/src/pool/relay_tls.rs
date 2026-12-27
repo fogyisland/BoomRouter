@@ -94,7 +94,7 @@ pub async fn connect(address: &str, fingerprint: Option<&str>) -> Result<TunnelS
     let config = pinned_client_config(fingerprint.trim())?;
     let connector = TlsConnector::from(config);
     // 服务端是自签证书，证书合法性由指纹 pin 保证；SNI 仅满足握手格式要求。
-    let server_name = ServerName::try_from("br-relay".to_string())
+    let server_name = ServerName::try_from("BOOMRouter-relay".to_string())
         .map_err(|error| Error::protocol(format!("invalid tls server name: {error}")))?;
     let tls = connector
         .connect(server_name, stream)
@@ -206,7 +206,7 @@ mod tests {
         let result = verifier.verify_server_cert(
             &cert,
             &[],
-            &ServerName::try_from("br-relay".to_string()).unwrap(),
+            &ServerName::try_from("BOOMRouter-relay".to_string()).unwrap(),
             &[],
             rustls_pki_types::UnixTime::now(),
         );
@@ -223,7 +223,7 @@ mod tests {
         let result = verifier.verify_server_cert(
             &cert,
             &[],
-            &ServerName::try_from("br-relay".to_string()).unwrap(),
+            &ServerName::try_from("BOOMRouter-relay".to_string()).unwrap(),
             &[],
             rustls_pki_types::UnixTime::now(),
         );

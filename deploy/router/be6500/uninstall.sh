@@ -1,10 +1,10 @@
 #!/bin/sh
-# BoomingRouter · 小米 BE6500 卸载脚本
+# BOOMRouter · 小米 BE6500 卸载脚本
 # 停止进程、移除定时任务并删除 /data/boomingrouter。
 set -eu
 
 BASE=/data/boomingrouter
-BIN="$BASE/bin/br-daemon"
+BIN="$BASE/bin/BOOMRouter-daemon"
 CRON_FILE=/etc/crontabs/root
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -13,8 +13,8 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # 1) 先发 SIGTERM，让守护进程回滚策略路由；超时再强杀
-if [ -f "$BASE/run/br-daemon.pid" ]; then
-  pid=$(cat "$BASE/run/br-daemon.pid" 2>/dev/null || true)
+if [ -f "$BASE/run/BOOMRouter-daemon.pid" ]; then
+  pid=$(cat "$BASE/run/BOOMRouter-daemon.pid" 2>/dev/null || true)
   if [ -n "${pid:-}" ] && [ -d "/proc/$pid" ]; then
     kill "$pid" 2>/dev/null || true
   fi
@@ -30,11 +30,11 @@ done
 
 # 2) 清理防火墙放行规则与 cron 守护行
 if command -v iptables >/dev/null 2>&1; then
-  while iptables -C FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null; do
-    iptables -D FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null || break
+  while iptables -C FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null; do
+    iptables -D FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null || break
   done
-  while iptables -C FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null; do
-    iptables -D FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null || break
+  while iptables -C FORWARD -o BOOMRouter -j ACCEPT 2>/dev/null; do
+    iptables -D FORWARD -o BOOMRouter -j ACCEPT 2>/dev/null || break
   done
 fi
 if [ -f "$CRON_FILE" ]; then

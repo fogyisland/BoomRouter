@@ -66,6 +66,38 @@
 
 ## 最近完成的轮次
 
+### 2026-12-27 · 全面改名轮：所有程序名 → BOOMRouter（已完成，提交待补，Up/ 已同步）
+
+- 用户要求「将当前的所有程序名称修改为 BOOMRouter」。范围（**用户可见的程序名 / 文件名 / 品牌**）：
+  | 原 | 新 |
+  | --- | --- |
+  | `br-daemon(.exe)` | `BOOMRouter-daemon(.exe)` |
+  | `br-cli(.exe)` | `BOOMRouter-cli(.exe)` |
+  | `br-desktop(.exe)` | `BOOMRouter-desktop(.exe)` |
+  | `br-relay(.exe)` | `BOOMRouter-relay(.exe)` |
+  | `BoomingRouter.exe`（WPF） | `BOOMRouter.exe` |
+  | `BoomingRouter.apk` | `BOOMRouter.apk` |
+  | `BoomingRouter-Windows.zip` | `BOOMRouter-Windows.zip` |
+  | `br.conf` / `br.db` | `BOOMRouter.conf` / `BOOMRouter.db` |
+  | `br-relay.conf(.sample)` | `BOOMRouter-relay.conf(.sample)` |
+  | `br-relay.service` / `br-console.service` | `BOOMRouter-relay.service` / `BOOMRouter-console.service` |
+  | `/opt/br-relay` / `/opt/br-console` / `/var/lib/br-relay` | `/opt/BOOMRouter-relay` / `/opt/BOOMRouter-console` / `/var/lib/BOOMRouter-relay` |
+  | 品牌文案 "BoomingRouter" | "BOOMRouter"（控制台页面标题/邮件/通知、WPF 窗口、Android app_name、文档） |
+- **刻意不改**：内部 crate 名（`br-core` / `br_daemon` / `br_relay` / `br_android`）、cargo 包名（`br-daemon` 等，
+  改名会牵连 `path = "../br-*"` 依赖键与 300+ 处 `use br_core::`）、Java 包 `com.boomingrouter.*`、
+  JNI 库 `libbr_android.so`、仓库目录名 `E:\ToolDevelop\BoomingRouter`（用户实际路径）。
+  → 实现方式：只改 `[[bin]] name`（Cargo 允许大写 bin 名），lib 目标名保持 `br_*`。
+- **改名后的兼容（关键）**：`br.conf` 改名会让老用户「节点全没了」（节点写在配置里）→
+  新增 `br_core::config::Config::migrate_legacy_files()`，在**守护进程启动**、**桌面端定位配置**、
+  **WPF EnsureConfig**、**Android ensureExists** 四处自动把 `br.conf`/`br.db` 改名到新名（目标已存在则不动）。
+- 改名副作用修正：
+  - 脚本/文档里的**仓库绝对路径**被一并改名 → 还原（`/mnt/e/ToolDevelop/BoomingRouter`）；
+  - `crates/br-*` 目录路径引用（`gen_desktop_icon.py` 等）被误改 → 还原；
+  - `br-console` 目录 / systemd 单元名未纳入映射 → 统一 `BOOMRouter-console`；
+  - cargo `[package] name` 被误改（会让依赖键对不上）→ 还原为 `br-*`，只留 `[[bin]]` 新名。
+- 坑：改名脚本**非幂等**（二次运行会重复应用）；往测试模块插入新测试时锚点要连 `#[test]` 一起取，
+  否则属性错位（`duplicate_macro_attributes` + 原测试变 dead_code）。
+
 ### 2026-12-27 · 端口 .env 轮 + 评估绕过代理（已完成，提交 `06b8a18`，Up/ 已同步）
 
 - `Up/` 更新时间：**2026/12/27 16:33:20，52 文件 / 141.6 MB**（新增 `Windows\br.env.sample`）。
@@ -325,7 +357,7 @@
      管理员停用用户立即清会话；last_seen ≥60s 节流写库。补上了缺失的改密码 UI（账号与安全双卡）。
   4. **备份脚本**：`console/backup.js`（`VACUUM INTO` 在线快照 + config.json 留档 + `--keep` 保留策略，
      快照与 config 各自保留 N 份）；`npm run backup`；文档含 crontab/schtasks 示例。
-- 测试：`D:\Temp\opencode\br-console-smoke\` 下 smoke.js（40 断言全过：登录/邀请注册/申请/审批/
+- 测试：`D:\Temp\opencode\BOOMRouter-console-smoke\` 下 smoke.js（40 断言全过：登录/邀请注册/申请/审批/
   轮换/网关鉴权 401 vs 502/会话增删/通知读写/广播/改密码/过期拒绝+延期恢复）、migrate-test.js
   （旧库迁移）、ui-smoke.py（Playwright 全流程 + 截图，铃铛/有效期列/会话卡均验证）。
 - 坑：PowerShell `node -e` 内联双引号转义会破坏命令（写 .js 文件再跑）；`with_server.py` 可托管

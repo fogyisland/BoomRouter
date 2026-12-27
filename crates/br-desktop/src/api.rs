@@ -1,6 +1,6 @@
 //! daemon 控制接口客户端与 UI 快照结构。
 //!
-//! 地址来自 `br.conf` 的 `api` 指令（与 WPF 客户端一致，绝不硬编码端口）；
+//! 地址来自 `BOOMRouter.conf` 的 `api` 指令（与 WPF 客户端一致，绝不硬编码端口）；
 //! HTTP 用 br-core 的零依赖客户端（支持明文与自研 TLS，回环地址走明文）。
 
 use std::time::Duration;

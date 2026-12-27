@@ -1,29 +1,29 @@
 #!/bin/sh
-# BoomingRouter 路由器版管理菜单（ShellCrash 风格交互）
+# BOOMRouter 路由器版管理菜单（ShellCrash 风格交互）
 #
 # 用法（SSH 登录小米 BE6500 后）：
 #   sh /data/boomingrouter/br          # 打开交互菜单
 #   /data/boomingrouter/br start       # 子命令：start|stop|restart|status
 #
 # 依赖：busybox sh + awk + sed + grep + tail；不需要 opkg / iproute2。
-# 节点增删、订阅更新等配置写入仍由 br-cli 完成；本菜单负责：
+# 节点增删、订阅更新等配置写入仍由 BOOMRouter-cli 完成；本菜单负责：
 #   * 交互式状态 / 启停 / 节点切换 / 测速
 #   * 代理模式切换（全局 / 绕过大陆 / 白名单 / 仅直连）
 #   * 托管规则的写入与回收（用户自定义规则永远原样保留）
 #
-# 模式机制说明：br-cli 保存配置时会重写整个文件、丢弃注释，
-# 因此模式标记不放在 br.conf 里，而是存到 /data/boomingrouter/mode；
+# 模式机制说明：BOOMRouter-cli 保存配置时会重写整个文件、丢弃注释，
+# 因此模式标记不放在 BOOMRouter.conf 里，而是存到 /data/boomingrouter/mode；
 # 托管规则按内容识别（保留网段 + 中国域名表），切模式时精准回收。
 
 # 部署根目录；测试时可用 BR_BASE 覆盖，路由器上保持默认值
 BASE=${BR_BASE:-/data/boomingrouter}
 BIN_DIR="$BASE/bin"
-DAEMON="$BIN_DIR/br-daemon"
-CLI="$BIN_DIR/br-cli"
-CONF="$BASE/br.conf"
+DAEMON="$BIN_DIR/BOOMRouter-daemon"
+CLI="$BIN_DIR/BOOMRouter-cli"
+CONF="$BASE/BOOMRouter.conf"
 CHINA_LIST="$BASE/br-china-domains.txt"
 ENSURE="$BASE/ensure.sh"
-PIDFILE="$BASE/run/br-daemon.pid"
+PIDFILE="$BASE/run/BOOMRouter-daemon.pid"
 LOG="$BASE/log/daemon.log"
 MODE_FILE="$BASE/mode"
 TMP_DIR="$BASE/run"
@@ -122,19 +122,19 @@ do_stop() {
     kill -9 "$pid" 2>/dev/null || true
   fi
   if command -v iptables >/dev/null 2>&1; then
-    while iptables -C FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null; do
-      iptables -D FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null || break
+    while iptables -C FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null; do
+      iptables -D FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null || break
     done
-    while iptables -C FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null; do
-      iptables -D FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null || break
+    while iptables -C FORWARD -o BOOMRouter -j ACCEPT 2>/dev/null; do
+      iptables -D FORWARD -o BOOMRouter -j ACCEPT 2>/dev/null || break
     done
   fi
   if command -v ip6tables >/dev/null 2>&1; then
-    while ip6tables -C FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null; do
-      ip6tables -D FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null || break
+    while ip6tables -C FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null; do
+      ip6tables -D FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null || break
     done
-    while ip6tables -C FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null; do
-      ip6tables -D FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null || break
+    while ip6tables -C FORWARD -o BOOMRouter -j ACCEPT 2>/dev/null; do
+      ip6tables -D FORWARD -o BOOMRouter -j ACCEPT 2>/dev/null || break
     done
   fi
   echo "[br] 已停止"
@@ -224,7 +224,7 @@ emit_managed_rules() {
   fi
 }
 
-# 重写 br.conf：回收旧的托管规则（按内容识别）、替换 default 行
+# 重写 BOOMRouter.conf：回收旧的托管规则（按内容识别）、替换 default 行
 # $1 = default 动作（proxy|direct），$2 = 托管规则临时文件
 rewrite_config() {
   action=$1
@@ -368,7 +368,7 @@ do_uninstall() {
 print_menu() {
   running=$(is_running && echo "运行中" || echo "已停止")
   echo ""
-  echo "======== BoomingRouter 路由器版 ========"
+  echo "======== BOOMRouter 路由器版 ========"
   echo "服务：$running    模式：$(current_mode)"
   echo "----------------------------------------"
   echo " 1. 运行状态与流量"

@@ -1,6 +1,6 @@
-# BoomingRouter 节点池云端 API 契约（v1）
+# BOOMRouter 节点池云端 API 契约（v1）
 
-本文档定义 BoomingRouter agent 在连接 WiFi 时注册为「跳板节点」所需的云端接口。
+本文档定义 BOOMRouter agent 在连接 WiFi 时注册为「跳板节点」所需的云端接口。
 客户端实现位于 `crates/br-core/src/pool/`（`api.rs` 请求/响应与错误分类，`agent.rs` 注册/心跳状态机）。
 
 > **风险提示（必须向用户展示）**：跳板节点由普通用户设备（WiFi 出口）提供，出口不可信、稳定性不可靠，

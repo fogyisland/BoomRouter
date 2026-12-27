@@ -27,8 +27,8 @@ const BLOCK_PROXY: &str = "PROXY 127.0.0.1:9";
 /// - `proxy`：代理监听地址（如 `127.0.0.1:10810`）。
 pub fn generate(rules: &[Rule], bypass: &[String], default_action: Action, proxy: &str) -> String {
     let mut script = String::with_capacity(2048);
-    script.push_str("// BoomingRouter PAC script (auto-generated, do not edit)\n");
-    script.push_str("// Rules come from br.conf 'rule' directives; 'bypass' entries always go DIRECT. port:/process:/IPv6 CIDR rules are skipped (PAC limitations).\n");
+    script.push_str("// BOOMRouter PAC script (auto-generated, do not edit)\n");
+    script.push_str("// Rules come from BOOMRouter.conf 'rule' directives; 'bypass' entries always go DIRECT. port:/process:/IPv6 CIDR rules are skipped (PAC limitations).\n");
     script.push_str("function FindProxyForURL(url, host) {\n");
     script.push_str("  host = String(host).toLowerCase();\n");
     // 本地地址一律直连（回环 + 私网）：浏览器访问本机控制接口（127.0.0.1:19091）的请求
@@ -223,8 +223,8 @@ mod tests {
     fn default_action_maps_all_kinds() {
         assert_eq!(
             generate(&[], &[], Action::Direct, "127.0.0.1:10810"),
-            "// BoomingRouter PAC script (auto-generated, do not edit)\n\
-             // Rules come from br.conf 'rule' directives; 'bypass' entries always go DIRECT. port:/process:/IPv6 CIDR rules are skipped (PAC limitations).\n\
+            "// BOOMRouter PAC script (auto-generated, do not edit)\n\
+             // Rules come from BOOMRouter.conf 'rule' directives; 'bypass' entries always go DIRECT. port:/process:/IPv6 CIDR rules are skipped (PAC limitations).\n\
              function FindProxyForURL(url, host) {\n  host = String(host).toLowerCase();\n  \
              if (isPlainHostName(host) || host === \"localhost\" || host === \"::1\") return DIRECT;\n  \
              if (isInNet(dnsResolve(host), \"127.0.0.0\", \"255.0.0.0\")) return DIRECT;\n  \

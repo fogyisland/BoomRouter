@@ -574,7 +574,7 @@ mod tests {
 
     #[test]
     fn update_policy_applies_and_persists() {
-        let dir = std::env::temp_dir().join(format!("br-relay-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("BOOMRouter-relay-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("relay.db");
@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn traffic_accumulates_and_survives_deregistration() {
         let db_path = std::env::temp_dir().join(format!(
-            "br-relay-traffic-test-{}",
+            "BOOMRouter-relay-traffic-test-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&db_path);

@@ -1,7 +1,7 @@
 //! TUN 透明代理的协议层：IP 包解析、TCP 状态机与 UDP 流。
 //!
 //! 这一层不依赖具体的 TUN 设备实现，方便用单元测试覆盖；
-//! 设备与代理接入在 `br-daemon` 侧完成。IPv4 / IPv6 双栈。
+//! 设备与代理接入在 `BOOMRouter-daemon` 侧完成。IPv4 / IPv6 双栈。
 
 pub mod packet;
 pub mod tcp;

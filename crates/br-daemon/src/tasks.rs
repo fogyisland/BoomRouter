@@ -60,7 +60,7 @@ pub fn flush_logs_once(state: &AppState, hub: &log::Hub) -> usize {
             Ok(count) => written += count,
             Err(error) => {
                 // 直接写 stderr，避免日志写入失败又触发日志捕获形成循环
-                eprintln!("br-daemon: failed to persist {} log record(s): {error}", records.len());
+                eprintln!("BOOMRouter-daemon: failed to persist {} log record(s): {error}", records.len());
                 break;
             }
         }
@@ -92,7 +92,7 @@ pub async fn sample_traffic(state: Arc<AppState>) {
         if delta_up > 0 || delta_down > 0 {
             if let Some(db) = &state.db {
                 if let Err(error) = db.record_traffic(db::now_secs(), delta_up, delta_down) {
-                    eprintln!("br-daemon: failed to record traffic sample: {error}");
+                    eprintln!("BOOMRouter-daemon: failed to record traffic sample: {error}");
                 }
             }
         }
@@ -510,7 +510,7 @@ pub fn flush_logs_to_db(hub: &log::Hub, db: &Db) -> usize {
     match db.insert_logs(&records) {
         Ok(count) => count,
         Err(error) => {
-            eprintln!("br-daemon: failed to persist logs: {error}");
+            eprintln!("BOOMRouter-daemon: failed to persist logs: {error}");
             0
         }
     }

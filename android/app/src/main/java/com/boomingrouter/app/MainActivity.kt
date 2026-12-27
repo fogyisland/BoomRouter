@@ -234,7 +234,7 @@ class MainActivity : Activity() {
             )
         }
         AlertDialog.Builder(this)
-            .setTitle("编辑配置（br.conf）")
+            .setTitle("编辑配置（BOOMRouter.conf）")
             .setView(container)
             .setNegativeButton("取消", null)
             .setPositiveButton("保存") { _, _ ->

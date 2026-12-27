@@ -4,14 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "BoomingRouter 云端节点池中继：控制面 + 反向隧道数据面"
+description = "BOOMRouter 云端节点池中继：控制面 + 反向隧道数据面"
 
 [lib]
 name = "br_relay"
 path = "src/lib.rs"
 
 [[bin]]
-name = "br-relay"
+name = "BOOMRouter-relay"
 path = "src/main.rs"
 
 [dependencies]

@@ -59,7 +59,7 @@ static HTML_ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static CSS_ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static JS_ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-const HELP_TEXT: &str = "BoomingRouter control api\n\
+const HELP_TEXT: &str = "BOOMRouter control api\n\
 GET  /status\n\
 GET  /stats\n\
 GET  /nodes\n\
@@ -1361,7 +1361,7 @@ fn shortcut_response(state: &AppState, wants_text: bool) -> Response {
         Ok(path) => path,
         Err(error) => return win_error_response(error),
     };
-    let link_path = desktop.join("BoomingRouter.lnk");
+    let link_path = desktop.join("BOOMRouter.lnk");
     let exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => return win_error_response(Error::Io(error).context("locate daemon executable")),
@@ -1370,7 +1370,7 @@ fn shortcut_response(state: &AppState, wants_text: bool) -> Response {
         &link_path,
         &exe,
         &format!("--config \"{}\"", state.config_path.display()),
-        "BoomingRouter 代理客户端",
+        "BOOMRouter 代理客户端",
     ) {
         Ok(()) => {
             if wants_text {

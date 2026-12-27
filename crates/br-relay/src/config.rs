@@ -1,6 +1,6 @@
 //! 中继服务配置。
 //!
-//! 配置为行式指令（与 BoomingRouter 其他组件一致）：
+//! 配置为行式指令（与 BOOMRouter 其他组件一致）：
 //!
 //! ```text
 //! listen 0.0.0.0:9090
@@ -8,7 +8,7 @@
 //! agent_token <设备令牌>
 //! api_token <客户端接口令牌>
 //! ticket_key <票据签名密钥>
-//! db /data/br-relay.db
+//! db /data/BOOMRouter-relay.db
 //! heartbeat_timeout 120
 //! max_conns_per_agent 64
 //! ```

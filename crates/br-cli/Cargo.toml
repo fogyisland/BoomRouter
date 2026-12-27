@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "BoomingRouter 命令行工具：配置管理、订阅更新、延迟测速与控制接口查询"
+description = "BOOMRouter 命令行工具：配置管理、订阅更新、延迟测速与控制接口查询"
 
 [[bin]]
-name = "br-cli"
+name = "BOOMRouter-cli"
 path = "src/main.rs"
 
 [dependencies]

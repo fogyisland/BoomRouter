@@ -1,13 +1,13 @@
 #!/bin/sh /etc/rc.common
-# BoomingRouter OpenWrt procd 启动脚本
-# 安装位置：/etc/init.d/br-daemon
+# BOOMRouter OpenWrt procd 启动脚本
+# 安装位置：/etc/init.d/BOOMRouter-daemon
 
 START=95
 STOP=10
 USE_PROCD=1
 
-PROG=/usr/local/bin/br-daemon
-CONF=/etc/boomingrouter/br.conf
+PROG=/usr/local/bin/BOOMRouter-daemon
+CONF=/etc/boomingrouter/BOOMRouter.conf
 
 start_service() {
 	[ -x "$PROG" ] || return 1

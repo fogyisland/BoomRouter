@@ -1,4 +1,4 @@
-//! BoomingRouter 云端节点池中继（库）。
+//! BOOMRouter 云端节点池中继（库）。
 //!
 //! - [`config`]：配置解析
 //! - [`httpd`]：控制面 HTTP 端点

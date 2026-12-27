@@ -1,14 +1,14 @@
 ﻿<#
 .SYNOPSIS
-    构建 Windows 桌面端（WPF 图形客户端）并把 br-daemon / br-cli 一并放进输出目录。
+    构建 Windows 桌面端（WPF 图形客户端）并把 BOOMRouter-daemon / BOOMRouter-cli 一并放进输出目录。
 
 .DESCRIPTION
     产物：
-      dist\wpf\app\BoomingRouter.exe      WPF 图形界面
-      dist\wpf\app\br-daemon.exe          自研 Rust 守护进程
-      dist\wpf\app\br-cli.exe             命令行管理工具
-      dist\wpf\app\br.conf.sample         示例配置
-      dist\wpf\BoomingRouter-Windows.zip  压缩包（便于分发）
+      dist\wpf\app\BOOMRouter.exe      WPF 图形界面
+      dist\wpf\app\BOOMRouter-daemon.exe          自研 Rust 守护进程
+      dist\wpf\app\BOOMRouter-cli.exe             命令行管理工具
+      dist\wpf\app\BOOMRouter.conf.sample         示例配置
+      dist\wpf\BOOMRouter-Windows.zip  压缩包（便于分发）
 
     依赖 .NET 8 SDK 与 NuGet 缓存中的 Microsoft.Web.WebView2 1.0.2903.40。
 
@@ -22,7 +22,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$project = Join-Path $root 'wpf\BoomingRouter.Desktop\BoomingRouter.Desktop.csproj'
+$project = Join-Path $root 'wpf\BOOMRouter.Desktop\BOOMRouter.Desktop.csproj'
 $dist = Join-Path $root 'dist\wpf'
 $appDir = Join-Path $dist 'app'
 
@@ -70,49 +70,49 @@ if ($LASTEXITCODE -ne 0) {
 
 # 复制守护进程与命令行工具（优先取 package.ps1 刚生成的 Up\Windows\ 产物，其次 target\release）
 $candidates = @(
-    (Join-Path $root 'Up\Windows\br-daemon.exe'),
-    (Join-Path $root 'Up\br-daemon.exe'),
-    (Join-Path $root 'target\release\br-daemon.exe'),
-    (Join-Path $root 'target\pkg\x86_64-pc-windows-gnu\release\br-daemon.exe')
+    (Join-Path $root 'Up\Windows\BOOMRouter-daemon.exe'),
+    (Join-Path $root 'Up\BOOMRouter-daemon.exe'),
+    (Join-Path $root 'target\release\BOOMRouter-daemon.exe'),
+    (Join-Path $root 'target\pkg\x86_64-pc-windows-gnu\release\BOOMRouter-daemon.exe')
 )
 $daemon = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $daemon) {
-    throw 'br-daemon.exe not found: run .\scripts\package.ps1 -Direct first (or build the release target)'
+    throw 'BOOMRouter-daemon.exe not found: run .\scripts\package.ps1 -Direct first (or build the release target)'
 }
 $daemonDir = Split-Path -Parent $daemon
-Invoke-WithRetry { Copy-Item $daemon -Destination (Join-Path $appDir 'br-daemon.exe') -Force }
-$cli = Join-Path $daemonDir 'br-cli.exe'
+Invoke-WithRetry { Copy-Item $daemon -Destination (Join-Path $appDir 'BOOMRouter-daemon.exe') -Force }
+$cli = Join-Path $daemonDir 'BOOMRouter-cli.exe'
 if (-not (Test-Path $cli)) {
-    $cli = Join-Path $root 'Up\Windows\br-cli.exe'
+    $cli = Join-Path $root 'Up\Windows\BOOMRouter-cli.exe'
     if (-not (Test-Path $cli)) {
-        $cli = Join-Path $root 'Up\br-cli.exe'
+        $cli = Join-Path $root 'Up\BOOMRouter-cli.exe'
     }
 }
 if (Test-Path $cli) {
-    Invoke-WithRetry { Copy-Item $cli -Destination (Join-Path $appDir 'br-cli.exe') -Force }
+    Invoke-WithRetry { Copy-Item $cli -Destination (Join-Path $appDir 'BOOMRouter-cli.exe') -Force }
 }
-$sample = Join-Path $root 'br.conf.sample'
+$sample = Join-Path $root 'BOOMRouter.conf.sample'
 if (-not (Test-Path $sample)) {
-    $sample = Join-Path $root 'Up\Windows\br.conf.sample'
+    $sample = Join-Path $root 'Up\Windows\BOOMRouter.conf.sample'
     if (-not (Test-Path $sample)) {
-        $sample = Join-Path $root 'Up\br.conf.sample'
+        $sample = Join-Path $root 'Up\BOOMRouter.conf.sample'
     }
 }
 if (Test-Path $sample) {
-    Invoke-WithRetry { Copy-Item $sample -Destination (Join-Path $appDir 'br.conf.sample') -Force }
+    Invoke-WithRetry { Copy-Item $sample -Destination (Join-Path $appDir 'BOOMRouter.conf.sample') -Force }
 }
 
 # 端口配置模板（.env）：客户端与 Relay 的端口单一来源，首次运行时复制成 .env。
-$envSample = Join-Path $root 'br.env.sample'
+$envSample = Join-Path $root 'BOOMRouter.env.sample'
 if (-not (Test-Path $envSample)) {
-    $envSample = Join-Path $root 'Up\Windows\br.env.sample'
+    $envSample = Join-Path $root 'Up\Windows\BOOMRouter.env.sample'
 }
 if (Test-Path $envSample) {
-    Invoke-WithRetry { Copy-Item $envSample -Destination (Join-Path $appDir 'br.env.sample') -Force }
+    Invoke-WithRetry { Copy-Item $envSample -Destination (Join-Path $appDir 'BOOMRouter.env.sample') -Force }
 }
 
 # 生成压缩包
-$zip = Join-Path $dist 'BoomingRouter-Windows.zip'
+$zip = Join-Path $dist 'BOOMRouter-Windows.zip'
 if (Test-Path $zip) {
     Invoke-WithRetry { Remove-Item $zip -Force }
 }

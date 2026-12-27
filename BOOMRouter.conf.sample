@@ -1,4 +1,4 @@
-# BoomingRouter 示例配置：复制成 br.conf 后按需修改
+# BOOMRouter 示例配置：复制成 BOOMRouter.conf 后按需修改
 listen 127.0.0.1:10808
 api 127.0.0.1:49090
 default proxy

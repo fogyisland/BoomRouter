@@ -236,7 +236,7 @@ mod windows_tray {
         state: Arc<TrayState>,
     ) -> Result<()> {
         unsafe {
-            let class_name = wide("BoomingRouterTray");
+            let class_name = wide("BOOMRouterTray");
             let instance = GetModuleHandleW(None)
                 .map_err(|error| Error::internal(format!("get module handle failed: {error}")))?;
             let class = WNDCLASSW {
@@ -252,7 +252,7 @@ mod windows_tray {
                 lpszClassName: PCWSTR(class_name.as_ptr()),
             };
             RegisterClassW(&class);
-            let title = wide("BoomingRouter");
+            let title = wide("BOOMRouter");
             let hwnd = CreateWindowExW(
                 windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
                 PCWSTR(class_name.as_ptr()),

@@ -775,7 +775,7 @@ pub async fn probe_latency(
     let started = Instant::now();
     let mut stream = connect(node, &address, target_port, timeout).await?;
     let request = format!(
-        "GET /generate_204 HTTP/1.1\r\nHost: {target_host}\r\nUser-Agent: BoomingRouter/0.1\r\nConnection: close\r\n\r\n"
+        "GET /generate_204 HTTP/1.1\r\nHost: {target_host}\r\nUser-Agent: BOOMRouter/0.1\r\nConnection: close\r\n\r\n"
     );
     let deadline = tokio::time::Instant::now() + timeout;
     timeout_at(

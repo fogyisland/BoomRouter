@@ -1,4 +1,4 @@
-namespace BoomingRouter.Desktop.Services;
+namespace BOOMRouter.Desktop.Services;
 
 /// <summary>界面展示用的数值格式化工具。</summary>
 public static class Formatters

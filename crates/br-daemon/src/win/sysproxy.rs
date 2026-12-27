@@ -199,7 +199,7 @@ pub fn state() -> Result<SystemProxyState> {
 
 /// 开启系统代理（全局模式）。
 ///
-/// `bypass_extra` 是用户配置的代理例外列表（`;` 分隔，来自 br.conf 的
+/// `bypass_extra` 是用户配置的代理例外列表（`;` 分隔，来自 BOOMRouter.conf 的
 /// `bypass` 指令），追加到内置旁路列表之后写入 `ProxyOverride`。
 pub fn enable(server: &str, bypass_extra: &str) -> Result<SystemProxyState> {
     if server.trim().is_empty() {

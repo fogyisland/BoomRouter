@@ -1,4 +1,4 @@
-//! BoomingRouter 命令行工具。
+//! BOOMRouter 命令行工具。
 //!
 //! 所有配置类子命令直接读写配置文件；守护进程通过 mtime 轮询自动重载。
 //! 控制类子命令（status/stats/logs/reload）通过本地控制接口与守护进程通信。
@@ -41,7 +41,7 @@ fn real_main() -> Result<()> {
             Ok(())
         }
         "version" | "--version" | "-V" => {
-            println!("BoomingRouter {VERSION}");
+            println!("BOOMRouter {VERSION}");
             Ok(())
         }
         "run" => run_daemon(config_path),
@@ -64,7 +64,7 @@ fn real_main() -> Result<()> {
         "prune" => cmd_post_text(&config_path, "/prune", "prune"),
         "reload" => cmd_reload(&config_path),
         other => Err(Error::config(format!(
-            "unknown command {other:?}; run `br-cli help` for usage"
+            "unknown command {other:?}; run `BOOMRouter-cli help` for usage"
         ))),
     }
 }
@@ -72,7 +72,7 @@ fn real_main() -> Result<()> {
 fn split_global_args(raw: Vec<String>) -> Result<(PathBuf, Vec<String>)> {
     let mut config_path = std::env::var_os("BR_CONFIG")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("br.conf"));
+        .unwrap_or_else(|| PathBuf::from("BOOMRouter.conf"));
     let mut args = Vec::with_capacity(raw.len());
     let mut iter = raw.into_iter();
     while let Some(arg) = iter.next() {
@@ -90,9 +90,9 @@ fn split_global_args(raw: Vec<String>) -> Result<(PathBuf, Vec<String>)> {
 }
 
 fn print_help() {
-    println!("BoomingRouter {VERSION}");
+    println!("BOOMRouter {VERSION}");
     println!();
-    println!("usage: br-cli [--config <path>] <command> [args]");
+    println!("usage: BOOMRouter-cli [--config <path>] <command> [args]");
     println!();
     println!("commands:");
     println!("  run                        start the daemon in the foreground");
@@ -135,7 +135,7 @@ fn print_help() {
     println!("  version                    print version");
     println!();
     println!("global options:");
-    println!("  --config, -c <path>        config file (default: br.conf, or $BR_CONFIG)");
+    println!("  --config, -c <path>        config file (default: BOOMRouter.conf, or $BR_CONFIG)");
 }
 
 fn block_on<F: std::future::Future>(future: F) -> Result<F::Output> {
@@ -160,7 +160,7 @@ fn cmd_nodes(config_path: &Path, args: &[String]) -> Result<()> {
             let config = Config::load_or_default(config_path)?;
             if config.nodes.is_empty() {
                 println!("no nodes configured");
-                println!("hint: br-cli sub set <url> && br-cli sub update");
+                println!("hint: BOOMRouter-cli sub set <url> && BOOMRouter-cli sub update");
                 return Ok(());
             }
             let selected = config.selected.as_deref();
@@ -186,7 +186,7 @@ fn cmd_nodes(config_path: &Path, args: &[String]) -> Result<()> {
         Some("add") => {
             let uri = args[1..].join(" ");
             if uri.is_empty() {
-                return Err(Error::config("usage: br-cli nodes add <vless-uri>"));
+                return Err(Error::config("usage: BOOMRouter-cli nodes add <vless-uri>"));
             }
             let node = NodeConfig::parse_uri(&uri)?;
             let name = node.name.clone();
@@ -204,7 +204,7 @@ fn cmd_nodes(config_path: &Path, args: &[String]) -> Result<()> {
         Some("select") => {
             let name = args[1..].join(" ");
             if name.is_empty() {
-                return Err(Error::config("usage: br-cli nodes select <name>"));
+                return Err(Error::config("usage: BOOMRouter-cli nodes select <name>"));
             }
             let mut config = Config::load_or_default(config_path)?;
             if config.find_node(&name).is_none() {
@@ -220,7 +220,7 @@ fn cmd_nodes(config_path: &Path, args: &[String]) -> Result<()> {
         Some("remove") => {
             let name = args[1..].join(" ");
             if name.is_empty() {
-                return Err(Error::config("usage: br-cli nodes remove <name>"));
+                return Err(Error::config("usage: BOOMRouter-cli nodes remove <name>"));
             }
             let mut config = Config::load_or_default(config_path)?;
             let before = config.nodes.len();
@@ -260,10 +260,10 @@ fn cmd_rules(config_path: &Path, args: &[String]) -> Result<()> {
         Some("add") => {
             let matcher = args
                 .get(1)
-                .ok_or_else(|| Error::config("usage: br-cli rules add <matcher> <action>"))?;
+                .ok_or_else(|| Error::config("usage: BOOMRouter-cli rules add <matcher> <action>"))?;
             let action = args
                 .get(2)
-                .ok_or_else(|| Error::config("usage: br-cli rules add <matcher> <action>"))?;
+                .ok_or_else(|| Error::config("usage: BOOMRouter-cli rules add <matcher> <action>"))?;
             let rule = Rule::parse(&format!("{matcher} {action}"))?;
             let mut config = Config::load_or_default(config_path)?;
             config.rules.push(rule.clone());
@@ -274,7 +274,7 @@ fn cmd_rules(config_path: &Path, args: &[String]) -> Result<()> {
         Some("del") => {
             let index_text = args
                 .get(1)
-                .ok_or_else(|| Error::config("usage: br-cli rules del <index>"))?;
+                .ok_or_else(|| Error::config("usage: BOOMRouter-cli rules del <index>"))?;
             let index: usize = index_text
                 .parse()
                 .map_err(|_| Error::config(format!("invalid rule index {index_text:?}")))?;
@@ -293,7 +293,7 @@ fn cmd_rules(config_path: &Path, args: &[String]) -> Result<()> {
         Some("default") => {
             let action_text = args
                 .get(1)
-                .ok_or_else(|| Error::config("usage: br-cli rules default <action>"))?;
+                .ok_or_else(|| Error::config("usage: BOOMRouter-cli rules default <action>"))?;
             let action = Action::parse(action_text)?;
             let mut config = Config::load_or_default(config_path)?;
             config.default_action = action;
@@ -328,7 +328,7 @@ fn cmd_sub(config_path: &Path, args: &[String]) -> Result<()> {
         Some("set") => {
             let url = args
                 .get(1)
-                .ok_or_else(|| Error::config("usage: br-cli sub set <url>"))?;
+                .ok_or_else(|| Error::config("usage: BOOMRouter-cli sub set <url>"))?;
             http_client::Url::parse(url)?;
             let mut config = Config::load_or_default(config_path)?;
             config.subscription = Some(url.clone());
@@ -348,7 +348,7 @@ fn cmd_sub(config_path: &Path, args: &[String]) -> Result<()> {
             let url = config
                 .subscription
                 .clone()
-                .ok_or_else(|| Error::config("no subscription URL set; run `br-cli sub set <url>` first"))?;
+                .ok_or_else(|| Error::config("no subscription URL set; run `BOOMRouter-cli sub set <url>` first"))?;
             let response = block_on(async {
                 http_client::get(&url, Duration::from_secs(20)).await
             })??;
@@ -613,7 +613,7 @@ fn cmd_autostart(config_path: &Path, args: &[String]) -> Result<()> {
 /// 创建桌面快捷方式。
 fn cmd_shortcut(config_path: &Path, args: &[String]) -> Result<()> {
     if !args.is_empty() {
-        return Err(Error::config("usage: br-cli shortcut"));
+        return Err(Error::config("usage: BOOMRouter-cli shortcut"));
     }
     let config = Config::load_or_default(config_path)?;
     let text = api_call(&config, "POST", "/shortcut", "", false)?;
@@ -648,7 +648,7 @@ fn cmd_history(config_path: &Path, args: &[String]) -> Result<()> {
         )?,
         "clear" => {
             if rest.iter().any(|arg| arg != "--json") {
-                return Err(Error::config("usage: br-cli history clear [--json]"));
+                return Err(Error::config("usage: BOOMRouter-cli history clear [--json]"));
             }
             let wants_json = rest.iter().any(|arg| arg == "--json");
             let text = api_call(&config, "POST", "/history/clear", "", wants_json)?;

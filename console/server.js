@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 'use strict';
 /**
- * BoomingRouter 商业化节点池管理平台（Node.js + 内置 node:sqlite，零 npm 依赖）。
+ * BOOMRouter 商业化节点池管理平台（Node.js + 内置 node:sqlite，零 npm 依赖）。
  *
  * 职责：
  * 1. 托管商业化多角色 Web 网站（public/index.html）；
  * 2. 提供管理员后台与普通用户/贡献者自助工作台 API；
  * 3. 管理邀请码注册、独立 agent_token 申请与审批、月度宽带套餐、月结账期与提现工单；
- * 4. 代理转发 br-relay 控制面 API（agent_token / api_token 仅保存在服务端）。
+ * 4. 代理转发 BOOMRouter-relay 控制面 API（agent_token / api_token 仅保存在服务端）。
  */
 
 const http = require('node:http');
@@ -94,7 +94,7 @@ function loadConfig() {
     process.exit(1);
   }
   if (!config.agent_token) {
-    console.error('[console] config.agent_token is required (same as br-relay.conf agent_token)');
+    console.error('[console] config.agent_token is required (same as BOOMRouter-relay.conf agent_token)');
     process.exit(1);
   }
   return config;
@@ -186,7 +186,7 @@ async function relayFetch(relayPath, { method = 'GET', token = '', body } = {}) 
       signal: AbortSignal.timeout(5000),
     });
   } catch (error) {
-    throw Object.assign(new Error(`br-relay unreachable: ${error.message}`), { status: 502 });
+    throw Object.assign(new Error(`BOOMRouter-relay unreachable: ${error.message}`), { status: 502 });
   }
   const text = await upstream.text();
   let parsed;
@@ -197,7 +197,7 @@ async function relayFetch(relayPath, { method = 'GET', token = '', body } = {}) 
   }
   if (!upstream.ok) {
     throw Object.assign(
-      new Error(parsed.error || `br-relay HTTP ${upstream.status}`),
+      new Error(parsed.error || `BOOMRouter-relay HTTP ${upstream.status}`),
       { status: upstream.status },
     );
   }
@@ -205,10 +205,10 @@ async function relayFetch(relayPath, { method = 'GET', token = '', body } = {}) 
 }
 
 /**
- * 管理端强制下线：调 br-relay 的 `POST /admin/kick`（幂等）。
+ * 管理端强制下线：调 BOOMRouter-relay 的 `POST /admin/kick`（幂等）。
  *
  * 用于设备令牌吊销 / 账号停用后立即切断该 agent 的中继会话；
- * br-relay 不可达时仅记录日志，不阻断吊销主流程。
+ * BOOMRouter-relay 不可达时仅记录日志，不阻断吊销主流程。
  */
 async function kickAgent(agentId, adminId, ip) {
   const id = String(agentId || '').trim();
@@ -277,7 +277,7 @@ function makeCookie(token, maxAgeSecs, secure = false) {
 /**
  * CSRF 防护：仅约束浏览器发起的可变更请求（/api/* 与网关的 POST/PUT/DELETE）。
  *
- * 浏览器一定携带 Sec-Fetch-Site 或 Origin 头；非浏览器客户端（br-daemon / br-cli）
+ * 浏览器一定携带 Sec-Fetch-Site 或 Origin 头；非浏览器客户端（BOOMRouter-daemon / BOOMRouter-cli）
  * 不携带这两个头，直接放行，不影响设备端接入。
  * - `Sec-Fetch-Site` 非 same-origin/none → 拒绝（cross-site / same-site 跨域）；
  * - `Origin` 存在且主机与请求 Host 不一致 → 拒绝。
@@ -385,7 +385,7 @@ function computeUserUsage(db, clientTraffic, userId) {
   };
 }
 
-/** 从 br-relay 拉取客户端计量快照，返回 Map（client_id → 累计字节）。 */
+/** 从 BOOMRouter-relay 拉取客户端计量快照，返回 Map（client_id → 累计字节）。 */
 async function fetchClientTraffic() {
   const data = await relayFetch('/admin/clients', { token: config.agent_token });
   return new Map((data.clients || []).map((c) => [c.client_id, Number(c.bytes_total) || 0]));
@@ -1108,7 +1108,7 @@ async function routeApi(request, response, pathname, query) {
     if (row.status === 'revoked') return sendJson(response, 400, { error: '该 Token 已被吊销' });
     const wasPending = row.status === 'pending';
     db.prepare("UPDATE agent_tokens SET status = 'revoked' WHERE id = ?").run(id);
-    // 吊销后立即切断 br-relay 侧会话（幂等，失败仅记录，不影响吊销结果）。
+    // 吊销后立即切断 BOOMRouter-relay 侧会话（幂等，失败仅记录，不影响吊销结果）。
     await kickAgent(row.agent_id, admin.id, ip);
     notifyUser(
       db,
@@ -1242,25 +1242,25 @@ async function routeApi(request, response, pathname, query) {
     const now = nowSecs();
     let created = 0;
 
-    // 计量模式：从 br-relay 拉取每 agent 的累计转发字节（/admin/agents 的 bytes_total）。
+    // 计量模式：从 BOOMRouter-relay 拉取每 agent 的累计转发字节（/admin/agents 的 bytes_total）。
     let trafficByAgent = null;
     if (settlementMode === 'metered') {
       let relayData;
       try {
         relayData = await relayFetch('/admin/agents', { token: config.agent_token });
       } catch (error) {
-        return sendJson(response, 502, { error: `计量结算需要读取 br-relay 流量数据，但中继不可达：${error.message}` });
+        return sendJson(response, 502, { error: `计量结算需要读取 BOOMRouter-relay 流量数据，但中继不可达：${error.message}` });
       }
       trafficByAgent = new Map((relayData.agents || []).map((a) => [a.agent_id, Number(a.bytes_total) || 0]));
     }
 
-    // 用户超量计费：同样依赖 br-relay 的客户端计量快照。
+    // 用户超量计费：同样依赖 BOOMRouter-relay 的客户端计量快照。
     let clientTraffic = null;
     if (overageConfig.enabled) {
       try {
         clientTraffic = await fetchClientTraffic();
       } catch (error) {
-        return sendJson(response, 502, { error: `用户超量计费需要读取 br-relay 客户端计量数据，但中继不可达：${error.message}` });
+        return sendJson(response, 502, { error: `用户超量计费需要读取 BOOMRouter-relay 客户端计量数据，但中继不可达：${error.message}` });
       }
     }
     let overageBilled = 0;
@@ -1822,7 +1822,7 @@ function resolveDeviceToken(bearer) {
   return { error: 'invalid agent token', status: 401 };
 }
 
-/** 云端节点接入与票据网关：供 br-daemon / br-desktop 直接使用独立设备 Token 或用户订阅接入。 */
+/** 云端节点接入与票据网关：供 BOOMRouter-daemon / BOOMRouter-desktop 直接使用独立设备 Token 或用户订阅接入。 */
 async function routeGateway(request, response, pathname) {
   const method = request.method;
   const ip = clientIp(request);
@@ -1849,7 +1849,7 @@ async function routeGateway(request, response, pathname) {
 
   if (method === 'POST' && (pathname === '/agents/heartbeat' || pathname === '/agents/deregister')) {
     const body = await readJsonBody(request);
-    // 心跳与注销在 br-daemon 中优先传 session_token（非 master），直接按原 Authorization 透传；
+    // 心跳与注销在 BOOMRouter-daemon 中优先传 session_token（非 master），直接按原 Authorization 透传；
     // 若传的是 br_ag_... 独立令牌，则校验后替换为主令牌并锁定 agent_id。
     let forwardToken = bearer;
     if (bearer.startsWith('br_ag_')) {
@@ -1944,7 +1944,7 @@ const server = http.createServer(async (request, response) => {
 });
 
 server.listen(config.port, config.host, () => {
-  console.log(`[console] br-relay: ${config.relay_url}`);
+  console.log(`[console] BOOMRouter-relay: ${config.relay_url}`);
   console.log(`[console] listening on http://${config.host}:${config.port}`);
   console.log(`[console] sqlite db: ${config.db_path}`);
 });

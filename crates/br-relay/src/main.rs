@@ -1,10 +1,10 @@
-//! BoomingRouter 云端节点池中继。
+//! BOOMRouter 云端节点池中继。
 //!
 //! 两个面：
 //! - **控制面**（HTTP，`httpd.rs`）：agent 注册 / 心跳 / 注销，客户端查询节点与申请隧道票据；
 //! - **数据面**（`tunnel.rs`）：agent 主动连上来的反向隧道，客户端凭票据经由 agent 出口转发。
 //!
-//! 用法：`br-relay --config br-relay.conf`
+//! 用法：`BOOMRouter-relay --config BOOMRouter-relay.conf`
 
 pub mod config;
 pub mod httpd;
@@ -28,7 +28,7 @@ async fn main() {
     let code = match run().await {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("br-relay: {error}");
+            eprintln!("BOOMRouter-relay: {error}");
             1
         }
     };
@@ -37,7 +37,7 @@ async fn main() {
 
 /// 解析参数并启动服务。
 async fn run() -> Result<()> {
-    let mut config_path = PathBuf::from("br-relay.conf");
+    let mut config_path = PathBuf::from("BOOMRouter-relay.conf");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -48,11 +48,11 @@ async fn run() -> Result<()> {
                 config_path = PathBuf::from(value);
             }
             "--help" | "-h" => {
-                println!("usage: br-relay [--config <path>]");
+                println!("usage: BOOMRouter-relay [--config <path>]");
                 return Ok(());
             }
             "--version" | "-V" => {
-                println!("br-relay {}", env!("CARGO_PKG_VERSION"));
+                println!("BOOMRouter-relay {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             other => return Err(Error::config(format!("unknown argument {other:?}"))),
@@ -66,7 +66,7 @@ async fn run() -> Result<()> {
         to_stderr: true,
         ..LogConfig::default()
     });
-    br_core::info!("br-relay {} starting", env!("CARGO_PKG_VERSION"));
+    br_core::info!("BOOMRouter-relay {} starting", env!("CARGO_PKG_VERSION"));
     br_core::info!("control api: {}, tunnel: {}", config.listen, config.tunnel);
 
     let registry = Arc::new(Registry::new(
@@ -156,6 +156,6 @@ async fn run() -> Result<()> {
             br_core::info!("interrupt received, stopping");
         }
     }
-    br_core::info!("br-relay stopped");
+    br_core::info!("BOOMRouter-relay stopped");
     Ok(())
 }

@@ -99,7 +99,7 @@ if ($Direct) {
     Write-Host '[build] bypassing system proxy (NO_PROXY=*)'
 }
 
-# br-desktop（egui）的依赖链引入 windows 0.52 / winapi 的 GNU 导入库，
+# BOOMRouter-desktop（egui）的依赖链引入 windows 0.52 / winapi 的 GNU 导入库，
 # ring 的 build script 也会把 registry 里的 pregenerated .o 传给 ar。
 # cargo registry 位于 %USERPROFILE%\.cargo，当用户名含非 ASCII 字符时，
 # MinGW ld / ar 都无法解析这些路径（"cannot find -lwindows.0.52.0" /

@@ -1,6 +1,6 @@
 //! 程序代理启动器：以代理环境变量启动指定程序。
 //!
-//! 目标场景：只让某个程序（如 PowerShell、yt-dlp）走 BoomingRouter，
+//! 目标场景：只让某个程序（如 PowerShell、yt-dlp）走 BOOMRouter，
 //! 而不接管系统代理。实现方式是给目标进程注入 `HTTP_PROXY` /
 //! `HTTPS_PROXY` / `ALL_PROXY` 环境变量——环境变量是进程级的，
 //! 天然只影响被启动的程序本身（PowerShell 的 `Invoke-WebRequest`、
@@ -388,7 +388,7 @@ pub fn save_presets(state: &AppState, items: &[LauncherPreset]) -> Result<()> {
     for item in items {
         validate_preset(item)?;
     }
-    let mut text = String::from("# BoomingRouter launcher presets: name<TAB>program<TAB>args\n");
+    let mut text = String::from("# BOOMRouter launcher presets: name<TAB>program<TAB>args\n");
     for item in items {
         text.push_str(&format!(
             "{}\t{}\t{}\n",

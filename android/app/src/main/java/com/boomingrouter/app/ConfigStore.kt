@@ -4,15 +4,15 @@ import android.content.Context
 import java.io.File
 
 /**
- * 配置文件读写：配置存放在应用私有目录 `files/br.conf`。
+ * 配置文件读写：配置存放在应用私有目录 `files/BOOMRouter.conf`。
  *
  * 首次启动时写入示例配置，用户可以在主界面「配置」里编辑节点与规则。
  */
 object ConfigStore {
-    private const val FILE_NAME = "br.conf"
+    private const val FILE_NAME = "BOOMRouter.conf"
 
     private val SAMPLE = """
-        # BoomingRouter Android 配置
+        # BOOMRouter Android 配置
         # 本地混合入站（SOCKS5 + HTTP 代理）
         listen 127.0.0.1:10808
         # 本地控制接口（Web 面板 http://127.0.0.1:9090/ui）
@@ -35,11 +35,21 @@ object ConfigStore {
     /** 确保配置文件存在；返回是否新建了文件。 */
     fun ensureExists(context: Context): Boolean {
         val file = configFile(context)
+        migrateLegacyConfig(context)
         if (file.exists()) {
             return false
         }
         file.writeText(SAMPLE, Charsets.UTF_8)
         return true
+    }
+
+    /** 把改名前的 br.conf 迁移到 BOOMRouter.conf（避免用户配置看起来「消失」）。 */
+    private fun migrateLegacyConfig(context: Context) {
+        val legacy = File(context.filesDir, "br.conf")
+        val target = configFile(context)
+        if (legacy.exists() && !target.exists()) {
+            legacy.renameTo(target)
+        }
     }
 
     /** 读取配置文本（不存在时返回示例配置）。 */

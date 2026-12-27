@@ -90,7 +90,7 @@ mod tests {
 
 /// 打开平台 TUN 设备：Windows 加载 `wintun.dll`，Linux 打开 `/dev/net/tun`。
 ///
-/// Windows 下 `wintun.dll` 需要放在 `br-daemon.exe` 同目录（从
+/// Windows 下 `wintun.dll` 需要放在 `BOOMRouter-daemon.exe` 同目录（从
 /// <https://www.wintun.net/> 获取）；Linux 下需要 root 或 CAP_NET_ADMIN。
 pub fn open_tun(adapter_name: &str) -> Result<Box<dyn TunDevice>> {
     #[cfg(windows)]
@@ -285,7 +285,7 @@ mod windows {
             ))
             .map_err(|error| {
                 Error::internal(format!(
-                    "failed to load wintun.dll (put it next to br-daemon.exe): {error}"
+                    "failed to load wintun.dll (put it next to BOOMRouter-daemon.exe): {error}"
                 ))
             })?;
             let name = wide(adapter_name);
@@ -308,7 +308,7 @@ mod windows {
             let mut guid = windows::core::GUID::zeroed();
             let created = create(
                 PCWSTR(name.as_ptr()),
-                PCWSTR(wide("BoomingRouter").as_ptr()),
+                PCWSTR(wide("BOOMRouter").as_ptr()),
                 PCWSTR::null(),
                 &mut guid,
             );

@@ -4,14 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "BoomingRouter 守护进程：本地 SOCKS5/HTTP 混合入站、分流转发与本地控制接口"
+description = "BOOMRouter 守护进程：本地 SOCKS5/HTTP 混合入站、分流转发与本地控制接口"
 
 [lib]
 name = "br_daemon"
 path = "src/lib.rs"
 
 [[bin]]
-name = "br-daemon"
+name = "BOOMRouter-daemon"
 path = "src/main.rs"
 
 [dependencies]

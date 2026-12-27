@@ -216,7 +216,7 @@ impl Default for Config {
             sub_interval: 0,
             tray: false,
             tun: false,
-            tun_adapter: "BoomingRouter".to_string(),
+            tun_adapter: "BOOMRouter".to_string(),
             dns_servers: Vec::new(),
             ipv6: false,
             pool_enabled: false,
@@ -483,6 +483,33 @@ impl Config {
     }
 
     /// 解析历史数据库文件路径；`None` 表示数据库被关闭。
+    /// 把改名前的配置文件/数据库迁移到 BOOMRouter 新名（目标已存在则不动）。
+    ///
+    /// 改名前配置文件叫 `br.conf`、数据库叫 `br.db`；改名后若不迁移，老用户的节点列表
+    /// （写在配置里）会看起来「消失」。返回被迁移的旧文件路径。
+    pub fn migrate_legacy_files(new_config_path: &Path) -> Vec<std::path::PathBuf> {
+        let mut moved = Vec::new();
+        let Some(dir) = new_config_path.parent() else {
+            return moved;
+        };
+        let legacy_config = dir.join("br.conf");
+        if legacy_config.exists()
+            && !new_config_path.exists()
+            && std::fs::rename(&legacy_config, new_config_path).is_ok()
+        {
+            moved.push(legacy_config);
+        }
+        let legacy_db = dir.join("br.db");
+        let new_db = new_config_path.with_extension("db");
+        if legacy_db.exists()
+            && !new_db.exists()
+            && std::fs::rename(&legacy_db, &new_db).is_ok()
+        {
+            moved.push(legacy_db);
+        }
+        moved
+    }
+
     pub fn resolve_db_path(&self, config_path: &Path) -> Option<std::path::PathBuf> {
         if !self.db_enabled {
             return None;
@@ -507,7 +534,7 @@ impl Config {
 
     pub fn to_text(&self) -> String {
         let mut out = String::new();
-        out.push_str("# BoomingRouter 配置文件\n");
+        out.push_str("# BOOMRouter 配置文件\n");
         out.push_str(&format!("listen {}\n", self.listen));
         out.push_str(&format!("api {}\n", self.api));
         out.push_str(&format!("default {}\n", self.default_action));
@@ -541,7 +568,7 @@ impl Config {
             out.push_str("tray on\n");
         }
         if self.tun {
-            if self.tun_adapter == "BoomingRouter" {
+            if self.tun_adapter == "BOOMRouter" {
                 out.push_str("tun on\n");
             } else {
                 out.push_str(&format!("tun {}\n", self.tun_adapter));
@@ -1354,7 +1381,7 @@ mod tests {
         let parsed = Config::parse("tun on\ntray on\n").unwrap();
         assert!(parsed.tun);
         assert!(parsed.tray);
-        assert_eq!(parsed.tun_adapter, "BoomingRouter");
+        assert_eq!(parsed.tun_adapter, "BOOMRouter");
 
         // `tun <适配器名>`：启用并指定适配器名称。
         let named = Config::parse("tun MyTunnel\n").unwrap();

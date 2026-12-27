@@ -62,7 +62,7 @@ function buildMessage(from, to, subject, text) {
   const bodyBase64 = Buffer.from(String(text || ''), 'utf8').toString('base64');
   const body = bodyBase64.replace(/(.{76})/g, '$1\r\n');
   return [
-    `From: ${encodeHeader('BoomingRouter Cloud')} <${from}>`,
+    `From: ${encodeHeader('BOOMRouter Cloud')} <${from}>`,
     `To: <${to}>`,
     `Subject: ${encodeHeader(subject)}`,
     `Date: ${new Date().toUTCString()}`,

@@ -1,5 +1,5 @@
-# BoomingRouter 路由器示例配置（小米 BE6500 / MiWiFi）
-# 安装脚本会自动生成带随机 api_token 的 /data/boomingrouter/br.conf，此文件仅作参考。
+# BOOMRouter 路由器示例配置（小米 BE6500 / MiWiFi）
+# 安装脚本会自动生成带随机 api_token 的 /data/boomingrouter/BOOMRouter.conf，此文件仅作参考。
 
 # 本地混合代理（SOCKS5 + HTTP），0.0.0.0 表示允许局域网设备连接
 listen 0.0.0.0:10808

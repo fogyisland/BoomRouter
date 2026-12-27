@@ -92,7 +92,7 @@ $profileDir = Join-Path $releaseDir 'x86_64-pc-windows-gnu\release'
 $upDir = Join-Path $root 'Up'
 
 # 占用预检：Up\ 下的 exe 被正在运行的客户端占用时，Remove-Item 会在「清空到一半」时失败，
-# 留下残缺的 Up/（曾发生：用户正在运行 Up\Windows\br-daemon.exe）。这里先检测并给出可读报错。
+# 留下残缺的 Up/（曾发生：用户正在运行 Up\Windows\BOOMRouter-daemon.exe）。这里先检测并给出可读报错。
 $runningFromUp = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
     $processPath = $null
     try { $processPath = $_.Path } catch { $processPath = $null }
@@ -100,7 +100,7 @@ $runningFromUp = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
 })
 if ($runningFromUp.Count -gt 0) {
     $names = ($runningFromUp | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', '
-    throw "[package] Up\ 下的文件正被运行中的进程占用：$names。请先关闭 BoomingRouter 客户端 / br-daemon 后重试。"
+    throw "[package] Up\ 下的文件正被运行中的进程占用：$names。请先关闭 BOOMRouter 客户端 / BOOMRouter-daemon 后重试。"
 }
 
 if (Test-Path $upDir) {
@@ -113,8 +113,8 @@ $androidUp = Join-Path $upDir 'Android'
 $linuxUp = Join-Path $upDir 'Linux'
 New-Item -ItemType Directory -Path $upDir, $windowsUp, $androidUp, $linuxUp | Out-Null
 
-# Windows 客户端二进制（br-relay.exe 服务端只在 RelayServer 整包中提供）。
-$artifacts = @('br-daemon.exe', 'br-cli.exe', 'br-desktop.exe')
+# Windows 客户端二进制（BOOMRouter-relay.exe 服务端只在 RelayServer 整包中提供）。
+$artifacts = @('BOOMRouter-daemon.exe', 'BOOMRouter-cli.exe', 'BOOMRouter-desktop.exe')
 foreach ($artifact in $artifacts) {
     $source = Join-Path $profileDir $artifact
     if (-not (Test-Path $source)) {
@@ -136,15 +136,15 @@ else {
     Write-Warning '[package] vendor\wintun.dll not found: the TUN mode needs it (download from https://www.wintun.net/)'
 }
 
-# 示例配置：优先用仓库根的 br.conf.sample（单一来源，避免与 WPF 整包里的样例长期漂移）；
+# 示例配置：优先用仓库根的 BOOMRouter.conf.sample（单一来源，避免与 WPF 整包里的样例长期漂移）；
 # 仓库里没有时才回退到内置模板。
-$repoSample = Join-Path $root 'br.conf.sample'
+$repoSample = Join-Path $root 'BOOMRouter.conf.sample'
 if (Test-Path $repoSample) {
-    Copy-Item $repoSample -Destination (Join-Path $windowsUp 'br.conf.sample') -Force
+    Copy-Item $repoSample -Destination (Join-Path $windowsUp 'BOOMRouter.conf.sample') -Force
 }
 else {
     $sample = @'
-# BoomingRouter 示例配置：复制成 br.conf 后按需修改
+# BOOMRouter 示例配置：复制成 BOOMRouter.conf 后按需修改
 listen 127.0.0.1:10808
 api 127.0.0.1:49090
 default proxy
@@ -161,18 +161,18 @@ probe_timeout 8
 # rule process:chrome.exe direct
 '@
     [System.IO.File]::WriteAllText(
-        (Join-Path $windowsUp 'br.conf.sample'),
+        (Join-Path $windowsUp 'BOOMRouter.conf.sample'),
         $sample,
         (New-Object System.Text.UTF8Encoding($false)))
 }
 
 # 端口配置模板（.env）：客户端与 Relay 的端口单一来源（改这里即可整体换端口）。
-$envSample = Join-Path $root 'br.env.sample'
+$envSample = Join-Path $root 'BOOMRouter.env.sample'
 if (Test-Path $envSample) {
-    Copy-Item $envSample -Destination (Join-Path $windowsUp 'br.env.sample') -Force
+    Copy-Item $envSample -Destination (Join-Path $windowsUp 'BOOMRouter.env.sample') -Force
 }
 
-# 公网服务器整包：br-relay（多架构）+ Web 控制台 + 总部署指南，自包含可直接上传。
+# 公网服务器整包：BOOMRouter-relay（多架构）+ Web 控制台 + 总部署指南，自包含可直接上传。
 # 取代原先散放的 Up/relay 与 Up/console 两个目录。
 $relayDeploy = Join-Path $root 'deploy\relay'
 $consoleDir = Join-Path $root 'console'
@@ -181,12 +181,12 @@ New-Item -ItemType Directory -Force -Path $relayServerUp | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $relayServerUp 'console\public') | Out-Null
 
 # Windows 服务端 + 配置样例 + systemd 单元。
-Copy-Item (Join-Path $profileDir 'br-relay.exe') -Destination $relayServerUp -Force
+Copy-Item (Join-Path $profileDir 'BOOMRouter-relay.exe') -Destination $relayServerUp -Force
 if (Test-Path $relayDeploy) {
     Copy-Item (Join-Path $relayDeploy '*') -Destination $relayServerUp -Recurse -Force
 }
 
-# Linux 交叉编译的 br-relay（复用 router 产物，缺哪个平台就跳过哪个）。
+# Linux 交叉编译的 BOOMRouter-relay（复用 router 产物，缺哪个平台就跳过哪个）。
 $relayServerDist = Join-Path $root 'dist\router'
 $relayPlatforms = @(
     @('x86_64-unknown-linux-musl', 'linux-x86_64'),
@@ -194,11 +194,11 @@ $relayPlatforms = @(
     @('aarch64-unknown-linux-musl', 'linux-aarch64')
 )
 foreach ($platform in $relayPlatforms) {
-    $relayBinary = Join-Path $relayServerDist (Join-Path $platform[0] 'br-relay')
+    $relayBinary = Join-Path $relayServerDist (Join-Path $platform[0] 'BOOMRouter-relay')
     if (Test-Path $relayBinary) {
         $platformDir = Join-Path $relayServerUp $platform[1]
         New-Item -ItemType Directory -Force -Path $platformDir | Out-Null
-        Copy-Item $relayBinary -Destination (Join-Path $platformDir 'br-relay') -Force
+        Copy-Item $relayBinary -Destination (Join-Path $platformDir 'BOOMRouter-relay') -Force
     }
     else {
         Write-Warning "[package] $relayBinary missing: skipped in RelayServer"
@@ -229,7 +229,7 @@ $installScript = Join-Path $root 'deploy\relay-server\install.sh'
 if (Test-Path $installScript) {
     Copy-Item $installScript -Destination (Join-Path $relayServerUp 'install.sh') -Force
 }
-Write-Host '[package] bundled RelayServer (br-relay + web console deployment kit)'
+Write-Host '[package] bundled RelayServer (BOOMRouter-relay + web console deployment kit)'
 
 # 路由器 / Linux 版本（WSL / Linux 交叉编译产物，见 scripts/build-router.sh）
 $routerDist = Join-Path $root 'dist\router'
@@ -243,22 +243,22 @@ if ((Test-Path $routerDist) -and (Test-Path $routerDeploy)) {
     # 小米 BE6500 单文件部署包：be6500 脚本 + armv7 二进制（脚本与二进制同目录）
     $armv7Dir = Join-Path $routerUp 'armv7-unknown-linux-musleabihf'
     $be6500Dir = Join-Path $routerUp 'be6500'
-    if ((Test-Path (Join-Path $armv7Dir 'br-daemon')) -and (Test-Path (Join-Path $be6500Dir 'install.sh'))) {
+    if ((Test-Path (Join-Path $armv7Dir 'BOOMRouter-daemon')) -and (Test-Path (Join-Path $be6500Dir 'install.sh'))) {
         $bundleRoot = Join-Path $root 'target\be6500-bundle'
         $stage = Join-Path $bundleRoot 'boomingrouter-be6500'
         if (Test-Path $bundleRoot) {
             Remove-Item $bundleRoot -Recurse -Force
         }
         New-Item -ItemType Directory -Force -Path $stage | Out-Null
-        foreach ($name in @('install.sh', 'uninstall.sh', 'ensure.sh', 'br.conf.sample', 'README.md', 'br', 'br-china-domains.txt')) {
+        foreach ($name in @('install.sh', 'uninstall.sh', 'ensure.sh', 'BOOMRouter.conf.sample', 'README.md', 'br', 'br-china-domains.txt')) {
             $source = Join-Path $be6500Dir $name
             if (-not (Test-Path $source)) {
                 throw "[package] missing BE6500 deploy file: $source"
             }
             Copy-Item $source -Destination (Join-Path $stage $name) -Force
         }
-        Copy-Item (Join-Path $armv7Dir 'br-daemon') -Destination (Join-Path $stage 'br-daemon') -Force
-        Copy-Item (Join-Path $armv7Dir 'br-cli') -Destination (Join-Path $stage 'br-cli') -Force
+        Copy-Item (Join-Path $armv7Dir 'BOOMRouter-daemon') -Destination (Join-Path $stage 'BOOMRouter-daemon') -Force
+        Copy-Item (Join-Path $armv7Dir 'BOOMRouter-cli') -Destination (Join-Path $stage 'BOOMRouter-cli') -Force
         $tarPath = Join-Path $routerUp 'boomingrouter-be6500.tar.gz'
         if (Test-Path $tarPath) {
             Remove-Item $tarPath -Force
@@ -279,20 +279,20 @@ else {
 }
 
 # Android APK（scripts/build-android.ps1 + package-apk.ps1 的产物）
-$apkSource = Join-Path $root 'dist\android\BoomingRouter.apk'
+$apkSource = Join-Path $root 'dist\android\BOOMRouter.apk'
 if (Test-Path $apkSource) {
-    Copy-Item $apkSource -Destination (Join-Path $androidUp 'BoomingRouter.apk') -Force
-    Write-Host '[package] bundled BoomingRouter.apk'
+    Copy-Item $apkSource -Destination (Join-Path $androidUp 'BOOMRouter.apk') -Force
+    Write-Host '[package] bundled BOOMRouter.apk'
 }
 else {
-    Write-Warning '[package] dist\android\BoomingRouter.apk not found: build the APK to include it'
+    Write-Warning '[package] dist\android\BOOMRouter.apk not found: build the APK to include it'
 }
 
-# Windows 图形客户端整包（WPF 界面 + br-daemon / br-cli + 示例配置）。
-# 主动重建而非只拷贝：build-wpf.ps1 会取刚同步好的 Up\Windows\br-daemon.exe，
+# Windows 图形客户端整包（WPF 界面 + BOOMRouter-daemon / BOOMRouter-cli + 示例配置）。
+# 主动重建而非只拷贝：build-wpf.ps1 会取刚同步好的 Up\Windows\BOOMRouter-daemon.exe，
 # 避免「GUI 套件里的守护进程比 Up\Windows 旧一版」的隐性漂移；随后做哈希一致性门禁。
 $wpfScript = Join-Path $root 'scripts\build-wpf.ps1'
-$wpfZip = Join-Path $root 'dist\wpf\BoomingRouter-Windows.zip'
+$wpfZip = Join-Path $root 'dist\wpf\BOOMRouter-Windows.zip'
 
 function Test-WpfBundleCoherence {
     param(
@@ -304,7 +304,7 @@ function Test-WpfBundleCoherence {
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     Expand-Archive -Path $Zip -DestinationPath $stage -Force
     try {
-        foreach ($name in @('br-daemon.exe', 'br-cli.exe', 'br.conf.sample')) {
+        foreach ($name in @('BOOMRouter-daemon.exe', 'BOOMRouter-cli.exe', 'BOOMRouter.conf.sample')) {
             $inner = Join-Path $stage $name
             if (-not (Test-Path $inner)) {
                 throw "WPF zip missing $name"
@@ -324,24 +324,24 @@ function Test-WpfBundleCoherence {
 if (Get-Command dotnet -ErrorAction SilentlyContinue) {
     & $wpfScript
     if (-not (Test-Path $wpfZip)) {
-        throw '[package] build-wpf.ps1 did not produce dist\wpf\BoomingRouter-Windows.zip'
+        throw '[package] build-wpf.ps1 did not produce dist\wpf\BOOMRouter-Windows.zip'
     }
     Test-WpfBundleCoherence -Zip $wpfZip -WindowsDir $windowsUp -Root $root
-    Copy-Item $wpfZip -Destination (Join-Path $windowsUp 'BoomingRouter-Windows.zip') -Force
-    Write-Host '[package] bundled BoomingRouter-Windows.zip (WPF desktop client, coherence verified)'
+    Copy-Item $wpfZip -Destination (Join-Path $windowsUp 'BOOMRouter-Windows.zip') -Force
+    Write-Host '[package] bundled BOOMRouter-Windows.zip (WPF desktop client, coherence verified)'
 }
 elseif (Test-Path $wpfZip) {
     try {
         Test-WpfBundleCoherence -Zip $wpfZip -WindowsDir $windowsUp -Root $root
-        Copy-Item $wpfZip -Destination (Join-Path $windowsUp 'BoomingRouter-Windows.zip') -Force
-        Write-Host '[package] bundled existing BoomingRouter-Windows.zip (coherence verified; dotnet not found so not rebuilt)'
+        Copy-Item $wpfZip -Destination (Join-Path $windowsUp 'BOOMRouter-Windows.zip') -Force
+        Write-Host '[package] bundled existing BOOMRouter-Windows.zip (coherence verified; dotnet not found so not rebuilt)'
     }
     catch {
         Write-Warning ("[package] skipped WPF bundle: {0} (install dotnet SDK 8, or run scripts\build-wpf.ps1 after package.ps1)" -f $_.Exception.Message)
     }
 }
 else {
-    Write-Warning '[package] dotnet not found and dist\wpf\BoomingRouter-Windows.zip missing: WPF client not bundled'
+    Write-Warning '[package] dotnet not found and dist\wpf\BOOMRouter-Windows.zip missing: WPF client not bundled'
 }
 
 # 兜底：部署到 Linux 的文本文件必须是 LF（Windows 检出/编辑可能引入 CRLF，

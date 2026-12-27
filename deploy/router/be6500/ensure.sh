@@ -1,16 +1,16 @@
 #!/bin/sh
-# BoomingRouter · 小米 BE6500 守护脚本
+# BOOMRouter · 小米 BE6500 守护脚本
 # 由 /etc/crontabs/root 每分钟调用一次（也可手动执行）：
 #   * 确保 /dev/net/tun 设备节点存在（缺失时尝试 mknod）；
 #   * 确保 IPv4 转发开关打开；
 #   * 轮转过大的日志；
-#   * br-daemon 不在运行时重新拉起。
+#   * BOOMRouter-daemon 不在运行时重新拉起。
 set -u
 
 BASE=/data/boomingrouter
-BIN="$BASE/bin/br-daemon"
-CONF="$BASE/br.conf"
-PIDFILE="$BASE/run/br-daemon.pid"
+BIN="$BASE/bin/BOOMRouter-daemon"
+CONF="$BASE/BOOMRouter.conf"
+PIDFILE="$BASE/run/BOOMRouter-daemon.pid"
 LOG="$BASE/log/daemon.log"
 MAX_LOG_BYTES=2097152
 
@@ -37,22 +37,22 @@ setup_firewall() {
     return 0
   fi
   if [ -e /dev/net/tun ] && grep -Eq '^[[:space:]]*tun[[:space:]]+on' "$CONF" 2>/dev/null; then
-    if ! iptables -C FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null; then
-      iptables -I FORWARD 1 -i BoomingRouter -j ACCEPT 2>/dev/null || true
+    if ! iptables -C FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null; then
+      iptables -I FORWARD 1 -i BOOMRouter -j ACCEPT 2>/dev/null || true
     fi
-    if ! iptables -C FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null; then
-      iptables -I FORWARD 1 -o BoomingRouter -j ACCEPT 2>/dev/null || true
+    if ! iptables -C FORWARD -o BOOMRouter -j ACCEPT 2>/dev/null; then
+      iptables -I FORWARD 1 -o BOOMRouter -j ACCEPT 2>/dev/null || true
     fi
   fi
   # IPv6 双栈：配置里 ipv6 on 且内核提供 ip6tables 时放行 v6 FORWARD
   if [ -e /dev/net/tun ] &&
      grep -Eq '^[[:space:]]*ipv6[[:space:]]+on' "$CONF" 2>/dev/null &&
      command -v ip6tables >/dev/null 2>&1; then
-    if ! ip6tables -C FORWARD -i BoomingRouter -j ACCEPT 2>/dev/null; then
-      ip6tables -I FORWARD 1 -i BoomingRouter -j ACCEPT 2>/dev/null || true
+    if ! ip6tables -C FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null; then
+      ip6tables -I FORWARD 1 -i BOOMRouter -j ACCEPT 2>/dev/null || true
     fi
-    if ! ip6tables -C FORWARD -o BoomingRouter -j ACCEPT 2>/dev/null; then
-      ip6tables -I FORWARD 1 -o BoomingRouter -j ACCEPT 2>/dev/null || true
+    if ! ip6tables -C FORWARD -o BOOMRouter -j ACCEPT 2>/dev/null; then
+      ip6tables -I FORWARD 1 -o BOOMRouter -j ACCEPT 2>/dev/null || true
     fi
   fi
 }

@@ -28,7 +28,7 @@ function configureMailer(mailer) {
 
 /** 组装邮件正文（纯文本）。 */
 function buildEmailBody(title, body) {
-  const lines = [`【BoomingRouter 云平台】${title}`];
+  const lines = [`【BOOMRouter 云平台】${title}`];
   if (body) lines.push('', body);
   lines.push('', '—— 本邮件由系统自动发送，详情请登录控制台查看，请勿直接回复。');
   return lines.join('\n');

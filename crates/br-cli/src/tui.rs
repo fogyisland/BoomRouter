@@ -468,7 +468,7 @@ impl Terminal {
         let mut out = String::with_capacity(4096);
         out.push_str("\x1b[H\x1b[2J");
         let title = format!(
-            " BoomingRouter {} ",
+            " BOOMRouter {} ",
             env!("CARGO_PKG_VERSION")
         );
         out.push_str(&title);

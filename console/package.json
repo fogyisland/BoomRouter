@@ -2,7 +2,7 @@
   "name": "boomingrouter-pool-console",
   "version": "0.1.0",
   "private": true,
-  "description": "BoomingRouter 节点池 Web 控制台（零 npm 依赖；npm install → npm run build → npm start）",
+  "description": "BOOMRouter 节点池 Web 控制台（零 npm 依赖；npm install → npm run build → npm start）",
   "engines": {
     "node": ">=22.5"
   },

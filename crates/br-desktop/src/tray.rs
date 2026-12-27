@@ -43,7 +43,7 @@ mod windows_impl {
     const MENU_EXIT: u16 = 1003;
     /// 托盘事件发送端（消息窗口过程线程访问）。
     static EVENT_TX: OnceLock<mpsc::Sender<TrayEvent>> = OnceLock::new();
-    /// 网页管理面板 URL（来自 br.conf 的 api 地址，启动时注入）。
+    /// 网页管理面板 URL（来自 BOOMRouter.conf 的 api 地址，启动时注入）。
     static WEB_URL: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
     /// egui 上下文（窗口隐藏到托盘时用于立即唤醒 UI 线程处理 Show/Exit 事件）。
     static UI_CTX: OnceLock<egui::Context> = OnceLock::new();
@@ -56,12 +56,12 @@ mod windows_impl {
     }
 
     /// 主窗口标题（与 eframe::run_native / ViewportBuilder 保持一致）。
-    const MAIN_WINDOW_TITLE: &str = "BoomingRouter";
+    const MAIN_WINDOW_TITLE: &str = "BOOMRouter";
 
     /// 在**本进程内**按标题查找主窗口句柄。
     ///
     /// 用 EnumWindows + GetWindowThreadProcessId 过滤当前进程，避免命中同名窗口
-    /// （例如 WPF 客户端的主窗口标题也是 BoomingRouter）。
+    /// （例如 WPF 客户端的主窗口标题也是 BOOMRouter）。
     fn find_main_window() -> Option<HWND> {
         struct Search {
             pid: u32,
@@ -144,7 +144,7 @@ mod windows_impl {
             return;
         }
         unsafe {
-            let Ok(hwnd) = FindWindowW(w!("BoomingRouterDesktopTray"), PCWSTR::null()) else {
+            let Ok(hwnd) = FindWindowW(w!("BOOMRouterDesktopTray"), PCWSTR::null()) else {
                 return;
             };
             if hwnd.0.is_null() {
@@ -183,7 +183,7 @@ mod windows_impl {
             .set(event_tx)
             .expect("tray event channel already initialized");
         std::thread::Builder::new()
-            .name("br-desktop-tray".to_string())
+            .name("BOOMRouter-desktop-tray".to_string())
             .spawn(tray_thread)
             .expect("spawn tray thread");
         event_rx
@@ -199,9 +199,9 @@ mod windows_impl {
                     return;
                 }
             };
-            // 桌面端专用类名：br-daemon 的托盘类名同为 BoomingRouterTray，
+            // 桌面端专用类名：BOOMRouter-daemon 的托盘类名同为 BOOMRouterTray，
             // 跨进程 FindWindowW 会命中守护进程的窗口（气泡提示会打到错误图标上）。
-            let class_name = w!("BoomingRouterDesktopTray");
+            let class_name = w!("BOOMRouterDesktopTray");
             let class = WNDCLASSW {
                 // CS_DBLCLKS：不注册该类样式，系统永远不会发 WM_LBUTTONDBLCLK（双击只会被当成两次单击）。
                 style: CS_DBLCLKS,
@@ -217,7 +217,7 @@ mod windows_impl {
             let hwnd = match CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 class_name,
-                w!("BoomingRouter tray"),
+                w!("BOOMRouter tray"),
                 Default::default(),
                 0,
                 0,
@@ -277,7 +277,7 @@ mod windows_impl {
                 hIcon: icon,
                 ..Default::default()
             };
-            set_wide(&mut data.szTip, "BoomingRouter 桌面端");
+            set_wide(&mut data.szTip, "BOOMRouter 桌面端");
             if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
                 return Err("Shell_NotifyIconW NIM_ADD failed".to_string());
             }

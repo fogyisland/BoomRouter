@@ -1,8 +1,8 @@
-<Window x:Class="BoomingRouter.Desktop.MainWindow"
+<Window x:Class="BOOMRouter.Desktop.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
-        Title="BoomingRouter"
+        Title="BOOMRouter"
         Width="1200" Height="780"
         MinWidth="980" MinHeight="640"
         WindowStartupLocation="CenterScreen"
@@ -24,7 +24,7 @@
                 <StackPanel>
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
-                            <TextBlock Text="BoomingRouter" FontSize="20" FontWeight="SemiBold" />
+                            <TextBlock Text="BOOMRouter" FontSize="20" FontWeight="SemiBold" />
                             <TextBlock Text="自研 Rust 代理内核" Style="{StaticResource MutedText}" Margin="0,2,0,14" />
                             <StackPanel Orientation="Horizontal">
                                 <Ellipse x:Name="StatusDot" Width="10" Height="10"
@@ -51,7 +51,7 @@
                             </Grid>
                             <Button x:Name="ExitButton" Margin="0,8,0,0"
                                     Style="{StaticResource SecondaryButton}"
-                                    Content="退出 BoomingRouter" Click="OnExitClick" />
+                                    Content="退出 BOOMRouter" Click="OnExitClick" />
                         </StackPanel>
                     </Border>
 
@@ -135,7 +135,7 @@
                         <StackPanel>
                             <TextBlock Text="配置" Style="{StaticResource SectionTitle}" />
                             <TextBlock x:Name="ConfigPathText" Style="{StaticResource MutedText}"
-                                       Margin="0,6,0,10" Text="br.conf" />
+                                       Margin="0,6,0,10" Text="BOOMRouter.conf" />
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />

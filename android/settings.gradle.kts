@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "BoomingRouter"
+rootProject.name = "BOOMRouter"
 include(":app")

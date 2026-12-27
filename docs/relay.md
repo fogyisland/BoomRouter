@@ -1,6 +1,6 @@
-# BoomingRouter 云端节点池中继（br-relay）
+# BOOMRouter 云端节点池中继（BOOMRouter-relay）
 
-`br-relay` 是节点池的**服务端**：接收 agent（用户设备）的注册与心跳，并为普通客户端
+`BOOMRouter-relay` 是节点池的**服务端**：接收 agent（用户设备）的注册与心跳，并为普通客户端
 提供「经跳板出口」的隧道转发。
 
 ## 两个面
@@ -14,18 +14,18 @@
 
 ```bash
 # 1. 配置
-cat > br-relay.conf <<'EOF'
+cat > BOOMRouter-relay.conf <<'EOF'
 listen 0.0.0.0:9090
 tunnel 0.0.0.0:9443
 agent_token <与 agent 的 pool_token 相同的设备令牌>
 ticket_key <至少 16 字符的票据签名密钥>
-db /var/lib/br-relay/relay.db
+db /var/lib/BOOMRouter-relay/relay.db
 heartbeat_timeout 120
 max_conns_per_agent 64
 EOF
 
 # 2. 运行
-br-relay --config br-relay.conf
+BOOMRouter-relay --config BOOMRouter-relay.conf
 ```
 
 ## 控制面端点

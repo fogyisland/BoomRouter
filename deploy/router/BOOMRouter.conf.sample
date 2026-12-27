@@ -1,4 +1,4 @@
-# BoomingRouter 路由器版示例配置：复制成 /etc/boomingrouter/br.conf 后按需修改
+# BOOMRouter 路由器版示例配置：复制成 /etc/boomingrouter/BOOMRouter.conf 后按需修改
 # 局域网设备可直接把代理设为 <路由器IP>:10808（SOCKS5 / HTTP 混合入站）
 listen 0.0.0.0:10808
 # 控制面板：http://<路由器IP>:49090/ui

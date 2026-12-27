@@ -1,4 +1,4 @@
-# BoomingRouter 路由器版本
+# BOOMRouter 路由器版本
 
 面向 OpenWrt 与通用 Linux 路由器的静态二进制版本（musl，无 libc 依赖）。
 支持 `x86_64`（软路由 / 迷你主机）、`aarch64`（ARM64 路由器 / 树莓派 4+）、
@@ -8,16 +8,16 @@
 
 ```
 router/
-  x86_64-unknown-linux-musl/br-daemon
-  x86_64-unknown-linux-musl/br-cli
-  aarch64-unknown-linux-musl/br-daemon
-  aarch64-unknown-linux-musl/br-cli
-  armv7-unknown-linux-musleabihf/br-daemon
-  armv7-unknown-linux-musleabihf/br-cli
+  x86_64-unknown-linux-musl/BOOMRouter-daemon
+  x86_64-unknown-linux-musl/BOOMRouter-cli
+  aarch64-unknown-linux-musl/BOOMRouter-daemon
+  aarch64-unknown-linux-musl/BOOMRouter-cli
+  armv7-unknown-linux-musleabihf/BOOMRouter-daemon
+  armv7-unknown-linux-musleabihf/BOOMRouter-cli
   install.sh          一键安装脚本（root，OpenWrt / 通用 Linux）
-  br-daemon.init      OpenWrt procd 启动脚本
-  br-daemon.service   systemd 服务单元
-  br.conf.sample      路由器示例配置
+  BOOMRouter-daemon.init      OpenWrt procd 启动脚本
+  BOOMRouter-daemon.service   systemd 服务单元
+  BOOMRouter.conf.sample      路由器示例配置
   be6500/             小米 BE6500（MiWiFi 原厂固件）专用脚本与说明
   boomingrouter-be6500.tar.gz   脚本 + armv7 二进制的单文件部署包
 ```
@@ -32,28 +32,28 @@ sh install.sh
 ```
 
 脚本会按 `uname -m` 选择对应架构的二进制，安装到 `/usr/local/bin`，
-首次安装写入 `/etc/boomingrouter/br.conf`，并注册系统服务
+首次安装写入 `/etc/boomingrouter/BOOMRouter.conf`，并注册系统服务
 （OpenWrt 用 procd，systemd 发行版用 systemd）。
 
 卸载：
 
 ```sh
 # OpenWrt
-/etc/init.d/br-daemon stop
-/etc/init.d/br-daemon disable
-rm -f /etc/init.d/br-daemon /usr/local/bin/br-daemon /usr/local/bin/br-cli
+/etc/init.d/BOOMRouter-daemon stop
+/etc/init.d/BOOMRouter-daemon disable
+rm -f /etc/init.d/BOOMRouter-daemon /usr/local/bin/BOOMRouter-daemon /usr/local/bin/BOOMRouter-cli
 rm -rf /etc/boomingrouter
 
 # systemd
-systemctl disable --now br-daemon
-rm -f /etc/systemd/system/br-daemon.service
+systemctl disable --now BOOMRouter-daemon
+rm -f /etc/systemd/system/BOOMRouter-daemon.service
 systemctl daemon-reload
 ```
 
 ## 配置
 
-编辑 `/etc/boomingrouter/br.conf`，填入节点（`node vless://...`），
-改完后执行 `/etc/init.d/br-daemon restart`（systemd：`systemctl restart br-daemon`）。
+编辑 `/etc/boomingrouter/BOOMRouter.conf`，填入节点（`node vless://...`），
+改完后执行 `/etc/init.d/BOOMRouter-daemon restart`（systemd：`systemctl restart BOOMRouter-daemon`）。
 
 - 局域网设备把代理设为 `<路由器IP>:10808`（SOCKS5 / HTTP 混合入站）。
 - Web 控制面板：`http://<路由器IP>:9090/ui`。
@@ -67,9 +67,9 @@ systemctl daemon-reload
 
 配置 `tun on` 后，守护进程会：
 
-1. 打开 `/dev/net/tun`，创建名为 `BoomingRouter`（可用 `tun <名称>` 修改）的 TUN 接口；
+1. 打开 `/dev/net/tun`，创建名为 `BOOMRouter`（可用 `tun <名称>` 修改）的 TUN 接口；
 2. 给接口配置 `10.0.0.1/24`，并建立独立策略路由表 `2022`：
-   - 默认路由 `dev BoomingRouter table 2022`；
+   - 默认路由 `dev BOOMRouter table 2022`；
    - 代理服务器地址的 `/32` 主机路由（经原网关直连，避免回环）；
 3. 添加策略规则：
    - `pref 2021 iif lo lookup main`：**本机**发出的流量继续走主路由表（守护进程自身出站、
@@ -89,7 +89,7 @@ Linux 上的地址、路由与策略规则全部通过 `NETLINK_ROUTE`（rtnetli
   打印警告并自动跳过 TUN，本地代理端口继续可用。
 - **开启转发**：`sysctl -w net.ipv4.ip_forward=1`，并写入 `/etc/sysctl.conf` 持久化。
 - **防火墙**：LAN → WAN 的转发链默认允许（OpenWrt 默认 `ACCEPT`）；
-  TUN 接口 `BoomingRouter` 属于 WAN 区域时，如需由防火墙统一放行，可把它加入 WAN 区域。
+  TUN 接口 `BOOMRouter` 属于 WAN 区域时，如需由防火墙统一放行，可把它加入 WAN 区域。
 - **DNS**：TUN 对目标端口 53 的 UDP 报文强制直连（`dnsmasq` 等本机解析器也走主路由表），
   因此域名解析不会被代理，也不会被 TUN 捕获形成回环。
 
@@ -104,7 +104,7 @@ Linux 上的地址、路由与策略规则全部通过 `NETLINK_ROUTE`（rtnetli
 
 - TUN 只处理 IPv4 的 TCP / UDP；IPv6 报文会被丢弃。
 - 路由器本机自身流量不走 TUN；如需让本机进程走代理，请为对应程序设置
-  `HTTP_PROXY=http://127.0.0.1:10808`，或直接使用 `br-cli` 的 `system-proxy`（仅 Windows）。
+  `HTTP_PROXY=http://127.0.0.1:10808`，或直接使用 `BOOMRouter-cli` 的 `system-proxy`（仅 Windows）。
 - 路由器版本没有系统托盘、系统代理与开机自启（由系统服务负责自启）。
 
 ## 自行交叉编译

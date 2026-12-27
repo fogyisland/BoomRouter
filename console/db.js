@@ -255,7 +255,7 @@ function ensureColumns(db, table, columns) {
 
 function seedDefaultSettings(db) {
   const ins = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
-  ins.run('site_notice', '欢迎使用 BoomingRouter Cloud！请先开通月度宽带套餐或申请贡献者设备 Token。');
+  ins.run('site_notice', '欢迎使用 BOOMRouter Cloud！请先开通月度宽带套餐或申请贡献者设备 Token。');
   ins.run('min_payout_cents', '1000');
   ins.run('default_share_pct', '70');
   ins.run('allow_register', '1');

@@ -3,7 +3,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
-namespace BoomingRouter.Desktop.Services;
+namespace BOOMRouter.Desktop.Services;
 
 /// <summary>本地控制接口的客户端（地址来自配置文件 `api` 指令，可动态切换）。</summary>
 public sealed class ApiClient : IDisposable

@@ -285,7 +285,7 @@ pub async fn connect_http(
         format!("{host}:{port}")
     };
     let mut request = format!(
-        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nUser-Agent: BoomingRouter/0.1\r\nProxy-Connection: keep-alive\r\n"
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nUser-Agent: BOOMRouter/0.1\r\nProxy-Connection: keep-alive\r\n"
     );
     if let Some(user) = &username {
         let credentials = base64::engine::general_purpose::STANDARD

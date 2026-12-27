@@ -1,4 +1,4 @@
-//! BoomingRouter 核心库。
+//! BOOMRouter 核心库。
 //!
 //! 分层约定（自底向上）：
 //!

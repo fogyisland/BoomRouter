@@ -1,4 +1,4 @@
-//! BoomingRouter 守护进程库。
+//! BOOMRouter 守护进程库。
 //!
 //! 启动顺序：初始化日志 → 加载配置 → 并行启动入站监听、控制接口、配置热重载监视、
 //! 后台任务（日志落库、流量采样与历史清理、自动测速、订阅定时更新）。
@@ -39,7 +39,7 @@ pub fn init_logging() -> Arc<log::Hub> {
     if let Ok(level) = std::env::var("BR_LOG_LEVEL") {
         match Level::parse(&level) {
             Some(parsed) => config.min_level = parsed,
-            None => eprintln!("br-daemon: ignoring invalid BR_LOG_LEVEL={level:?}"),
+            None => eprintln!("BOOMRouter-daemon: ignoring invalid BR_LOG_LEVEL={level:?}"),
         }
     }
     log::init(config)
@@ -69,7 +69,7 @@ async fn run_inner(
     let hub = init_logging();
     let state = AppState::new(config_path)?;
     let runtime = state.runtime();
-    br_core::info!("BoomingRouter daemon {} starting", env!("CARGO_PKG_VERSION"));
+    br_core::info!("BOOMRouter daemon {} starting", env!("CARGO_PKG_VERSION"));
     br_core::info!("config: {}", state.config_path.display());
     if !state.config_path.exists() {
         br_core::warn!(
@@ -185,7 +185,7 @@ fn start_tray(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
 
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<win::tray::TrayAction>();
     let options = win::tray::TrayOptions {
-        tip: format!("BoomingRouter (面板 http://{api}/ui)"),
+        tip: format!("BOOMRouter (面板 http://{api}/ui)"),
         panel_url: format!("http://{api}/ui"),
     };
     let thread_state = tray_state.clone();
@@ -193,7 +193,7 @@ fn start_tray(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
         .name("br-tray".to_string())
         .spawn(move || {
             if let Err(error) = win::tray::run(sender, options, thread_state) {
-                eprintln!("br-daemon: system tray unavailable: {error}");
+                eprintln!("BOOMRouter-daemon: system tray unavailable: {error}");
             }
         })
         .ok()?;

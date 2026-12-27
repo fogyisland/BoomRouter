@@ -1,18 +1,18 @@
-# BoomingRouter
+# BOOMRouter
 
 轻量级代理客户端（Windows 桌面 / 路由器 / Android）：目标是替代结构复杂、长时间运行后越来越卡的 v2rayNG。
 代理内核完全自研（Rust），不依赖 Xray-core / sing-box 进程，也不依赖外部 TLS 库的握手实现。
 
 同一套内核提供三种形态：
 
-- **Windows 桌面版**：WPF 图形客户端 `BoomingRouter.exe`（`wpf/BoomingRouter.Desktop/`，启动/停止守护进程、
-  状态与流量卡片、节点切换、内嵌 WebView2 面板、托盘图标），底层是 `br-daemon.exe` + `br-cli.exe`
-  （系统托盘、系统代理、开机自启、TUN）。另有纯 Rust 轻量客户端 `br-desktop.exe`
+- **Windows 桌面版**：WPF 图形客户端 `BOOMRouter.exe`（`wpf/BOOMRouter.Desktop/`，启动/停止守护进程、
+  状态与流量卡片、节点切换、内嵌 WebView2 面板、托盘图标），底层是 `BOOMRouter-daemon.exe` + `BOOMRouter-cli.exe`
+  （系统托盘、系统代理、开机自启、TUN）。另有纯 Rust 轻量客户端 `BOOMRouter-desktop.exe`
   （`crates/br-desktop/`，egui + Win32 托盘，节点列表/测速/切换/流量统计/系统代理三态）。
 - **路由器版**：`Up/Linux/` 下的 musl 静态二进制（x86_64 / aarch64 / armv7），
   带 `install.sh`、OpenWrt procd 与 systemd 服务脚本，见 `deploy/router/README.md`；
   小米 BE6500（MiWiFi 原厂固件）专用部署见 `deploy/router/be6500/README.md`。
-- **Android 版**：`BoomingRouter.apk`（`VpnService` + JNI 嵌入守护进程 + WebView 面板），
+- **Android 版**：`BOOMRouter.apk`（`VpnService` + JNI 嵌入守护进程 + WebView 面板），
   见 `deploy/android/README.md`。
 
 ## 功能总览
@@ -55,7 +55,7 @@
 - 节点导入与**订阅**（明文或整体 Base64 链接列表、Clash / Clash Meta YAML），支持**定时自动更新**。
 - **自动选优 / 故障切换**：按测速延迟与失败次数挑选节点，单节点失败自动换节点重试。
 - **本地控制接口**（HTTP，可选 `api_token` 鉴权）+ 内嵌 **Web 管理面板**（`/ui`）。
-- **CLI 工具** `br-cli`：节点、规则、订阅、测速、统计、历史、开关系统代理等。
+- **CLI 工具** `BOOMRouter-cli`：节点、规则、订阅、测速、统计、历史、开关系统代理等。
 
 ### 桌面与系统能力
 
@@ -64,14 +64,14 @@
 - **开机自启**：`HKCU\...\CurrentVersion\Run` 注册项。
 - **桌面快捷方式**：通过 `IShellLinkW` 生成 `.lnk`。
 - **系统托盘图标**：右键菜单可打开面板、开关系统代理 / 开机自启、退出守护进程。
-- **终端管理界面（TUI）**：`br-cli tui`，实时展示节点、流量、规则与日志。
+- **终端管理界面（TUI）**：`BOOMRouter-cli tui`，实时展示节点、流量、规则与日志。
 - **TUN 透明代理**：IPv4 / IPv6 双栈的 TCP / UDP 经代理转发（需要管理员权限与 `wintun.dll`）；
   内置 DNS 内核劫持 53 端口查询（A / AAAA + 缓存），`ipv6 on` 开启双栈路由。
 
 ### 云端节点池（跳板，高风险）
 
 - **agent 侧**：`br-core::pool::relay_agent` 主动连接中继、按需建立出口隧道（私网阻断双端校验）。
-- **服务端** `br-relay`（`crates/br-relay/`）：控制面（注册 / 心跳 / 注销、节点列表、隧道票据）
+- **服务端** `BOOMRouter-relay`（`crates/br-relay/`）：控制面（注册 / 心跳 / 注销、节点列表、隧道票据）
   + 数据面（agent 反向隧道、四层转发、私网阻断、负载调度），详见 docs/relay.md。
 
 - 本机在**连接 WiFi** 时可注册为云端节点池里的「跳板节点」，为他人提供出口；
@@ -90,17 +90,17 @@ crates/br-core/    协议与核心实现（TLS/REALITY、VLESS、Trojan、Shadow
                    SOCKS5/HTTP 入站握手、中继、HTTP 客户端、节点模型与链接解析）
 crates/br-daemon/  守护进程：混合入站监听、本地控制接口、状态与热重载、TUN（Windows Wintun / Linux /dev/net/tun）、
                    节点池（跳板）接入与 WiFi 判定
-crates/br-cli/     命令行工具（br-cli）与终端管理界面
+crates/br-cli/     命令行工具（BOOMRouter-cli）与终端管理界面
 crates/br-desktop/ 纯 Rust 桌面客户端（egui + Win32 托盘，连接 daemon 控制接口）
 crates/br-android/ Android JNI 桥：把守护进程嵌入 VpnService（cdylib）
 android/           Android Gradle 工程（VpnService + WebView 面板）
-wpf/BoomingRouter.Desktop/  Windows 桌面图形客户端（.NET 8 WPF + WebView2）
+wpf/BOOMRouter.Desktop/  Windows 桌面图形客户端（.NET 8 WPF + WebView2）
 deploy/router/     路由器安装脚本、OpenWrt procd / systemd 服务、示例配置与说明
 deploy/router/be6500/  小米 BE6500（MiWiFi 原厂固件）专用安装/守护/卸载脚本与说明
 deploy/android/    Android 版说明
 scripts/build.ps1         Windows 唯一构建入口
 scripts/package.ps1       质量门禁 + 生成 Up/ 部署包
-scripts/build-wpf.ps1     构建 WPF 图形客户端并合并 br-daemon / br-cli
+scripts/build-wpf.ps1     构建 WPF 图形客户端并合并 BOOMRouter-daemon / BOOMRouter-cli
 scripts/build-android.ps1 交叉编译 br-android 并输出 jniLibs
 scripts/build-router.sh   在 WSL / Linux 交叉编译路由器 musl 二进制
 scripts/check-router.sh   在 WSL 中对 Linux 目标做 cargo check
@@ -126,7 +126,7 @@ scripts/check-router.sh   在 WSL 中对 Linux 目标做 cargo check
 .\scripts\build.ps1 test -- -p br-core
 ```
 
-构建产物位于 `target\x86_64-pc-windows-gnu\<profile>\br-daemon.exe` 与 `br-cli.exe`。
+构建产物位于 `target\x86_64-pc-windows-gnu\<profile>\BOOMRouter-daemon.exe` 与 `BOOMRouter-cli.exe`。
 
 `build.ps1` 说明：
 
@@ -156,29 +156,29 @@ scripts/check-router.sh   在 WSL 中对 Linux 目标做 cargo check
 Up/
 ├── README.md
 ├── Windows/           # Windows 桌面端
-│   ├── br-daemon.exe / br-cli.exe / br-desktop.exe / br.conf.sample
+│   ├── BOOMRouter-daemon.exe / BOOMRouter-cli.exe / BOOMRouter-desktop.exe / BOOMRouter.conf.sample
 │   ├── wpf/           # WPF 图形客户端（内嵌 daemon / cli / WebView2 资源）
-│   └── BoomingRouter-Windows.zip   # wpf/ 的压缩包，便于分发
+│   └── BOOMRouter-Windows.zip   # wpf/ 的压缩包，便于分发
 ├── Android/
-│   └── BoomingRouter.apk           # Android 安装包
+│   └── BOOMRouter.apk           # Android 安装包
 ├── Linux/             # 路由器 / Linux 服务器
 │   ├── x86_64-unknown-linux-musl/ · aarch64-…/ · armv7-…/  # 三架构静态二进制
-│   ├── install.sh · br-daemon.service · br-daemon.init · br.conf.sample
+│   ├── install.sh · BOOMRouter-daemon.service · BOOMRouter-daemon.init · BOOMRouter.conf.sample
 │   ├── be6500/        # 小米 BE6500 专用脚本
 │   └── boomingrouter-be6500.tar.gz
-└── RelayServer/       # 公网服务器整包：br-relay（Windows + Linux 三架构）
+└── RelayServer/       # 公网服务器整包：BOOMRouter-relay（Windows + Linux 三架构）
                         # + Node Web 控制台 + nginx 样例 + 部署指南
 ```
 
-`br-desktop.exe` 是纯 Rust（egui）桌面客户端：与 daemon 同目录放一份 `br.conf`
-（或位于 `%APPDATA%\BoomingRouter\br.conf`）即可运行，自动读取其中的 `api` 与
+`BOOMRouter-desktop.exe` 是纯 Rust（egui）桌面客户端：与 daemon 同目录放一份 `BOOMRouter.conf`
+（或位于 `%APPDATA%\BOOMRouter\BOOMRouter.conf`）即可运行，自动读取其中的 `api` 与
 `api_token` 连接控制接口。提供节点列表 / 全部测速 / 节点切换 / 流量统计，
 以及系统代理三态切换（直连 / PAC / 全局）。关闭窗口即最小化到托盘，
 托盘右键可恢复窗口或退出。
 
 ## 配置
 
-默认配置文件为当前目录的 `br.conf`，可用 `--config <path>` / `-c` 或环境变量 `BR_CONFIG` 指定。
+默认配置文件为当前目录的 `BOOMRouter.conf`，可用 `--config <path>` / `-c` 或环境变量 `BR_CONFIG` 指定。
 配置为行式文本，`#` 开头为注释，空行忽略（兼容 UTF-8 BOM）：
 
 ```text
@@ -195,7 +195,7 @@ rule process:chrome.exe direct
 - `listen <addr>`：混合 SOCKS5 / HTTP 代理监听地址，修改后需重启守护进程生效。
 - `api <addr>`：本地控制接口监听地址。
 - `selected <name>`：当前选中节点名；`proxy` 的流量使用该节点。
-- `subscription <url>`：订阅地址（`br-cli sub update` 拉取并替换节点）。
+- `subscription <url>`：订阅地址（`BOOMRouter-cli sub update` 拉取并替换节点）。
 - `sub_interval <秒>`：订阅自动更新间隔（`0` 表示只手动更新）。
 - `default <action>`：未命中任何规则时的动作，`direct | proxy | block`。
 - `api_token <token>`：控制接口访问令牌（留空表示不校验，仅接受回环连接）。
@@ -220,7 +220,7 @@ rule process:chrome.exe direct
   - `pool_token <token>`：设备令牌（注册接口鉴权，仅保存在本地配置，不要泄露）。
   - `pool_name <name>`：节点池中展示的名称（默认主机名）。
   - `pool_agent_id <id>`：agent 稳定标识（默认自动生成并回写）。
-  需要管理员权限，并把 `wintun.dll`（<https://www.wintun.net/>）放在 `br-daemon.exe` 同目录。
+  需要管理员权限，并把 `wintun.dll`（<https://www.wintun.net/>）放在 `BOOMRouter-daemon.exe` 同目录。
   启用后守护进程会自动完成系统侧的配置，并在退出时全部回滚：
   - 给适配器配置 `10.0.0.1/24`（`ipv6 on` 时额外配置 `fd00:4242:4242::1/64`），
     并把接口度量值调到 `5`；
@@ -260,7 +260,7 @@ rule process:chrome.exe direct
 ## 命令行
 
 ```
-br-cli [--config <path>] <command> [args]
+BOOMRouter-cli [--config <path>] <command> [args]
 
   run                        前台启动守护进程
   nodes [list|add|select|remove]
@@ -321,12 +321,12 @@ br-cli [--config <path>] <command> [args]
 
 ## 端口配置（.env）
 
-端口的**单一来源**是 `.env`（与 `br.conf` / `br-relay.conf` 同目录），优先级高于配置文件：
+端口的**单一来源**是 `.env`（与 `BOOMRouter.conf` / `BOOMRouter-relay.conf` 同目录），优先级高于配置文件：
 
 | 位置 | 文件 | 作用 |
 | --- | --- | --- |
-| 客户端 | `%APPDATA%\BoomingRouter\.env` | 守护进程按 `BR_API` 监听，桌面端按同一个值连接 |
-| 云端 Relay | `/opt/br-relay/.env` | br-relay 的 `BR_RELAY_LISTEN` / `BR_RELAY_TUNNEL` |
+| 客户端 | `%APPDATA%\BOOMRouter\.env` | 守护进程按 `BR_API` 监听，桌面端按同一个值连接 |
+| 云端 Relay | `/opt/BOOMRouter-relay/.env` | BOOMRouter-relay 的 `BR_RELAY_LISTEN` / `BR_RELAY_TUNNEL` |
 
 支持的键（大小写不敏感，`BR_API_PORT` 这类只给端口时 host 沿用配置文件）：
 
@@ -336,7 +336,7 @@ BR_API=127.0.0.1:19091        # 控制接口完整地址（守护进程监听 + 
 BR_API_PORT=19091             # 只改端口
 BR_LISTEN=127.0.0.1:10810     # 代理入站地址（系统代理 / PAC 指向它）
 BR_LISTEN_PORT=10810
-BR_API_TOKEN=                  # 控制接口令牌（覆盖 br.conf）
+BR_API_TOKEN=                  # 控制接口令牌（覆盖 BOOMRouter.conf）
 
 # 云端 Relay 侧
 BR_RELAY_LISTEN=127.0.0.1:9090   # 控制面（设备端注册 / 心跳）
@@ -346,13 +346,13 @@ BR_RELAY_TUNNEL_PORT=9443
 BR_RELAY_AGENT_TOKEN=             # 三个密钥：留空则由 install.sh 随机生成
 BR_RELAY_API_TOKEN=
 BR_RELAY_TICKET_KEY=
-BR_RELAY_DB=/var/lib/br-relay/relay.db
+BR_RELAY_DB=/var/lib/BOOMRouter-relay/relay.db
 ```
 
 - 改完需**重启对应进程**（端口是监听参数，不能热改）；`reload` 接口不会改变已绑定的端口。
-- br-relay 的数据面地址会随注册 / 心跳 / 票据响应下发给前端，**改端口后前端自动跟随**，客户端无需改配置；
+- BOOMRouter-relay 的数据面地址会随注册 / 心跳 / 票据响应下发给前端，**改端口后前端自动跟随**，客户端无需改配置；
   服务器上只有控制台的 `relay_url` 需要与之对齐（`install.sh` 会自动按 `.env` 生成）。
-- 模板见 `br.env.sample`（客户端首次运行时自动复制为 `.env`）。
+- 模板见 `BOOMRouter.env.sample`（客户端首次运行时自动复制为 `.env`）。
 
 ## Android 与路由器版本构建
 
@@ -362,8 +362,8 @@ BR_RELAY_DB=/var/lib/br-relay/relay.db
 
 # Android：打包 APK（需要 Android SDK / NDK 与 JDK 17）
 powershell -ExecutionPolicy Bypass -File D:\packageAPK\package-apk.ps1 `
-    -ProjectDir "E:\ToolDevelop\BoomingRouter\android" -BuildType release `
-    -OutputFile "E:\ToolDevelop\BoomingRouter\dist\android\BoomingRouter.apk"
+    -ProjectDir "E:\ToolDevelop/BoomingRouter\android" -BuildType release `
+    -OutputFile "E:\ToolDevelop/BoomingRouter\dist\android\BOOMRouter.apk"
 ```
 
 ```bash
@@ -375,19 +375,19 @@ bash scripts/check-router.sh armv7-unknown-linux-musleabihf
 ```
 
 ```powershell
-# Windows 图形客户端：发布 WPF 并合并 br-daemon / br-cli，产出 dist\wpf\app 与 zip
+# Windows 图形客户端：发布 WPF 并合并 BOOMRouter-daemon / BOOMRouter-cli，产出 dist\wpf\app 与 zip
 .\scripts\build-wpf.ps1
 ```
 
 `package.ps1` 的打包范围：
 
-- `dist/router/` 与 `dist/android/BoomingRouter.apk` 是**拷贝**（不会重建）——改了 Rust 代码后必须先按上面
+- `dist/router/` 与 `dist/android/BOOMRouter.apk` 是**拷贝**（不会重建）——改了 Rust 代码后必须先按上面
   的命令重建，否则 `Up/` 里会混入旧产物。
 - `dist/wpf/` 由 `package.ps1` **自动重建**（检测到 `dotnet` 即调用 `scripts\build-wpf.ps1`，取刚同步的
-  `Up\Windows\br-daemon.exe`），随后对 zip 内嵌的 `br-daemon.exe` / `br-cli.exe` / `br.conf.sample`
+  `Up\Windows\BOOMRouter-daemon.exe`），随后对 zip 内嵌的 `BOOMRouter-daemon.exe` / `BOOMRouter-cli.exe` / `BOOMRouter.conf.sample`
   做 SHA-256 一致性门禁，不一致直接失败，杜绝「GUI 套件里的守护进程比 `Up\Windows` 旧一版」。
   没有 `dotnet` 时不会打包可能过期的 zip（仅在一致性校验通过时才收进 `Up/`）。
-- `Up\Windows\br.conf.sample` 优先取仓库根的 `br.conf.sample`（单一来源），缺失时才用脚本内置模板。
+- `Up\Windows\BOOMRouter.conf.sample` 优先取仓库根的 `BOOMRouter.conf.sample`（单一来源），缺失时才用脚本内置模板。
 
 ## 已知限制
 
@@ -398,7 +398,7 @@ bash scripts/check-router.sh armv7-unknown-linux-musleabihf
   （上游物理网络无 IPv6 时自动降级为仅 IPv4）。TCP 不处理 IPv6 扩展头链
   （带 Fragment / Routing 头的报文会被丢弃，普通流量不受影响）。
 - TUN 模式（Windows）依赖 `wintun.dll` 与管理员权限；本仓库不附带该 DLL，请自行从
-  <https://www.wintun.net/> 下载后放在 `br-daemon.exe` 同目录。
+  <https://www.wintun.net/> 下载后放在 `BOOMRouter-daemon.exe` 同目录。
 - TUN 模式（Linux / 路由器）依赖 `/dev/net/tun`（OpenWrt 需 `kmod-tun`）与 root / CAP_NET_ADMIN；
   地址、路由与策略规则通过 rtnetlink 直接下发，不依赖 `ip` 命令；本机流量不走 TUN。
 - TUN 模式下 UDP 53 的 DNS 查询由内置 DNS 内核劫持解析（A / AAAA，带缓存），

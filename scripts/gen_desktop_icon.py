@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""生成 BoomingRouter 桌面端应用图标 br-icon.ico。
+"""生成 BOOMRouter 桌面端应用图标 br-icon.ico。
 
 设计：深色圆角方块底 + 青色广播信号（中心圆点 + 两道上弧），32 位 BGRA 原始帧。
 ICO 结构手工构造（不使用 PNG 帧压缩），便于 Rust 侧用极小解析器读取。

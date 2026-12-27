@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# BoomingRouter 路由器版本构建脚本（在 WSL / Linux 上运行）
+# BOOMRouter 路由器版本构建脚本（在 WSL / Linux 上运行）
 #
 # 交叉编译目标：
 #   x86_64-unknown-linux-musl      (x86_64 软路由 / 迷你主机)
 #   aarch64-unknown-linux-musl     (ARM64 路由器 / 树莓派 4+)
 #   armv7-unknown-linux-musleabihf (32 位 ARM 路由器 / 树莓派 2/3)
 #
-# 产物：dist/router/<triple>/br-daemon 与 br-cli（静态链接，无 libc 依赖）。
+# 产物：dist/router/<triple>/BOOMRouter-daemon 与 BOOMRouter-cli（静态链接，无 libc 依赖）。
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -44,11 +44,11 @@ build_one() {
   cargo build --release --manifest-path "$ROOT/Cargo.toml" --target "$triple" -p br-daemon -p br-cli -p br-relay
 
   mkdir -p "$DIST/$triple"
-  cp "$CARGO_TARGET_DIR/$triple/release/br-daemon" "$DIST/$triple/br-daemon"
-  cp "$CARGO_TARGET_DIR/$triple/release/br-cli" "$DIST/$triple/br-cli"
-cp "$CARGO_TARGET_DIR/$triple/release/br-relay" "$DIST/$triple/br-relay"
-  chmod +x "$DIST/$triple/br-daemon" "$DIST/$triple/br-cli" "$DIST/$triple/br-relay"
-  ls -lh "$DIST/$triple/br-daemon" "$DIST/$triple/br-cli" "$DIST/$triple/br-relay"
+  cp "$CARGO_TARGET_DIR/$triple/release/BOOMRouter-daemon" "$DIST/$triple/BOOMRouter-daemon"
+  cp "$CARGO_TARGET_DIR/$triple/release/BOOMRouter-cli" "$DIST/$triple/BOOMRouter-cli"
+cp "$CARGO_TARGET_DIR/$triple/release/BOOMRouter-relay" "$DIST/$triple/BOOMRouter-relay"
+  chmod +x "$DIST/$triple/BOOMRouter-daemon" "$DIST/$triple/BOOMRouter-cli" "$DIST/$triple/BOOMRouter-relay"
+  ls -lh "$DIST/$triple/BOOMRouter-daemon" "$DIST/$triple/BOOMRouter-cli" "$DIST/$triple/BOOMRouter-relay"
 }
 
 # 只构建指定目标：./build-router.sh aarch64-unknown-linux-musl

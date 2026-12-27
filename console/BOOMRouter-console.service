@@ -1,10 +1,10 @@
 [Unit]
-Description=BoomingRouter Pool Web Console
+Description=BOOMRouter Pool Web Console
 After=network.target
 
 [Service]
 Type=simple
-# 按实际部署路径调整 WorkingDirectory 与 br-relay 的启动顺序。
+# 按实际部署路径调整 WorkingDirectory 与 BOOMRouter-relay 的启动顺序。
 WorkingDirectory=/opt/br-console
 ExecStart=/usr/bin/node /opt/br-console/server.js
 Restart=on-failure

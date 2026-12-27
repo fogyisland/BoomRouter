@@ -1,17 +1,17 @@
-# BoomingRouter 节点池 Web 控制台
+# BOOMRouter 节点池 Web 控制台
 
 部署在云端、面向浏览器的节点池注册与管理页面。**零 npm 依赖**（`npm install` 不需要联网装包），
 但持久化用 Node 内置 `node:sqlite`：**需要 Node.js >= 22.5**（>= 23.4 免 flag；
 22.5 ~ 23.3 由 `scripts/start.js` 自动带 `--experimental-sqlite` 重启）。
 
 ```
-浏览器 ──HTTP──> console(server.js, :8089) ──HTTP──> br-relay 控制面(:9090)
+浏览器 ──HTTP──> console(server.js, :8089) ──HTTP──> BOOMRouter-relay 控制面(:9090)
 ```
 
 - `agent_token` / `api_token` 只保存在 console 服务端，浏览器永远不接触令牌；
 - 设备接入与票据签发（`/agents/*`、`/relay/*`）由 console 充当网关：校验设备 Token 与订阅状态后
-  转发给 br-relay，因此 **console 不可用时设备无法注册**；
-- br-relay 数据面（`tunnel :9443`）与本控制台无关，浏览器只走控制面；
+  转发给 BOOMRouter-relay，因此 **console 不可用时设备无法注册**；
+- BOOMRouter-relay 数据面（`tunnel :9443`）与本控制台无关，浏览器只走控制面；
 - `console_password` **已废弃**（仅在 `admin_password` 为空时作为初始管理员密码的回退）；
   真正的门禁是账号体系（`admin_username` / `admin_password` + 会话 Cookie）；
 - 默认端口 `8089` 定义在 `package.json`（`npm start` / `node scripts/start.js` 生效），覆盖优先级：
@@ -19,6 +19,17 @@
   `config.port` > `8089`；
 - 生产环境建议 nginx 反代统一入口，见 `deploy/relay-server/nginx.sample.conf`；
   `force_https=true` 时反代**必须**转发 `X-Forwarded-Proto`，否则 GET 会 308 循环、POST 返回 400。
+
+## 启动入口（一个进程拉起全部服务）
+
+`npm start`（= `node scripts/start.js`）是**唯一入口**：
+
+- 处理 Node 版本差异：>= 23.4 免 flag 直接启动；22.5 ~ 23.3 自动带 `--experimental-sqlite` 重启；
+  < 22.5 给出可读报错（不再抛 "Cannot find module 'node:sqlite'"）。
+- 可选托管 `BOOMRouter-relay` 子进程：启动器按 `BOOM_ROUTER_RELAY_BIN` /
+  `BOOM_ROUTER_RELAY_CONFIG`（缺省时在控制台同目录 / 上级目录探测 `BOOMRouter-relay[.exe]`
+  与同名 `.conf`）拉起 relay，relay 日志转发到同一进程输出，控制台退出时子进程一并结束。
+  → 云端**一个 Node 进程**即可同时提供控制台与节点池中继。
 
 ## 功能
 
@@ -31,15 +42,15 @@
 
 ## 部署（Linux VPS）
 
-1. 上传 `console/` 目录到服务器，例如 `/opt/br-console/`（`public/` 必须与 `server.js` 同在）；
+1. 上传 `console/` 目录到服务器，例如 `/opt/BOOMRouter-console/`（`public/` 必须与 `server.js` 同在）；
 2. 准备配置：
 
    ```bash
-   cd /opt/br-console
+   cd /opt/BOOMRouter-console
    cp config.sample.json config.json
    # 编辑 config.json：
-   #   relay_url       → br-relay 控制面地址（同机即 http://127.0.0.1:9090）
-   #   agent_token     → 与 br-relay.conf 的 agent_token 一致
+   #   relay_url       → BOOMRouter-relay 控制面地址（同机即 http://127.0.0.1:9090）
+   #   agent_token     → 与 BOOMRouter-relay.conf 的 agent_token 一致
    #   console_password→ 强口令（公网部署必填！）
    ```
 
@@ -47,9 +58,9 @@
 4. systemd 常驻：
 
    ```bash
-   sudo cp br-console.service /etc/systemd/system/
+   sudo cp BOOMRouter-console.service /etc/systemd/system/
    sudo systemctl daemon-reload
-   sudo systemctl enable --now br-console
+   sudo systemctl enable --now BOOMRouter-console
    ```
 
 5. 防火墙放行 `8088/tcp`（或用 Caddy/nginx 反代加 HTTPS，见下）。
@@ -57,7 +68,7 @@
 ## 安全建议
 
 - **公网部署必须设置 `console_password`**，否则任何能访问该端口的人都能查看成员并签发票据；
-- 建议用 Caddy/nginx 反代 8088 提供 HTTPS（口令与数据明文过网的风险同 br-relay 控制面）；
+- 建议用 Caddy/nginx 反代 8088 提供 HTTPS（口令与数据明文过网的风险同 BOOMRouter-relay 控制面）；
 - `config.json` 含令牌，权限收紧：`chmod 600 config.json`，且不要提交到仓库；
 - 环境变量（`BR_AGENT_TOKEN` 等）优先级高于 config.json，适合配合 systemd `Environment=` 使用。
 
@@ -65,9 +76,9 @@
 
 | 字段 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `relay_url` | `BR_RELAY_URL` | 无（必填） | br-relay 控制面地址 |
-| `agent_token` | `BR_AGENT_TOKEN` | 无（必填） | 与 br-relay.conf `agent_token` 一致 |
-| `api_token` | `BR_API_TOKEN` | 空 | 与 br-relay.conf `api_token` 一致（客户端接口令牌，可空） |
+| `relay_url` | `BR_RELAY_URL` | 无（必填） | BOOMRouter-relay 控制面地址 |
+| `agent_token` | `BR_AGENT_TOKEN` | 无（必填） | 与 BOOMRouter-relay.conf `agent_token` 一致 |
+| `api_token` | `BR_API_TOKEN` | 空 | 与 BOOMRouter-relay.conf `api_token` 一致（客户端接口令牌，可空） |
 | `console_password` | `BR_CONSOLE_PASSWORD` | 空 | 页面访问口令（公网部署必填） |
 | `host` | `BR_CONSOLE_HOST` | `0.0.0.0` | 监听地址 |
 | `port` | `BR_CONSOLE_PORT` | `8089`（来自 package.json） | 监听端口 |
@@ -76,7 +87,7 @@
 
 ## API（console 自身）
 
-| 方法 | 路径 | 代理到 br-relay |
+| 方法 | 路径 | 代理到 BOOMRouter-relay |
 | --- | --- | --- |
 | GET | `/` | 管理页面 |
 | GET | `/api/agents` | `GET /admin/agents`（agent_token） |
@@ -88,7 +99,7 @@
 
 ## 用户侧流量计费（套餐含量 + 超量）
 
-- 用户签发票据时，console 在服务端注入 `client: "u<用户ID>"` 标签；br-relay 数据面按标签累计每个用户的转发流量（双向，持久化于 relay 侧 `client_traffic` 表）。
+- 用户签发票据时，console 在服务端注入 `client: "u<用户ID>"` 标签；BOOMRouter-relay 数据面按标签累计每个用户的转发流量（双向，持久化于 relay 侧 `client_traffic` 表）。
 - 平台设置：`user_included_gb`（每期套餐含量，默认 1GB）、`user_overage_price_cents_per_gb`（超量单价，默认 ¥9/GB）、`user_overage_enabled`（月结时是否扣费，默认开）。
 - 月结触发时：对每个有效订阅用户，超出「水量位 + 本期含量」的字节按超量单价从余额扣费，写入 `overage_bills`（`UNIQUE(user_id, period)` 防重复扣）；余额不足则跳过并推进水量位重试下期。
 - 营收 KPI 为现金制：`gross_revenue_cents` = 管理员确认到账的充值合计；订阅扣费与超量扣费属余额消耗，计入 `consumption_cents` 消费流水，不重复计入营收。
@@ -154,6 +165,6 @@
   也可在 config.json 配置 `"backup": { "remote": "..." }` 自动生效。任一文件上传失败
   都会退出非零，本地快照保留。
 - 定时任务：
-  - Linux crontab：`17 3 * * * cd /opt/br-console && node backup.js --verify >> backup.log 2>&1`
-  - Windows 计划任务：`schtasks /Create /TN "BRConsoleBackup" /SC DAILY /ST 03:17 /TR "node C:\br-console\backup.js --verify"`
+  - Linux crontab：`17 3 * * * cd /opt/BOOMRouter-console && node backup.js --verify >> backup.log 2>&1`
+  - Windows 计划任务：`schtasks /Create /TN "BRConsoleBackup" /SC DAILY /ST 03:17 /TR "node C:\BOOMRouter-console\backup.js --verify"`
 - 恢复：停服后用快照覆盖 `db_path` 指向的数据库文件（删除同名 `-wal`/`-shm`），再启动 server.js。

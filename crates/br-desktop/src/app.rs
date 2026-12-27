@@ -351,7 +351,7 @@ impl DesktopApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             if !self.tray_balloon_shown {
                 self.tray_balloon_shown = true;
-                crate::tray::show_balloon("BoomingRouter", "已最小化到托盘，代理继续在后台运行。");
+                crate::tray::show_balloon("BOOMRouter", "已最小化到托盘，代理继续在后台运行。");
             }
         } else {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -387,7 +387,7 @@ impl DesktopApp {
                 egui::FontId::proportional(13.0),
                 Color32::WHITE,
             );
-            ui.label(RichText::new("BoomingRouter").strong().size(15.0));
+            ui.label(RichText::new("BOOMRouter").strong().size(15.0));
         });
         ui.add_space(4.0);
         let proxy_active = self
@@ -730,7 +730,7 @@ impl DesktopApp {
     /// 系统代理页：总开关 + 模式单选。
     /// 程序代理页：以代理环境变量启动指定程序。
     ///
-    /// 面向「只让某个程序走 BoomingRouter」的场景：环境变量是进程级的，
+    /// 面向「只让某个程序走 BOOMRouter」的场景：环境变量是进程级的，
     /// 被启动的程序走代理，系统其余流量不受影响。
     fn launcher_page(&mut self, ui: &mut egui::Ui) {
         let palette = theme::palette(self.theme_mode);
@@ -760,7 +760,7 @@ impl DesktopApp {
         ui.label(
             RichText::new(
                 "被启动的程序自动带上代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / SOCKS_PROXY），\
-只有该程序走 BoomingRouter，系统其余流量不受影响。",
+只有该程序走 BOOMRouter，系统其余流量不受影响。",
             )
             .small()
             .color(palette.text_weak),
@@ -1080,7 +1080,7 @@ impl DesktopApp {
             ui.weak(
                 RichText::new(match is_on {
                     true => format!("已启用 · {}", proxy_mode_label(current)),
-                    false => "已停用 · 所有流量不走 BoomingRouter".to_string(),
+                    false => "已停用 · 所有流量不走 BOOMRouter".to_string(),
                 })
                 .color(palette.text_weak),
             );
@@ -1096,7 +1096,7 @@ impl DesktopApp {
         );
         ui.add_space(2.0);
         for (mode, title, description) in [
-            ("pac", "PAC 模式", "按 br.conf 里的 rule 分流规则决定直连或代理"),
+            ("pac", "PAC 模式", "按 BOOMRouter.conf 里的 rule 分流规则决定直连或代理"),
             ("geo", "非国内", "中国域名与 IP 段直连，其余流量走代理（推荐日常使用）"),
             ("global", "全局", "所有 HTTP(S) 流量都走代理（例外规则仍然生效）"),
         ] {
@@ -1146,7 +1146,7 @@ impl DesktopApp {
         );
     }
 
-    /// 节点池页：把本机节点共享给池内其他设备（经云端 br-relay 中转）。
+    /// 节点池页：把本机节点共享给池内其他设备（经云端 BOOMRouter-relay 中转）。
     fn pool_page(&mut self, ui: &mut egui::Ui) {
         let palette = theme::palette(self.theme_mode);
         ui.heading("节点池");
@@ -1154,7 +1154,7 @@ impl DesktopApp {
         ui.weak(
             RichText::new(
                 "启用后本机作为节点池成员，在 WiFi 已连接时把当前节点共享给其他设备使用；\
-                 数据经云端中继（br-relay）转发，其他设备需配置同一个节点池地址。",
+                 数据经云端中继（BOOMRouter-relay）转发，其他设备需配置同一个节点池地址。",
             )
             .small()
             .color(palette.text_weak),
@@ -1312,7 +1312,7 @@ impl DesktopApp {
 
         ui.label(
             RichText::new(
-                "提示：云端需部署 br-relay（参考 Up\\relay\\br-relay.conf.sample）；\
+                "提示：云端需部署 BOOMRouter-relay（参考 Up\\relay\\BOOMRouter-relay.conf.sample）；\
                  共享仅在 WiFi 连接时进行，蜂窝网络不会注册。",
             )
             .small()
@@ -1342,7 +1342,7 @@ impl DesktopApp {
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "从云端节点池（br-relay）拉取当前在线的贡献者节点并一键接入；\
+                "从云端节点池（BOOMRouter-relay）拉取当前在线的贡献者节点并一键接入；\
 接入并选中后，系统代理及「程序代理」中启动的应用都会通过该贡献者访问外网。",
             )
             .small()
@@ -1367,7 +1367,7 @@ impl DesktopApp {
                     TextEdit::singleline(&mut self.contrib_token_input)
                         .desired_width(form_w)
                         .password(true)
-                        .hint_text("可选：br-relay api_token（留空复用 pool_token）"),
+                        .hint_text("可选：BOOMRouter-relay api_token（留空复用 pool_token）"),
                 );
                 ui.end_row();
             });

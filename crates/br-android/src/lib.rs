@@ -1,4 +1,4 @@
-//! BoomingRouter Android JNI 库。
+//! BOOMRouter Android JNI 库。
 //!
 //! Kotlin 侧的 `VpnService` 建立 TUN 接口后，把文件描述符与配置文件路径
 //! 传给 [`Java_com_boomingrouter_app_BoomingCore_nativeStart`]，本库在进程内

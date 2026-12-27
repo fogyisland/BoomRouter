@@ -35,7 +35,7 @@ const CHINA_DOMAIN_SUFFIXES: [&str; 79] = [
 pub fn generate_geo(proxy: &str, bypass: &[String]) -> String {
     let buckets = china_cidr_buckets(CHINA_IPV4_LIST);
     let mut script = String::with_capacity(160 * 1024);
-    script.push_str("// BoomingRouter GEO PAC script (auto-generated, do not edit)\n");
+    script.push_str("// BOOMRouter GEO PAC script (auto-generated, do not edit)\n");
     script.push_str("// China domains and China IPs go DIRECT; everything else goes through the proxy. User bypass entries always go DIRECT.\n");
     script.push_str(&format!("var PROXY = \"PROXY {proxy}\";\n"));
     script.push_str("var DIRECT = \"DIRECT\";\n");

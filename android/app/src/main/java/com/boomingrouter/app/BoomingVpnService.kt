@@ -99,7 +99,7 @@ class BoomingVpnService : VpnService() {
         startForeground(NOTIFICATION_ID, buildNotification())
 
         val builder = Builder()
-            .setSession("BoomingRouter")
+            .setSession("BOOMRouter")
             .setMtu(1500)
             .addAddress("10.0.0.1", 24)
             .addRoute("0.0.0.0", 0)
@@ -164,7 +164,7 @@ class BoomingVpnService : VpnService() {
         // 内核启动后立即同步一次 WiFi 状态，并开始轮询。
         updateWifiState()
         wifiHandler.postDelayed(wifiWatcher, WIFI_POLL_MS)
-        Log.i(TAG, "BoomingRouter daemon started")
+        Log.i(TAG, "BOOMRouter daemon started")
         return true
     }
 
@@ -223,7 +223,7 @@ class BoomingVpnService : VpnService() {
         tunInterface = null
         isRunning = false
         stopForeground(STOP_FOREGROUND_REMOVE)
-        Log.i(TAG, "BoomingRouter daemon stopped")
+        Log.i(TAG, "BOOMRouter daemon stopped")
     }
 
     private fun createNotificationChannel() {
@@ -236,7 +236,7 @@ class BoomingVpnService : VpnService() {
         }
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "BoomingRouter VPN",
+            "BOOMRouter VPN",
             NotificationManager.IMPORTANCE_LOW
         )
         channel.description = "代理运行状态通知"
@@ -260,7 +260,7 @@ class BoomingVpnService : VpnService() {
             Notification.Builder(this)
         }
         return builder
-            .setContentTitle("BoomingRouter 正在运行")
+            .setContentTitle("BOOMRouter 正在运行")
             .setContentText("点击打开控制面板")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(contentIntent)

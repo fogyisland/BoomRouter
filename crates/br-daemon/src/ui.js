@@ -1,4 +1,4 @@
-/* BoomingRouter 控制台脚本：无外部依赖，按可见性调度轮询，增量渲染日志与图表。 */
+/* BOOMRouter 控制台脚本：无外部依赖，按可见性调度轮询，增量渲染日志与图表。 */
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);

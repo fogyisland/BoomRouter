@@ -1,4 +1,4 @@
-# BoomingRouter 云端节点池中继示例配置
+# BOOMRouter 云端节点池中继示例配置
 #
 # 控制面（HTTP）与数据面（agent 反向隧道）分别监听一个端口。
 # 生产环境请把控制面放在 TLS 反向代理之后，并使用强随机令牌。
@@ -22,7 +22,7 @@ api_token 请替换为随机字符串
 ticket_key 请替换为至少16位随机字符串
 
 # 会话持久化数据库（留空或 off 表示只用内存，重启后 agent 需要重新注册）
-db /var/lib/br-relay/relay.db
+db /var/lib/BOOMRouter-relay/relay.db
 
 # 心跳超时秒数：超过该时间未心跳的 agent 视为离线
 heartbeat_timeout 120
