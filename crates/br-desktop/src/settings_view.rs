@@ -34,8 +34,6 @@ pub struct SettingsState {
     pub probe_interval: String,
     /// 测速超时草稿（秒）。
     pub probe_timeout: String,
-    /// TUN 透明代理开关（需重启生效）。
-    pub tun: bool,
     /// 监听地址草稿（需重启生效）。
     pub listen: String,
     /// 控制接口地址草稿（需重启生效）。
@@ -59,7 +57,6 @@ impl Default for SettingsState {
             probe_target: String::new(),
             probe_interval: String::new(),
             probe_timeout: String::new(),
-            tun: false,
             listen: String::new(),
             api: String::new(),
             process_rules: Vec::new(),
@@ -81,7 +78,6 @@ impl SettingsState {
         self.probe_target = config.probe_target.clone();
         self.probe_interval = config.probe_interval.to_string();
         self.probe_timeout = config.probe_timeout.to_string();
-        self.tun = config.tun;
         self.listen = config.listen.clone();
         self.api = config.api.clone();
         self.process_rules = config.process_rules.clone();
@@ -96,20 +92,19 @@ impl SettingsState {
         daemon_online: bool,
         autostart_enabled: bool,
     ) {
-        self.basic_section(ui, command_tx, palette, daemon_online);
+        self.basic_section(ui, command_tx, palette);
         ui.add_space(8.0);
         self.system_section(ui, command_tx, palette, daemon_online, autostart_enabled);
         ui.add_space(8.0);
         self.profiles_section(ui, command_tx, palette);
     }
 
-    /// 基础设置：探测参数、TUN 与监听地址。
+    /// 基础设置：探测参数与监听地址（TUN 开关已移到「节点管理」页）。
     fn basic_section(
         &mut self,
         ui: &mut egui::Ui,
         command_tx: &mpsc::Sender<UiCommand>,
         palette: &Palette,
-        daemon_online: bool,
     ) {
         egui::CollapsingHeader::new(RichText::new("基础设置").strong())
             .default_open(true)
@@ -201,28 +196,7 @@ impl SettingsState {
                         }
                     }
                 });
-                // TUN 透明代理开关（需管理员权限与 wintun.dll，重启 daemon 生效）。
-                ui.horizontal(|ui| {
-                    let mut tun_next = self.tun;
-                    if ui
-                        .add_enabled(
-                            daemon_online,
-                            egui::Checkbox::new(&mut tun_next, "启用 TUN 透明代理（重启后生效）"),
-                        )
-                        .changed()
-                    {
-                        self.tun = tun_next;
-                        let _ = command_tx.send(UiCommand::SetConfigField(
-                            "tun".to_string(),
-                            if tun_next { "on" } else { "off" }.to_string(),
-                        ));
-                    }
-                    ui.weak(
-                        RichText::new("需管理员权限与 wintun.dll")
-                            .small()
-                            .color(palette.text_weak),
-                    );
-                });
+                // TUN 透明代理开关已移到「节点管理」页（全局接管流量，与节点选择同处一屏）。
                 // 监听地址（需重启 daemon 生效）。
                 ui.horizontal(|ui| {
                     ui.label("代理监听");

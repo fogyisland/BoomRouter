@@ -66,6 +66,27 @@
 
 ## 最近完成的轮次
 
+### 2026-12-27 · TUN 开关归位轮（已完成，提交待补，Up/ 已同步）
+
+- 用户诉求：「启用 TUN 模式应该放在**节点管理**界面」+ 询问 TUN 与当前代理模式的差别。
+- 改动（桌面端 br-desktop）：
+  - 「节点管理」页顶栏下方新增「**启用 TUN 透明代理（全局接管流量）**」开关 + 提示
+    「需管理员权限 + wintun.dll；与系统代理共用节点与分流规则」；
+  - 切换即 `UiCommand::SetConfigField("tun", on/off)` 并**自动重启守护进程**
+    （`tun` 属「重启生效」字段）；状态从配置快照 `ConfigSnapshot.tun` 读取；
+  - 「系统设置」页移除原 TUN 开关与 `SettingsState.tun` 字段（`basic_section` 的
+    `daemon_online` 参数随之删除）。
+- **TUN vs 系统代理（实现依据）**：
+  | 维度 | 系统代理（默认） | TUN 透明代理 |
+  | --- | --- | --- |
+  | 引流方式 | 注册表 `ProxyEnable/ProxyServer`（`win/sysproxy.rs`） | 虚拟网卡（Wintun / `/dev/net/tun`）+ 改默认路由 + 劫持 UDP:53 DNS（`daemon/src/tun/`） |
+  | 覆盖范围 | 只有「读系统代理」的程序（浏览器 / WinINET 应用） | 全部 IP 层流量（游戏 / 命令行 / 更新器 / UWP 等不认系统代理的程序） |
+  | UDP / QUIC | 不接管（QUIC 会绕过） | 接管 ✓（IPv4/IPv6 双栈 TCP+UDP） |
+  | 权限 | 普通用户即可 | **需管理员 / root**，Windows 还需 `wintun.dll`（`daemon/src/lib.rs`） |
+  | 生效时机 | 写注册表即时 | 需重启守护进程；与其他 VPN 抢默认路由 |
+  | 共用部分 | **节点选择 / 分流规则 / bypass / 出站完全相同**（同一 router + outbound），区别只在「流量怎么进到代理」 |
+- Web 面板（`daemon/src/ui.js`）原本就没有 TUN 开关，保持不变。
+
 ### 2026-12-27 · 单进程托管轮：一个 Node 进程拉起全部服务（已完成，提交 `d2afa49`）
 
 - 诉求：「云端一个 Node 进程可以拉起所有服务吧」→ 宝塔里只需建**一个** Node 项目。

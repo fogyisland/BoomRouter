@@ -642,6 +642,37 @@ impl DesktopApp {
                 .small()
                 .color(palette.text_weak));
         });
+        // TUN 透明代理：全局接管所有流量（游戏 / 命令行 / 更新器等不认系统代理的程序）。
+        // 与「系统代理」共用同一套节点与分流规则，区别只在流量怎么进到代理。
+        let tun_on = self
+            .settings
+            .config
+            .as_ref()
+            .map(|config| config.tun)
+            .unwrap_or(false);
+        ui.horizontal(|ui| {
+            let mut tun_next = tun_on;
+            if ui
+                .add_enabled(
+                    self.daemon_online,
+                    egui::Checkbox::new(&mut tun_next, "启用 TUN 透明代理（全局接管流量）"),
+                )
+                .changed()
+            {
+                let _ = self.command_tx.send(UiCommand::SetConfigField(
+                    "tun".to_string(),
+                    if tun_next { "on" } else { "off" }.to_string(),
+                ));
+                // tun 属于「重启生效」字段：立刻重启守护进程让新模式真正起作用。
+                let _ = self.command_tx.send(UiCommand::StopDaemon);
+                let _ = self.command_tx.send(UiCommand::StartDaemon);
+            }
+            ui.weak(
+                RichText::new("需管理员权限 + wintun.dll；与系统代理共用节点与分流规则")
+                    .small()
+                    .color(palette.text_weak),
+            );
+        });
         ui.add_space(2.0);
     }
 
