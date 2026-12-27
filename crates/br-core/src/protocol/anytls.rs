@@ -565,11 +565,58 @@ mod tests {
         let mut expected = first;
         expected.extend_from_slice(&second);
         assert_eq!(payload, expected);
-        // 前 stop 个包按方案填充：至少存在一个 cmdWaste 帧或非首块的填充。
-        assert!(
-            frames.iter().any(|(command, _)| *command == CMD_WASTE),
-            "padding scheme should insert waste frames for early packets"
-        );
+        // 注意：填充帧是否出现取决于方案里的**随机**分段尺寸（`PaddingScheme::parse`
+        // 在解析期用 SystemRandom 落定每个区间），默认方案下存在约 3% 的窗口恰好不产生
+        // cmdWaste（记录尺寸落在「剩余数据 + 7 字节帧头」以内，填充余量不足以再装一个帧头）。
+        // 因此此处只断言数据完整性与顺序，waste 帧的必然性由下面的确定性用例覆盖。
+    }
+
+    /// 固定尺寸方案（min==max，解析结果确定）下，每次写入都必然插入一个 cmdWaste 帧。
+    #[test]
+    fn waste_frames_are_inserted_for_fixed_scheme() {
+        use std::task::{Context, Poll, Waker};
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        // 会话 packet_index 从 2 起：序号 2/3 的第二个分段尺寸远大于「剩余数据 + 7 字节帧头」，
+        // 必然产生填充帧（490 字节写入 → 余 397 补到 900；900 字节写入 → 余 898 补到 2000）。
+        let scheme = padding::PaddingScheme::parse("stop=4\n2=100-100,c,900-900\n3=9-9,2000-2000")
+            .expect("fixed padding scheme parses");
+        let sink = CaptureSink::default();
+        let mut session = AnyTlsSession::new(sink, scheme);
+
+        let first = vec![0xABu8; 490];
+        match Pin::new(&mut session).poll_write(&mut cx, &first) {
+            Poll::Ready(Ok(count)) => assert_eq!(count, 490),
+            other => panic!("poll_write should accept full buffer, got {other:?}"),
+        }
+        let second: Vec<u8> = (0..900).map(|i| (i % 251) as u8).collect();
+        match Pin::new(&mut session).poll_write(&mut cx, &second) {
+            Poll::Ready(Ok(count)) => assert_eq!(count, 900),
+            other => panic!("poll_write should accept full buffer, got {other:?}"),
+        }
+        match Pin::new(&mut session).poll_flush(&mut cx) {
+            Poll::Ready(Ok(())) => {}
+            other => panic!("poll_flush should complete, got {other:?}"),
+        }
+
+        let wire = std::mem::take(&mut session.inner.written);
+        let frames = parse_frames(&wire);
+        let waste_count = frames
+            .iter()
+            .filter(|(command, _)| *command == CMD_WASTE)
+            .count();
+        assert_eq!(waste_count, 2, "each early packet should carry one waste frame");
+
+        // 数据帧拼接后仍须完整还原两次写入，且顺序不变。
+        let mut payload = Vec::new();
+        for (command, data) in &frames {
+            if *command == CMD_PSH {
+                payload.extend_from_slice(data);
+            }
+        }
+        let mut expected = first;
+        expected.extend_from_slice(&second);
+        assert_eq!(payload, expected);
     }
 
     /// 临时诊断（`cargo test -p br-core -- --ignored diag_anytls`）：

@@ -123,7 +123,14 @@ else {
     Write-Warning '[package] vendor\wintun.dll not found: the TUN mode needs it (download from https://www.wintun.net/)'
 }
 
-$sample = @'
+# 示例配置：优先用仓库根的 br.conf.sample（单一来源，避免与 WPF 整包里的样例长期漂移）；
+# 仓库里没有时才回退到内置模板。
+$repoSample = Join-Path $root 'br.conf.sample'
+if (Test-Path $repoSample) {
+    Copy-Item $repoSample -Destination (Join-Path $windowsUp 'br.conf.sample') -Force
+}
+else {
+    $sample = @'
 # BoomingRouter 示例配置：复制成 br.conf 后按需修改
 listen 127.0.0.1:10808
 api 127.0.0.1:49090
@@ -140,10 +147,11 @@ probe_timeout 8
 # rule domain:example.com direct
 # rule process:chrome.exe direct
 '@
-[System.IO.File]::WriteAllText(
-    (Join-Path $windowsUp 'br.conf.sample'),
-    $sample,
-    (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText(
+        (Join-Path $windowsUp 'br.conf.sample'),
+        $sample,
+        (New-Object System.Text.UTF8Encoding($false)))
+}
 
 # 公网服务器整包：br-relay（多架构）+ Web 控制台 + 总部署指南，自包含可直接上传。
 # 取代原先散放的 Up/relay 与 Up/console 两个目录。
@@ -251,6 +259,62 @@ if (Test-Path $apkSource) {
 }
 else {
     Write-Warning '[package] dist\android\BoomingRouter.apk not found: build the APK to include it'
+}
+
+# Windows 图形客户端整包（WPF 界面 + br-daemon / br-cli + 示例配置）。
+# 主动重建而非只拷贝：build-wpf.ps1 会取刚同步好的 Up\Windows\br-daemon.exe，
+# 避免「GUI 套件里的守护进程比 Up\Windows 旧一版」的隐性漂移；随后做哈希一致性门禁。
+$wpfScript = Join-Path $root 'scripts\build-wpf.ps1'
+$wpfZip = Join-Path $root 'dist\wpf\BoomingRouter-Windows.zip'
+
+function Test-WpfBundleCoherence {
+    param(
+        [Parameter(Mandatory = $true)][string]$Zip,
+        [Parameter(Mandatory = $true)][string]$WindowsDir,
+        [Parameter(Mandatory = $true)][string]$Root
+    )
+    $stage = Join-Path $Root 'target\wpf-verify'
+    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+    Expand-Archive -Path $Zip -DestinationPath $stage -Force
+    try {
+        foreach ($name in @('br-daemon.exe', 'br-cli.exe', 'br.conf.sample')) {
+            $inner = Join-Path $stage $name
+            if (-not (Test-Path $inner)) {
+                throw "WPF zip missing $name"
+            }
+            $innerHash = (Get-FileHash $inner -Algorithm SHA256).Hash
+            $outerHash = (Get-FileHash (Join-Path $WindowsDir $name) -Algorithm SHA256).Hash
+            if ($innerHash -ne $outerHash) {
+                throw "WPF zip $name differs from Up\Windows\$name (stale desktop bundle)"
+            }
+        }
+    }
+    finally {
+        Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if (Get-Command dotnet -ErrorAction SilentlyContinue) {
+    & $wpfScript
+    if (-not (Test-Path $wpfZip)) {
+        throw '[package] build-wpf.ps1 did not produce dist\wpf\BoomingRouter-Windows.zip'
+    }
+    Test-WpfBundleCoherence -Zip $wpfZip -WindowsDir $windowsUp -Root $root
+    Copy-Item $wpfZip -Destination (Join-Path $windowsUp 'BoomingRouter-Windows.zip') -Force
+    Write-Host '[package] bundled BoomingRouter-Windows.zip (WPF desktop client, coherence verified)'
+}
+elseif (Test-Path $wpfZip) {
+    try {
+        Test-WpfBundleCoherence -Zip $wpfZip -WindowsDir $windowsUp -Root $root
+        Copy-Item $wpfZip -Destination (Join-Path $windowsUp 'BoomingRouter-Windows.zip') -Force
+        Write-Host '[package] bundled existing BoomingRouter-Windows.zip (coherence verified; dotnet not found so not rebuilt)'
+    }
+    catch {
+        Write-Warning ("[package] skipped WPF bundle: {0} (install dotnet SDK 8, or run scripts\build-wpf.ps1 after package.ps1)" -f $_.Exception.Message)
+    }
+}
+else {
+    Write-Warning '[package] dotnet not found and dist\wpf\BoomingRouter-Windows.zip missing: WPF client not bundled'
 }
 
 $files = Get-ChildItem $upDir -File -Recurse
