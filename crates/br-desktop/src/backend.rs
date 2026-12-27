@@ -9,16 +9,19 @@
 //!
 //! daemon 不可达时以低频重试（避免每 2s 刷一屏错误），恢复后自动回到正常轮询。
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use egui::Context;
 
 use crate::api::{
-    ConfigSnapshot, DaemonClient, ExtraProbeSnapshot, NodesSnapshot, PoolSnapshot,
+    ConfigSnapshot, ConnectionSnapshot, ContributorNode, DaemonClient, ExtraProbeSnapshot,
+    LauncherSnapshot, LogEntrySnapshot, NodeSnapshot, NodesSnapshot, PoolSnapshot,
     ProfilesSnapshot, ProxyBypassSnapshot, RegionSnapshot, StatsSnapshot, StatusSnapshot,
-    SubscriptionsSnapshot, LauncherSnapshot, SysProxySnapshot,
+    SubscriptionsSnapshot, SysProxySnapshot,
 };
+use crate::daemon::DaemonManager;
 
 /// 正常轮询间隔。
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -56,7 +59,9 @@ pub enum UiCommand {
     /// 移除订阅来源。
     RemoveSubscription(String),
     /// 立即更新全部订阅。
-    UpdateSubscriptions,
+    UpdateSubscriptions { use_proxy: bool },
+    /// 更新单个订阅来源。
+    UpdateSingleSubscription { url: String, use_proxy: bool },
     /// 程序代理启动器：按预设启动。
     LauncherStartPreset(String),
     /// 程序代理启动器：直接启动（程序 + 参数）。
@@ -73,11 +78,37 @@ pub enum UiCommand {
     PoolEnable,
     /// 节点池：停用共享。
     PoolDisable,
+    /// 拉取云端在线贡献者列表。
+    FetchContributors(String, String),
+    /// 接入并选中某个云端贡献者节点。
+    ConnectContributor {
+        agent_id: String,
+        name: String,
+        url: String,
+        token: String,
+    },
+    /// 切换选路策略（auto / manual）。
+    SetStrategy(String),
+    /// 开关开机自启。
+    SetAutostart(bool),
+    /// 创建桌面快捷方式。
+    CreateShortcut,
+    /// 热重载配置文件。
+    ReloadConfig,
+    /// 清理过期历史。
+    PruneHistory,
+    /// 清空全部历史记录。
+    ClearHistory,
+    /// 拉起本地 `br-daemon` 核心服务。
+    StartDaemon,
+    /// 停止本地 `br-daemon` 核心服务。
+    StopDaemon,
 }
 
 /// 后台 → UI 事件。
 #[derive(Debug, Clone)]
 pub enum UiEvent {
+    DaemonState(bool),
     Status(StatusSnapshot),
     Nodes(NodesSnapshot),
     Stats(StatsSnapshot),
@@ -92,6 +123,14 @@ pub enum UiEvent {
     Launcher(LauncherSnapshot),
     /// 节点池快照。
     Pool(PoolSnapshot),
+    /// 云端贡献者列表。
+    Contributors(Vec<ContributorNode>),
+    /// 活跃连接列表。
+    Connections(Vec<ConnectionSnapshot>),
+    /// 最近日志列表。
+    Logs(Vec<LogEntrySnapshot>),
+    /// 开机自启状态。
+    Autostart(bool),
     /// 操作结果提示（成功或错误）。
     Notice(String),
 }
@@ -101,13 +140,14 @@ pub enum UiEvent {
 /// `ctx` 用于推送事件后唤醒 egui 重绘，避免界面反馈延迟。
 pub fn spawn(
     client: DaemonClient,
+    config_path: PathBuf,
     ctx: Context,
 ) -> (mpsc::Sender<UiCommand>, mpsc::Receiver<UiEvent>) {
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>();
     let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
     std::thread::Builder::new()
         .name("br-desktop-backend".to_string())
-        .spawn(move || run(client, command_rx, event_tx, ctx))
+        .spawn(move || run(client, config_path, command_rx, event_tx, ctx))
         .expect("spawn backend thread");
     (command_tx, event_rx)
 }
@@ -121,6 +161,7 @@ fn push_event(event_tx: &mpsc::Sender<UiEvent>, ctx: &Context, event: UiEvent) {
 /// 后台主循环。
 fn run(
     client: DaemonClient,
+    config_path: PathBuf,
     command_rx: mpsc::Receiver<UiCommand>,
     event_tx: mpsc::Sender<UiEvent>,
     ctx: Context,
@@ -135,23 +176,45 @@ fn run(
             return;
         }
     };
-    runtime.block_on(loop_body(client, command_rx, event_tx, ctx));
+    runtime.block_on(loop_body(client, config_path, command_rx, event_tx, ctx));
 }
 
 /// block_on 的主体：轮询 + 命令处理，直到 UI 退出。
 async fn loop_body(
-    client: DaemonClient,
+    mut client: DaemonClient,
+    config_path: PathBuf,
     command_rx: mpsc::Receiver<UiCommand>,
     event_tx: mpsc::Sender<UiEvent>,
     ctx: Context,
 ) {
-    let mut offline = true;
+    let mut daemon = DaemonManager::new(config_path.clone());
+    // 程序启动时自动拉起核心与网页服务（系统代理仍保持默认关闭，由用户按需开启）。
+    let mut offline = !start_daemon_and_wait(&client, &mut daemon, &event_tx, &ctx).await;
+    if offline {
+        if let Ok(cfg) = br_core::config::Config::load(&config_path) {
+            push_event(
+                &event_tx,
+                &ctx,
+                UiEvent::Subscriptions(offline_subscriptions_snapshot(&cfg)),
+            );
+            push_event(
+                &event_tx,
+                &ctx,
+                UiEvent::Nodes(offline_nodes_snapshot(&cfg)),
+            );
+        }
+    }
     loop {
-        // UI 已退出（发送端全部释放）时结束线程。
+        // UI 已退出（发送端全部释放）时结束线程并回收托管的 daemon。
         if matches!(
             command_rx.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ) {
+            if daemon.is_child_alive() {
+                let _ = client.shutdown().await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                daemon.kill_and_wait();
+            }
             return;
         }
 
@@ -161,26 +224,133 @@ async fn loop_body(
             commands.push(command);
         }
         for command in commands {
-            handle_command(&client, &event_tx, &ctx, command).await;
+            match command {
+                UiCommand::StartDaemon => {
+                    if let Ok(cfg) = br_core::config::Config::load(&config_path) {
+                        client = DaemonClient::new(cfg.api.clone(), cfg.api_token.clone());
+                        crate::tray::set_web_url(&format!("http://{}/ui", cfg.api));
+                    }
+                    offline = !start_daemon_and_wait(&client, &mut daemon, &event_tx, &ctx).await;
+                }
+                UiCommand::StopDaemon => {
+                    stop_daemon_and_wait(&client, &mut daemon, &event_tx, &ctx).await;
+                    offline = true;
+                }
+                other => handle_command(&client, &config_path, &event_tx, &ctx, other).await,
+            }
         }
 
         // 拉一轮快照；命令处理期间收到 Disconnected 则退出。
-        offline = !poll_once(&client, &event_tx, &ctx, offline).await;
+        let now_online = poll_once(&client, &event_tx, &ctx, offline).await;
+        if now_online == offline {
+            push_event(&event_tx, &ctx, UiEvent::DaemonState(now_online));
+        }
+        offline = !now_online;
         if matches!(
             command_rx.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ) {
+            if daemon.is_child_alive() {
+                let _ = client.shutdown().await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                daemon.kill_and_wait();
+            }
             return;
         }
 
         // 等待下一条命令或轮询间隔；收到命令立即处理，超时进入下一轮轮询。
         let interval = if offline { RETRY_INTERVAL } else { POLL_INTERVAL };
         match command_rx.recv_timeout(interval) {
-            Ok(command) => handle_command(&client, &event_tx, &ctx, command).await,
+            Ok(UiCommand::StartDaemon) => {
+                if let Ok(cfg) = br_core::config::Config::load(&config_path) {
+                    client = DaemonClient::new(cfg.api.clone(), cfg.api_token.clone());
+                    crate::tray::set_web_url(&format!("http://{}/ui", cfg.api));
+                }
+                offline = !start_daemon_and_wait(&client, &mut daemon, &event_tx, &ctx).await;
+            }
+            Ok(UiCommand::StopDaemon) => {
+                stop_daemon_and_wait(&client, &mut daemon, &event_tx, &ctx).await;
+                offline = true;
+            }
+            Ok(command) => handle_command(&client, &config_path, &event_tx, &ctx, command).await,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if daemon.is_child_alive() {
+                    let _ = client.shutdown().await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    daemon.kill_and_wait();
+                }
+                return;
+            }
         }
     }
+}
+
+async fn start_daemon_and_wait(
+    client: &DaemonClient,
+    daemon: &mut DaemonManager,
+    event_tx: &mpsc::Sender<UiEvent>,
+    ctx: &Context,
+) -> bool {
+    if let Ok(Ok(status)) =
+        tokio::time::timeout(Duration::from_millis(500), client.status()).await
+    {
+        push_event(event_tx, ctx, UiEvent::Status(status));
+        push_event(event_tx, ctx, UiEvent::DaemonState(true));
+        push_event(event_tx, ctx, UiEvent::Notice("核心服务已运行".to_string()));
+        return true;
+    }
+    if let Err(error) = daemon.start() {
+        push_event(event_tx, ctx, UiEvent::DaemonState(false));
+        push_event(event_tx, ctx, UiEvent::Notice(format!("启用代理失败: {error}")));
+        return false;
+    }
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Ok(Ok(status)) =
+            tokio::time::timeout(Duration::from_millis(400), client.status()).await
+        {
+            push_event(event_tx, ctx, UiEvent::Status(status));
+            push_event(event_tx, ctx, UiEvent::DaemonState(true));
+            push_event(event_tx, ctx, UiEvent::Notice("代理已启用".to_string()));
+            return true;
+        }
+        if !daemon.is_child_alive() {
+            push_event(event_tx, ctx, UiEvent::DaemonState(false));
+            let detail = daemon
+                .last_stderr_line()
+                .map(|line| format!("（{line}）"))
+                .unwrap_or_default();
+            push_event(
+                event_tx,
+                ctx,
+                UiEvent::Notice(format!(
+                    "核心服务启动后立即退出{detail}，请检查 br.conf 配置或端口占用"
+                )),
+            );
+            return false;
+        }
+    }
+    push_event(event_tx, ctx, UiEvent::DaemonState(false));
+    push_event(
+        event_tx,
+        ctx,
+        UiEvent::Notice("启用代理超时，请检查配置文件或端口占用".to_string()),
+    );
+    false
+}
+
+async fn stop_daemon_and_wait(
+    client: &DaemonClient,
+    daemon: &mut DaemonManager,
+    event_tx: &mpsc::Sender<UiEvent>,
+    ctx: &Context,
+) {
+    let _ = client.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    daemon.kill_and_wait();
+    push_event(event_tx, ctx, UiEvent::DaemonState(false));
+    push_event(event_tx, ctx, UiEvent::Notice("代理已停止".to_string()));
 }
 
 /// 拉一轮全部快照；返回 daemon 是否可达。
@@ -234,6 +404,15 @@ async fn poll_once(
             if let Ok(pool) = client.pool().await {
                 push_event(event_tx, ctx, UiEvent::Pool(pool));
             }
+            if let Ok(conns) = client.connections().await {
+                push_event(event_tx, ctx, UiEvent::Connections(conns));
+            }
+            if let Ok(logs) = client.logs().await {
+                push_event(event_tx, ctx, UiEvent::Logs(logs));
+            }
+            if let Ok(enabled) = client.autostart().await {
+                push_event(event_tx, ctx, UiEvent::Autostart(enabled));
+            }
             true
         }
         _ => {
@@ -276,6 +455,7 @@ fn first_error(
 /// 处理一条 UI 命令。
 async fn handle_command(
     client: &DaemonClient,
+    config_path: &Path,
     event_tx: &mpsc::Sender<UiEvent>,
     ctx: &Context,
     command: UiCommand,
@@ -476,6 +656,25 @@ async fn handle_command(
                     push_event(event_tx, ctx, UiEvent::Subscriptions(subscriptions));
                 }
             }
+            Err(_) if client.status().await.is_err() => {
+                match offline_add_subscription(config_path, &url) {
+                    Ok(subscriptions) => {
+                        push_event(event_tx, ctx, UiEvent::Subscriptions(subscriptions));
+                        push_event(
+                            event_tx,
+                            ctx,
+                            UiEvent::Notice(format!("已添加订阅来源（已保存至配置）: {url}")),
+                        );
+                    }
+                    Err(error) => {
+                        push_event(
+                            event_tx,
+                            ctx,
+                            UiEvent::Notice(format!("添加订阅来源失败: {error}")),
+                        );
+                    }
+                }
+            }
             Err(error) => {
                 eprintln!("[backend] add subscription FAILED {url}: {error}");
                 push_event(
@@ -492,6 +691,25 @@ async fn handle_command(
                     push_event(event_tx, ctx, UiEvent::Subscriptions(subscriptions));
                 }
             }
+            Err(_) if client.status().await.is_err() => {
+                match offline_remove_subscription(config_path, &url) {
+                    Ok(subscriptions) => {
+                        push_event(event_tx, ctx, UiEvent::Subscriptions(subscriptions));
+                        push_event(
+                            event_tx,
+                            ctx,
+                            UiEvent::Notice("已移除订阅来源（已保存至配置）".to_string()),
+                        );
+                    }
+                    Err(error) => {
+                        push_event(
+                            event_tx,
+                            ctx,
+                            UiEvent::Notice(format!("移除订阅来源失败: {error}")),
+                        );
+                    }
+                }
+            }
             Err(error) => {
                 eprintln!("[backend] remove subscription FAILED {url}: {error}");
                 push_event(
@@ -501,12 +719,49 @@ async fn handle_command(
                 );
             }
         },
-        UiCommand::UpdateSubscriptions => {
-            push_event(event_tx, ctx, UiEvent::Notice("正在更新全部订阅…".to_string()));
-            match client.update_subscriptions().await {
+        UiCommand::UpdateSubscriptions { use_proxy } => {
+            let mode = if use_proxy { "走代理" } else { "直连" };
+            push_event(
+                event_tx,
+                ctx,
+                UiEvent::Notice(format!("正在更新全部订阅（{mode}）…")),
+            );
+            match client.update_subscriptions(use_proxy).await {
                 Ok(()) => {
                     push_event(event_tx, ctx, UiEvent::Notice("订阅更新完成".to_string()));
                     let _ = poll_once(client, event_tx, ctx, false).await;
+                }
+                Err(_) if client.status().await.is_err() => {
+                    if use_proxy {
+                        push_event(
+                            event_tx,
+                            ctx,
+                            UiEvent::Notice(
+                                "核心服务未启动，无法走代理更新；请先点击「启用代理」或取消勾选「更新时走代理」直连更新".to_string(),
+                            ),
+                        );
+                    } else {
+                        match offline_update_subscriptions(config_path, None).await {
+                            Ok((nodes, subscriptions, count)) => {
+                                push_event(event_tx, ctx, UiEvent::Nodes(nodes));
+                                push_event(event_tx, ctx, UiEvent::Subscriptions(subscriptions));
+                                push_event(
+                                    event_tx,
+                                    ctx,
+                                    UiEvent::Notice(format!(
+                                        "订阅直连更新完成（共 {count} 个节点，已保存至配置）"
+                                    )),
+                                );
+                            }
+                            Err(error) => {
+                                push_event(
+                                    event_tx,
+                                    ctx,
+                                    UiEvent::Notice(format!("订阅更新失败: {error}")),
+                                );
+                            }
+                        }
+                    }
                 }
                 Err(error) => {
                     eprintln!("[backend] update subscriptions FAILED: {error}");
@@ -514,6 +769,60 @@ async fn handle_command(
                         event_tx,
                         ctx,
                         UiEvent::Notice(format!("订阅更新失败: {error}")),
+                    );
+                }
+            }
+        }
+        UiCommand::UpdateSingleSubscription { url, use_proxy } => {
+            let mode = if use_proxy { "走代理" } else { "直连" };
+            push_event(
+                event_tx,
+                ctx,
+                UiEvent::Notice(format!("正在更新该订阅（{mode}）…")),
+            );
+            match client.update_single_subscription(&url, use_proxy).await {
+                Ok(()) => {
+                    push_event(event_tx, ctx, UiEvent::Notice("单个订阅更新完成".to_string()));
+                    let _ = poll_once(client, event_tx, ctx, false).await;
+                }
+                Err(_) if client.status().await.is_err() => {
+                    if use_proxy {
+                        push_event(
+                            event_tx,
+                            ctx,
+                            UiEvent::Notice(
+                                "核心服务未启动，无法走代理更新；请先点击「启用代理」或取消勾选「更新时走代理」直连更新".to_string(),
+                            ),
+                        );
+                    } else {
+                        match offline_update_subscriptions(config_path, Some(&url)).await {
+                            Ok((nodes, subscriptions, count)) => {
+                                push_event(event_tx, ctx, UiEvent::Nodes(nodes));
+                                push_event(event_tx, ctx, UiEvent::Subscriptions(subscriptions));
+                                push_event(
+                                    event_tx,
+                                    ctx,
+                                    UiEvent::Notice(format!(
+                                        "单个订阅直连更新完成（当前共 {count} 个节点，已保存至配置）"
+                                    )),
+                                );
+                            }
+                            Err(error) => {
+                                push_event(
+                                    event_tx,
+                                    ctx,
+                                    UiEvent::Notice(format!("单个订阅更新失败: {error}")),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[backend] update single subscription FAILED {url}: {error}");
+                    push_event(
+                        event_tx,
+                        ctx,
+                        UiEvent::Notice(format!("单个订阅更新失败: {error}")),
                     );
                 }
             }
@@ -699,5 +1008,307 @@ async fn handle_command(
                 );
             }
         },
+        UiCommand::FetchContributors(url, token) => {
+            match client.contributors(&url, &token).await {
+                Ok(list) => {
+                    let count = list.len();
+                    push_event(event_tx, ctx, UiEvent::Contributors(list));
+                    push_event(
+                        event_tx,
+                        ctx,
+                        UiEvent::Notice(format!("已从云端拉取 {count} 个在线贡献者")),
+                    );
+                }
+                Err(error) => {
+                    push_event(event_tx, ctx, UiEvent::Contributors(Vec::new()));
+                    push_event(
+                        event_tx,
+                        ctx,
+                        UiEvent::Notice(format!("拉取贡献者失败: {error}")),
+                    );
+                }
+            }
+        }
+        UiCommand::ConnectContributor {
+            agent_id,
+            name,
+            url,
+            token,
+        } => match client.connect_contributor(&agent_id, &name, &url, &token).await {
+            Ok(selected) => {
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("已接入并切换至贡献者节点: {selected}")),
+                );
+                let _ = poll_once(client, event_tx, ctx, false).await;
+            }
+            Err(error) => {
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("接入贡献者失败: {error}")),
+                );
+            }
+        },
+        UiCommand::SetStrategy(strategy) => match client.set_strategy(&strategy).await {
+            Ok(()) => {
+                let label = if strategy == "auto" { "自动" } else { "手动" };
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("策略已切换为{label}")),
+                );
+                let _ = poll_once(client, event_tx, ctx, false).await;
+            }
+            Err(error) => {
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("切换策略失败: {error}")),
+                );
+            }
+        },
+        UiCommand::SetAutostart(enable) => match client.set_autostart(enable).await {
+            Ok(enabled) => {
+                push_event(event_tx, ctx, UiEvent::Autostart(enabled));
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(if enabled {
+                        "已开启开机自启".to_string()
+                    } else {
+                        "已关闭开机自启".to_string()
+                    }),
+                );
+            }
+            Err(error) => {
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("设置开机自启失败: {error}")),
+                );
+            }
+        },
+        UiCommand::CreateShortcut => match client.create_shortcut().await {
+            Ok(()) => {
+                push_event(event_tx, ctx, UiEvent::Notice("已创建桌面快捷方式".to_string()));
+            }
+            Err(error) => {
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("创建快捷方式失败: {error}")),
+                );
+            }
+        },
+        UiCommand::ReloadConfig => match client.reload().await {
+            Ok(()) => {
+                push_event(event_tx, ctx, UiEvent::Notice("配置已热重载".to_string()));
+                let _ = poll_once(client, event_tx, ctx, false).await;
+            }
+            Err(error) => {
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("重载配置失败: {error}")),
+                );
+            }
+        },
+        UiCommand::PruneHistory => match client.prune().await {
+            Ok(count) => {
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("已清理过期历史 {count} 条")),
+                );
+            }
+            Err(error) => {
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("清理历史失败: {error}")),
+                );
+            }
+        },
+        UiCommand::ClearHistory => match client.clear_history().await {
+            Ok(()) => {
+                push_event(event_tx, ctx, UiEvent::Notice("已清空全部历史记录".to_string()));
+            }
+            Err(error) => {
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("清空历史失败: {error}")),
+                );
+            }
+        },
+        UiCommand::StartDaemon | UiCommand::StopDaemon => {}
     }
+}
+
+fn config_subscription_urls(config: &br_core::config::Config) -> Vec<String> {
+    let mut urls = config.subscriptions.clone();
+    if urls.is_empty() {
+        if let Some(url) = &config.subscription {
+            urls.push(url.clone());
+        }
+    }
+    urls
+}
+
+fn offline_subscriptions_snapshot(config: &br_core::config::Config) -> SubscriptionsSnapshot {
+    let urls = config_subscription_urls(config);
+    SubscriptionsSnapshot {
+        subscriptions: urls.into_iter().map(|url| (url, 0)).collect(),
+    }
+}
+
+fn offline_nodes_snapshot(config: &br_core::config::Config) -> NodesSnapshot {
+    let selected = config.selected.as_deref();
+    NodesSnapshot {
+        nodes: config
+            .nodes
+            .iter()
+            .map(|node| NodeSnapshot {
+                name: node.name.clone(),
+                server: node.server.clone(),
+                port: node.port,
+                protocol: node.protocol.as_str().to_string(),
+                transport: node.transport.as_str().to_string(),
+                security: node.security.as_str().to_string(),
+                flow: node.flow().map(str::to_string),
+                source: None,
+                latency_ms: None,
+                ok: false,
+                fail_streak: 0,
+                effective: selected == Some(node.name.as_str()),
+            })
+            .collect(),
+    }
+}
+
+fn offline_add_subscription(
+    config_path: &Path,
+    url: &str,
+) -> Result<SubscriptionsSnapshot, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("订阅地址不能为空".to_string());
+    }
+    let mut config = br_core::config::Config::load(config_path)
+        .map_err(|error| format!("读取配置失败: {error}"))?;
+    if !config.subscriptions.iter().any(|item| item == url) {
+        config.subscriptions.push(url.to_string());
+    }
+    if config.subscription.is_none() {
+        config.subscription = Some(url.to_string());
+    }
+    config
+        .save(config_path)
+        .map_err(|error| format!("保存配置失败: {error}"))?;
+    Ok(offline_subscriptions_snapshot(&config))
+}
+
+fn offline_remove_subscription(
+    config_path: &Path,
+    url: &str,
+) -> Result<SubscriptionsSnapshot, String> {
+    let url = url.trim();
+    let mut config = br_core::config::Config::load(config_path)
+        .map_err(|error| format!("读取配置失败: {error}"))?;
+    config.subscriptions.retain(|item| item != url);
+    if config.subscription.as_deref() == Some(url) {
+        config.subscription = config.subscriptions.first().cloned();
+    }
+    config
+        .save(config_path)
+        .map_err(|error| format!("保存配置失败: {error}"))?;
+    Ok(offline_subscriptions_snapshot(&config))
+}
+
+async fn offline_update_subscriptions(
+    config_path: &Path,
+    target_url: Option<&str>,
+) -> Result<(NodesSnapshot, SubscriptionsSnapshot, usize), String> {
+    let mut config = br_core::config::Config::load(config_path)
+        .map_err(|error| format!("读取配置失败: {error}"))?;
+    let urls = match target_url {
+        Some(url) => vec![url.trim().to_string()],
+        None => config_subscription_urls(&config),
+    };
+    if urls.is_empty() {
+        return Err("尚未配置任何订阅来源".to_string());
+    }
+    let mut all_nodes = Vec::new();
+    let mut counts = std::collections::HashMap::<String, u32>::new();
+    for url in &urls {
+        let resp = br_core::http_client::get(url, Duration::from_secs(20))
+            .await
+            .map_err(|error| format!("拉取 {url} 失败: {error}"))?;
+        if resp.status != 200 {
+            return Err(format!("订阅返回 HTTP {}", resp.status));
+        }
+        let body = String::from_utf8(resp.body)
+            .map_err(|_| "订阅内容不是有效的 UTF-8".to_string())?;
+        let parsed = br_core::config::parse_subscription_detailed(&body)
+            .map_err(|error| format!("解析订阅失败: {error}"))?;
+        let mut added = 0u32;
+        for mut node in parsed.nodes {
+            let base = node.name.clone();
+            let mut name = base.clone();
+            let mut index = 1usize;
+            while all_nodes
+                .iter()
+                .any(|item: &br_core::node::NodeConfig| item.name == name)
+            {
+                name = format!("{base} #{index}");
+                index += 1;
+            }
+            node.name = name;
+            all_nodes.push(node);
+            added += 1;
+        }
+        counts.insert(url.clone(), added);
+    }
+    if all_nodes.is_empty() {
+        return Err("订阅未解析出任何可用节点".to_string());
+    }
+    if target_url.is_none() || urls.len() == config_subscription_urls(&config).len() {
+        config.nodes = all_nodes;
+    } else {
+        // 离线单源更新且存在多个来源时，追加并去重命名以保留既有节点。
+        let mut merged = config.nodes.clone();
+        for mut node in all_nodes {
+            let base = node.name.clone();
+            let mut name = base.clone();
+            let mut index = 1usize;
+            while merged.iter().any(|item| item.name == name) {
+                name = format!("{base} #{index}");
+                index += 1;
+            }
+            node.name = name;
+            merged.push(node);
+        }
+        config.nodes = merged;
+    }
+    if let Some(selected) = &config.selected {
+        if !config.nodes.iter().any(|n| &n.name == selected) {
+            config.selected = None;
+        }
+    }
+    config
+        .validate()
+        .map_err(|error| format!("校验配置失败: {error}"))?;
+    config
+        .save(config_path)
+        .map_err(|error| format!("保存配置失败: {error}"))?;
+    let total = config.nodes.len();
+    let subs = SubscriptionsSnapshot {
+        subscriptions: config_subscription_urls(&config)
+            .into_iter()
+            .map(|url| (url.clone(), *counts.get(&url).unwrap_or(&0)))
+            .collect(),
+    };
+    Ok((offline_nodes_snapshot(&config), subs, total))
 }

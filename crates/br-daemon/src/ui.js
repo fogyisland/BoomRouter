@@ -150,6 +150,26 @@
           if (task.name === 'status' && !task.failed) {
             $('health-dot').className = 'dot bad';
             $('side-status').textContent = error.message;
+          } else if (task.name === 'nodes' && !state.nodesMeta) {
+            const tbody = $('nodes-body');
+            if (tbody) tbody.textContent = '';
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = 8;
+            td.className = 'empty';
+            td.textContent = '加载节点失败：' + error.message;
+            tr.appendChild(td);
+            if (tbody) tbody.appendChild(tr);
+          } else if (task.name === 'connections' && !state.connections.length) {
+            const tbody = $('conns-body');
+            if (tbody) tbody.textContent = '';
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = 8;
+            td.className = 'empty';
+            td.textContent = '加载连接失败：' + error.message;
+            tr.appendChild(td);
+            if (tbody) tbody.appendChild(tr);
           }
           task.failed = true;
         })
@@ -1069,6 +1089,18 @@
     }
   }
 
+  async function withButtonLock(button, fn) {
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    try {
+      await fn();
+    } catch (error) {
+      toast(error.message || String(error), true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   let logFilterTimer = 0;
   function bindEvents() {
     document.addEventListener('click', (event) => {
@@ -1077,15 +1109,15 @@
       if (button.dataset.view) { switchView(button.dataset.view); return; }
       if (button.dataset.goto) { switchView(button.dataset.goto); return; }
       if (button.dataset.strategy) {
-        setStrategy(button.dataset.strategy).catch((error) => toast(error.message, true));
+        withButtonLock(button, () => setStrategy(button.dataset.strategy));
         return;
       }
       if (button.dataset.select) {
-        selectNode(button.dataset.select).catch((error) => toast(error.message, true));
+        withButtonLock(button, () => selectNode(button.dataset.select));
         return;
       }
       if (button.dataset.action === 'bypass-remove') {
-        removeBypassEntry(Number(button.dataset.index)).catch((error) => toast(error.message, true));
+        withButtonLock(button, () => removeBypassEntry(Number(button.dataset.index)));
         return;
       }
       if (button.dataset.action === 'process-remove') {
@@ -1093,7 +1125,7 @@
         return;
       }
       if (button.dataset.action === 'profile-switch') {
-        switchProfile(button.dataset.name).catch((error) => toast(error.message, true));
+        withButtonLock(button, () => switchProfile(button.dataset.name));
         return;
       }
       if (button.dataset.action) { runAction(button.dataset.action, button); }
@@ -1113,6 +1145,22 @@
     $('token-input').addEventListener('keydown', (event) => {
       if (event.key === 'Enter') $('btn-token').click();
     });
+    for (const [inputId, actionName] of [
+      ['bypass-input', 'bypass-add'],
+      ['process-input', 'process-add'],
+      ['profile-input', 'profile-save'],
+    ]) {
+      const el = $(inputId);
+      if (el) {
+        el.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            const btn = document.querySelector(`[data-action="${actionName}"]`);
+            if (btn) btn.click();
+          }
+        });
+      }
+    }
 
     $('node-filter').addEventListener('input', renderNodes);
     $('conn-filter').addEventListener('input', renderConnections);
@@ -1170,8 +1218,8 @@
     renderMiniLogs();
     tick(true);
     seedTraffic();
-    setInterval(() => tick(false), 250);
-    setInterval(updateUptime, 1000);
+    setInterval(() => tick(false), 1000);
+    setInterval(() => { if (!document.hidden) updateUptime(); }, 1000);
   }
 
   if (document.readyState === 'loading') {

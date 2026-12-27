@@ -104,7 +104,9 @@ impl LauncherRegistry {
         let resolved = resolve_program(&program_text)?;
         program_text = resolved.display().to_string();
 
-        let proxy_url = format!("http://{}", state.runtime().config.listen.trim());
+        let listen = state.runtime().config.listen.trim().to_string();
+        let proxy_url = format!("http://{listen}");
+        let socks_url = format!("socks5://{listen}");
         let mut command = std::process::Command::new(&program_text);
         if !args_text.trim().is_empty() {
             command.args(shell_split(&args_text)?);
@@ -113,9 +115,11 @@ impl LauncherRegistry {
             .env("HTTP_PROXY", &proxy_url)
             .env("HTTPS_PROXY", &proxy_url)
             .env("ALL_PROXY", &proxy_url)
+            .env("SOCKS_PROXY", &socks_url)
             .env("http_proxy", &proxy_url)
             .env("https_proxy", &proxy_url)
             .env("all_proxy", &proxy_url)
+            .env("socks_proxy", &socks_url)
             .env("NO_PROXY", NO_PROXY_VALUE)
             .env("no_proxy", NO_PROXY_VALUE);
         #[cfg(windows)]

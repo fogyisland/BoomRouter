@@ -7,7 +7,7 @@
 //! - `ifaddrmsg` 8 字节：family / prefixlen / flags / scope / index；
 //! - `rtmsg` 12 字节：family / dst_len / src_len / tos / table / protocol / scope / type / flags；
 //! - `fib_rule_hdr` 12 字节：family / dst_len / src_len / tos / table / res1 / res2 / action / flags。
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
@@ -53,7 +53,7 @@ const RT_SCOPE_LINK: u8 = 253;
 const RTN_UNICAST: u8 = 1;
 const FR_ACT_TO_TBL: u8 = 1;
 
-/// 从内核导出的一条 IPv4 路由。
+/// 从内核导出的一条路由（IPv4 / IPv6）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteEntry {
     /// 路由所在表号（RTA_TABLE 优先，缺省取 rtmsg.table）。
@@ -61,15 +61,24 @@ pub struct RouteEntry {
     /// 目的前缀长度（默认路由为 0）。
     pub prefix: u8,
     /// 目的地址（默认路由为 None）。
-    pub destination: Option<Ipv4Addr>,
+    pub destination: Option<IpAddr>,
     /// 下一跳网关（直连路由为 None）。
-    pub gateway: Option<Ipv4Addr>,
+    pub gateway: Option<IpAddr>,
     /// 出接口索引。
     pub out_index: u32,
     /// 路由优先级（metric）。
     pub priority: u32,
     /// 路由类型（1 = unicast）。
     pub route_type: u8,
+}
+
+impl RouteEntry {
+    /// 是否为 IPv6 路由（按目的地址判断；默认路由按网关或以 false 兜底）。
+    pub fn is_ipv6(&self) -> bool {
+        self.destination
+            .map(|address| address.is_ipv6())
+            .unwrap_or_else(|| self.gateway.map(|address| address.is_ipv6()).unwrap_or(false))
+    }
 }
 
 /// 追加一个 4 字节对齐的 rtnetlink 属性。
@@ -83,24 +92,31 @@ fn push_attr(buffer: &mut Vec<u8>, kind: u16, data: &[u8]) {
     }
 }
 
-/// 构造 ifaddrmsg + IFA_LOCAL / IFA_ADDRESS。
-pub fn address_body(index: u32, address: Ipv4Addr, prefix: u8) -> Vec<u8> {
-    let mut body = Vec::with_capacity(32);
-    body.extend_from_slice(&[libc::AF_INET as u8, prefix, 0, 0]);
+/// 构造 ifaddrmsg + IFA_LOCAL / IFA_ADDRESS（IPv4 / IPv6 通用）。
+pub fn address_body(index: u32, address: IpAddr, prefix: u8) -> Vec<u8> {
+    let (family, octets): (u8, Vec<u8>) = match address {
+        IpAddr::V4(address) => (libc::AF_INET as u8, address.octets().to_vec()),
+        IpAddr::V6(address) => (libc::AF_INET6 as u8, address.octets().to_vec()),
+    };
+    let mut body = Vec::with_capacity(40);
+    body.extend_from_slice(&[family, prefix, 0, 0]);
     body.extend_from_slice(&index.to_ne_bytes());
-    let octets = address.octets();
     push_attr(&mut body, IFA_LOCAL, &octets);
     push_attr(&mut body, IFA_ADDRESS, &octets);
     body
 }
 
 /// 构造 rtmsg + 可选目的地址 / 出接口 / 网关 / 路由表。
+///
+/// `family` 显式指定地址族（默认路由目的与网关都为空时无法推断）。
+#[allow(clippy::too_many_arguments)]
 pub fn route_body(
     index: u32,
     table: u32,
-    destination: Option<Ipv4Addr>,
+    family: u8,
+    destination: Option<IpAddr>,
     prefix: u8,
-    gateway: Option<Ipv4Addr>,
+    gateway: Option<IpAddr>,
 ) -> Vec<u8> {
     let destination_length = if destination.is_some() { prefix } else { 0 };
     let scope = if gateway.is_some() {
@@ -108,9 +124,9 @@ pub fn route_body(
     } else {
         RT_SCOPE_LINK
     };
-    let mut body = Vec::with_capacity(48);
+    let mut body = Vec::with_capacity(56);
     body.extend_from_slice(&[
-        libc::AF_INET as u8,
+        family,
         destination_length,
         0,
         0,
@@ -121,21 +137,31 @@ pub fn route_body(
     ]);
     body.extend_from_slice(&0u32.to_ne_bytes());
     if let Some(destination) = destination {
-        push_attr(&mut body, RTA_DST, &destination.octets());
+        push_attr(&mut body, RTA_DST, &address_bytes(destination));
     }
     push_attr(&mut body, RTA_OIF, &index.to_ne_bytes());
     if let Some(gateway) = gateway {
-        push_attr(&mut body, RTA_GATEWAY, &gateway.octets());
+        push_attr(&mut body, RTA_GATEWAY, &address_bytes(gateway));
     }
     push_attr(&mut body, RTA_TABLE, &table.to_ne_bytes());
     body
 }
 
+/// 地址的网络字节序表示。
+fn address_bytes(address: IpAddr) -> Vec<u8> {
+    match address {
+        IpAddr::V4(address) => address.octets().to_vec(),
+        IpAddr::V6(address) => address.octets().to_vec(),
+    }
+}
+
 /// 构造 fib_rule_hdr + 优先级 / 路由表 / 可选入接口名。
-pub fn rule_body(preference: u32, table: u32, iif: Option<&str>) -> Vec<u8> {
+///
+/// `family` 指定规则匹配的地址族（AF_INET / AF_INET6）。
+pub fn rule_body(preference: u32, table: u32, iif: Option<&str>, family: u8) -> Vec<u8> {
     let mut body = Vec::with_capacity(40);
     body.extend_from_slice(&[
-        libc::AF_INET as u8,
+        family,
         0,
         0,
         0,
@@ -161,9 +187,11 @@ pub fn parse_route(payload: &[u8]) -> Option<RouteEntry> {
         return None;
     }
     let family = payload[0];
-    if family != libc::AF_INET as u8 {
-        return None;
-    }
+    let is_ipv6 = match family {
+        value if value == libc::AF_INET as u8 => false,
+        value if value == libc::AF_INET6 as u8 => true,
+        _ => return None,
+    };
     let prefix = payload[1];
     let mut table = u32::from(payload[4]);
     let route_type = payload[7];
@@ -181,11 +209,19 @@ pub fn parse_route(payload: &[u8]) -> Option<RouteEntry> {
         }
         let data = &payload[offset + RTA_HDR_LEN..offset + length];
         match kind {
-            RTA_DST if data.len() == 4 => {
-                destination = Some(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+            RTA_DST if data.len() == 4 && !is_ipv6 => {
+                destination = Some(IpAddr::V4(Ipv4Addr::new(data[0], data[1], data[2], data[3])));
             }
-            RTA_GATEWAY if data.len() == 4 => {
-                gateway = Some(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+            RTA_DST if data.len() == 16 && is_ipv6 => {
+                let octets: [u8; 16] = data.try_into().ok()?;
+                destination = Some(IpAddr::V6(Ipv6Addr::from(octets)));
+            }
+            RTA_GATEWAY if data.len() == 4 && !is_ipv6 => {
+                gateway = Some(IpAddr::V4(Ipv4Addr::new(data[0], data[1], data[2], data[3])));
+            }
+            RTA_GATEWAY if data.len() == 16 && is_ipv6 => {
+                let octets: [u8; 16] = data.try_into().ok()?;
+                gateway = Some(IpAddr::V6(Ipv6Addr::from(octets)));
             }
             RTA_OIF if data.len() == 4 => out_index = read_u32(data),
             RTA_PRIORITY if data.len() == 4 => priority = read_u32(data),

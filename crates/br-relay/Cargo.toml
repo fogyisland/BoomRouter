@@ -20,3 +20,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "ti
 ring = { workspace = true }
 base64 = { workspace = true }
 rusqlite = { workspace = true }
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+rustls-pki-types.workspace = true

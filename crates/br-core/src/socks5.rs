@@ -346,9 +346,10 @@ pub fn encode_udp_response(source: &Address, port: u16, payload: &[u8]) -> Vec<u
         }
         Address::Domain(domain) => {
             let bytes = domain.as_bytes();
+            let len = bytes.len().min(u8::MAX as usize);
             out.push(ADDR_DOMAIN);
-            out.push(bytes.len() as u8);
-            out.extend_from_slice(bytes);
+            out.push(len as u8);
+            out.extend_from_slice(&bytes[..len]);
         }
     }
     out.extend_from_slice(&port.to_be_bytes());

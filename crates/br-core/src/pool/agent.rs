@@ -8,7 +8,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -225,6 +225,8 @@ pub struct PoolAgent {
     config: PoolAgentConfig,
     backend: Arc<dyn PoolBackend>,
     state: AgentState,
+    /// 服务端下发的限流策略（注册/心跳时刷新；反向隧道任务通过句柄实时读取）。
+    policy: Arc<Mutex<PoolPolicy>>,
     last_error: Option<String>,
     register_failures: u32,
     heartbeat_failures: u32,
@@ -246,6 +248,7 @@ impl PoolAgent {
             config,
             backend,
             state,
+            policy: Arc::new(Mutex::new(PoolPolicy::default())),
             last_error: None,
             register_failures: 0,
             heartbeat_failures: 0,
@@ -306,21 +309,38 @@ impl PoolAgent {
         }
     }
 
+    /// 服务端策略句柄：注册/心跳时刷新，隧道任务可实时读取最新策略。
+    pub fn policy_handle(&self) -> Arc<Mutex<PoolPolicy>> {
+        Arc::clone(&self.policy)
+    }
+
+    /// 把最新策略写入共享句柄（内部状态刷新用）。
+    fn store_policy(&self, policy: PoolPolicy) {
+        match self.policy.lock() {
+            Ok(mut guard) => *guard = policy,
+            Err(poisoned) => *poisoned.into_inner() = PoolPolicy::default(),
+        }
+    }
+
     /// 云端下发的反向隧道接入点。
     pub fn relay(&self) -> Option<&RelayEndpoint> {
         self.session().and_then(|session| session.relay())
     }
 
-    /// 中继接入点与当前会话令牌（agent 侧建立反向隧道时使用）。
+    /// 中继接入点、会话令牌与数据面 TLS 指纹（agent 侧建立反向隧道时使用）。
     ///
     /// 未注册或中继未下发接入点时返回 `None`。
-    pub fn relay_endpoint(&self) -> Option<(String, String)> {
+    pub fn relay_endpoint(&self) -> Option<(String, String, String)> {
         let session = self.session()?;
         let relay = session.relay()?;
         if relay.url.is_empty() {
             return None;
         }
-        Some((relay.url.clone(), session.session_token().to_string()))
+        Some((
+            relay.url.clone(),
+            session.session_token().to_string(),
+            relay.tls_sha256.clone(),
+        ))
     }
 
     /// 云端下发的限流策略。
@@ -427,6 +447,7 @@ impl PoolAgent {
                 self.heartbeat_failures = 0;
                 self.last_error = None;
                 self.registrations = self.registrations.saturating_add(1);
+                self.store_policy(response.policy.clone());
                 events.push(PoolEvent::Registered {
                     agent_id: response.agent_id.clone(),
                     heartbeat_interval_secs: interval.as_secs(),
@@ -497,6 +518,7 @@ impl PoolAgent {
                     session.relay = Some(relay);
                 }
                 if let Some(policy) = response.policy {
+                    self.store_policy(policy.clone());
                     session.policy = policy;
                 }
                 match response.action {

@@ -34,8 +34,8 @@ pub struct SettingsState {
     pub probe_interval: String,
     /// 测速超时草稿（秒）。
     pub probe_timeout: String,
-    /// 订阅地址草稿。
-    pub subscription: String,
+    /// TUN 透明代理开关（需重启生效）。
+    pub tun: bool,
     /// 监听地址草稿（需重启生效）。
     pub listen: String,
     /// 控制接口地址草稿（需重启生效）。
@@ -59,7 +59,7 @@ impl Default for SettingsState {
             probe_target: String::new(),
             probe_interval: String::new(),
             probe_timeout: String::new(),
-            subscription: String::new(),
+            tun: false,
             listen: String::new(),
             api: String::new(),
             process_rules: Vec::new(),
@@ -81,32 +81,35 @@ impl SettingsState {
         self.probe_target = config.probe_target.clone();
         self.probe_interval = config.probe_interval.to_string();
         self.probe_timeout = config.probe_timeout.to_string();
-        self.subscription = config.subscription.clone().unwrap_or_default();
+        self.tun = config.tun;
         self.listen = config.listen.clone();
         self.api = config.api.clone();
         self.process_rules = config.process_rules.clone();
     }
 
-    /// 渲染设置页。
+    /// 渲染系统设置页。
     pub fn view(
         &mut self,
         ui: &mut egui::Ui,
         command_tx: &mpsc::Sender<UiCommand>,
         palette: &Palette,
+        daemon_online: bool,
+        autostart_enabled: bool,
     ) {
-        self.basic_section(ui, command_tx, palette);
+        self.basic_section(ui, command_tx, palette, daemon_online);
         ui.add_space(8.0);
-        self.process_rules_section(ui, command_tx, palette);
+        self.system_section(ui, command_tx, palette, daemon_online, autostart_enabled);
         ui.add_space(8.0);
         self.profiles_section(ui, command_tx, palette);
     }
 
-    /// 基础设置：探测参数、策略、订阅、监听地址。
+    /// 基础设置：探测参数、TUN 与监听地址。
     fn basic_section(
         &mut self,
         ui: &mut egui::Ui,
         command_tx: &mpsc::Sender<UiCommand>,
         palette: &Palette,
+        daemon_online: bool,
     ) {
         egui::CollapsingHeader::new(RichText::new("基础设置").strong())
             .default_open(true)
@@ -130,11 +133,16 @@ impl SettingsState {
                 // 探测目标。
                 ui.horizontal(|ui| {
                     ui.label("探测目标");
-                    ui.add(
-                        TextEdit::singleline(&mut self.probe_target)
-                            .desired_width(200.0)
-                            .hint_text("host:port"),
-                    );
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.probe_target)
+                                .desired_width(200.0)
+                                .hint_text("host:port"),
+                        )
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
                     if ui.small_button("保存").clicked() {
                         let value = self.probe_target.trim().to_string();
                         if !value.is_empty() {
@@ -149,11 +157,16 @@ impl SettingsState {
                 // 测速间隔与超时。
                 ui.horizontal(|ui| {
                     ui.label("测速间隔");
-                    ui.add(
-                        TextEdit::singleline(&mut self.probe_interval)
-                            .desired_width(80.0)
-                            .hint_text("秒"),
-                    );
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.probe_interval)
+                                .desired_width(80.0)
+                                .hint_text("秒"),
+                        )
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
                     ui.label("秒");
                     if ui.small_button("保存").clicked() {
                         let value = self.probe_interval.trim().to_string();
@@ -166,11 +179,16 @@ impl SettingsState {
                         }
                     }
                     ui.label("测速超时");
-                    ui.add(
-                        TextEdit::singleline(&mut self.probe_timeout)
-                            .desired_width(80.0)
-                            .hint_text("秒"),
-                    );
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.probe_timeout)
+                                .desired_width(80.0)
+                                .hint_text("秒"),
+                        )
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
                     ui.label("秒");
                     if ui.small_button("保存").clicked() {
                         let value = self.probe_timeout.trim().to_string();
@@ -183,69 +201,52 @@ impl SettingsState {
                         }
                     }
                 });
-                // 节点选择策略。
+                // TUN 透明代理开关（需管理员权限与 wintun.dll，重启 daemon 生效）。
                 ui.horizontal(|ui| {
-                    ui.label("节点策略");
-                    let current = self
-                        .config
-                        .as_ref()
-                        .map(|config| config.strategy.as_str())
-                        .unwrap_or("manual");
-                    for (value, label) in [("manual", "手动"), ("auto", "自动（最低延迟）")] {
-                        let selected = current == value;
-                        if ui
-                            .add_enabled(
-                                true,
-                                egui::RadioButton::new(
-                                    selected,
-                                    RichText::new(label).color(if selected {
-                                        palette.accent
-                                    } else {
-                                        palette.text
-                                    }),
-                                ),
-                            )
-                            .clicked()
-                            && !selected
-                        {
-                            let _ = command_tx.send(UiCommand::SetConfigField(
-                                "strategy".to_string(),
-                                value.to_string(),
-                            ));
-                        }
-                    }
-                });
-                // 订阅地址。
-                ui.horizontal(|ui| {
-                    ui.label("订阅地址");
-                    ui.add(
-                        TextEdit::singleline(&mut self.subscription)
-                            .desired_width(320.0)
-                            .hint_text("https://example.com/sub"),
-                    );
-                    if ui.small_button("保存").clicked() {
-                        let value = self.subscription.trim().to_string();
+                    let mut tun_next = self.tun;
+                    if ui
+                        .add_enabled(
+                            daemon_online,
+                            egui::Checkbox::new(&mut tun_next, "启用 TUN 透明代理（重启后生效）"),
+                        )
+                        .changed()
+                    {
+                        self.tun = tun_next;
                         let _ = command_tx.send(UiCommand::SetConfigField(
-                            "subscription".to_string(),
-                            value,
+                            "tun".to_string(),
+                            if tun_next { "on" } else { "off" }.to_string(),
                         ));
-                        self.dirty = false;
                     }
+                    ui.weak(
+                        RichText::new("需管理员权限与 wintun.dll")
+                            .small()
+                            .color(palette.text_weak),
+                    );
                 });
                 // 监听地址（需重启 daemon 生效）。
                 ui.horizontal(|ui| {
                     ui.label("代理监听");
-                    ui.add(
-                        TextEdit::singleline(&mut self.listen)
-                            .desired_width(160.0)
-                            .hint_text("127.0.0.1:10810"),
-                    );
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.listen)
+                                .desired_width(160.0)
+                                .hint_text("127.0.0.1:10810"),
+                        )
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
                     ui.label("控制接口");
-                    ui.add(
-                        TextEdit::singleline(&mut self.api)
-                            .desired_width(160.0)
-                            .hint_text("127.0.0.1:19091"),
-                    );
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.api)
+                                .desired_width(160.0)
+                                .hint_text("127.0.0.1:49090"),
+                        )
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
                 });
                 ui.horizontal(|ui| {
                     if ui.small_button("保存监听地址（重启后生效）").clicked() {
@@ -274,8 +275,63 @@ impl SettingsState {
             });
     }
 
+    /// 系统集成与维护：开机自启、快捷方式、热重载、历史清理。
+    fn system_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        command_tx: &mpsc::Sender<UiCommand>,
+        palette: &Palette,
+        daemon_online: bool,
+        autostart_enabled: bool,
+    ) {
+        egui::CollapsingHeader::new(RichText::new("系统集成与维护").strong())
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mut next_auto = autostart_enabled;
+                    if ui
+                        .add_enabled(daemon_online, egui::Checkbox::new(&mut next_auto, "开机自启"))
+                        .changed()
+                    {
+                        let _ = command_tx.send(UiCommand::SetAutostart(next_auto));
+                    }
+                    if ui
+                        .add_enabled(daemon_online, egui::Button::new("创建桌面快捷方式"))
+                        .clicked()
+                    {
+                        let _ = command_tx.send(UiCommand::CreateShortcut);
+                    }
+                    if ui
+                        .add_enabled(daemon_online, egui::Button::new("热重载配置"))
+                        .clicked()
+                    {
+                        let _ = command_tx.send(UiCommand::ReloadConfig);
+                    }
+                    if ui
+                        .add_enabled(daemon_online, egui::Button::new("清理过期历史"))
+                        .clicked()
+                    {
+                        let _ = command_tx.send(UiCommand::PruneHistory);
+                    }
+                    if ui
+                        .add_enabled(daemon_online, egui::Button::new("清空全部历史"))
+                        .clicked()
+                    {
+                        let _ = command_tx.send(UiCommand::ClearHistory);
+                    }
+                });
+                if !daemon_online {
+                    ui.weak(
+                        RichText::new("提示：启用代理后可操作以上系统集成与维护项。")
+                            .small()
+                            .color(palette.text_weak),
+                    );
+                }
+            });
+    }
+
     /// 应用规则：按进程分流（进程名 → 动作）。
-    fn process_rules_section(
+    pub fn process_rules_section(
         &mut self,
         ui: &mut egui::Ui,
         command_tx: &mpsc::Sender<UiCommand>,

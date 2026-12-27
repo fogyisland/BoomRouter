@@ -23,7 +23,15 @@ pub struct NetworkConfig {
     pub route_metric: u32,
     /// 接口自身的度量值（越小越优先）。
     pub interface_metric: u32,
+    /// 是否启用 IPv6 双栈（为适配器配置 IPv6 地址与 `::/0` 路由）。
+    pub ipv6: bool,
 }
+
+/// IPv6 双栈时给 TUN 适配器配置的 ULA 地址（文档前缀 fd00::/8，仅内网可达）。
+pub const IPV6_ADDRESS: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0xfd00, 0x4242, 0x4242, 0, 0, 0, 0, 1);
+/// TUN 适配器 IPv6 地址的前缀长度。
+pub const IPV6_PREFIX: u8 = 64;
 
 impl Default for NetworkConfig {
     fn default() -> Self {
@@ -32,6 +40,7 @@ impl Default for NetworkConfig {
             prefix_length: 24,
             route_metric: 0,
             interface_metric: 5,
+            ipv6: false,
         }
     }
 }
@@ -98,14 +107,14 @@ pub fn direct_egress_device() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::{Mutex, OnceLock};
 
     use br_core::error::{Error, Result};
 
     use super::netlink::Netlink;
     use super::netlink_msg::RouteEntry;
-    use super::NetworkConfig;
+    use super::{NetworkConfig, IPV6_ADDRESS, IPV6_PREFIX};
 
     /// 独立策略路由表，避免改动 main 表。
     const ROUTE_TABLE: u32 = 2022;
@@ -119,10 +128,15 @@ mod linux {
     const RULE_PREF: u32 = 2022;
     /// 内核主路由表。
     const MAIN_TABLE: u32 = 254;
-    /// 主机路由的前缀长度。
+    /// IPv4 主机路由的前缀长度。
     const HOST_PREFIX: u8 = 32;
+    /// IPv6 主机路由的前缀长度。
+    const HOST_PREFIX_V6: u8 = 128;
     /// 路由类型：单播。
     const ROUTE_TYPE_UNICAST: u8 = 1;
+    /// 规则地址族。
+    const FAMILY_V4: u8 = libc::AF_INET as u8;
+    const FAMILY_V6: u8 = libc::AF_INET6 as u8;
 
     static DIRECT_DEVICE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
@@ -156,6 +170,8 @@ mod linux {
         index: u32,
         gateway: Option<Ipv4Addr>,
         name: String,
+        /// IPv6 上游默认网关（上游无 IPv6 时为 None）。
+        v6_gateway: Option<Ipv6Addr>,
     }
 
     /// 已应用的 TUN 网络配置；释放时回滚。
@@ -166,8 +182,14 @@ mod linux {
         prefix: u8,
         upstream_index: u32,
         gateway: Option<Ipv4Addr>,
-        bypass: Vec<Ipv4Addr>,
+        /// 已安装的绕过路由（v4 `/32` + v6 `/128`）。
+        bypass: Vec<IpAddr>,
         rules_installed: bool,
+        /// IPv6 双栈配置（地址与前缀）；上游无 IPv6 时为 None。
+        ipv6: Option<(Ipv6Addr, u8)>,
+        ipv6_upstream_index: u32,
+        ipv6_gateway: Option<Ipv6Addr>,
+        v6_rules_installed: bool,
     }
 
     /// 从路由转储中挑选 main 表里优先级最高的默认路由，排除 TUN 自身。
@@ -180,13 +202,35 @@ mod linux {
                     && route.route_type == ROUTE_TYPE_UNICAST
                     && route.out_index != 0
                     && route.out_index != adapter_index
+                    && !route.is_ipv6()
             })
             .min_by_key(|route| route.priority)?;
         let name = Netlink::interface_name(route.out_index).unwrap_or_default();
+        // IPv6 上游默认路由（可能不存在，路由器可能只接了 IPv4）。
+        let v6_gateway = routes
+            .iter()
+            .filter(|route| {
+                route.table == MAIN_TABLE
+                    && route.prefix == 0
+                    && route.route_type == ROUTE_TYPE_UNICAST
+                    && route.out_index != 0
+                    && route.out_index != adapter_index
+                    && route.is_ipv6()
+            })
+            .min_by_key(|route| route.priority)
+            .and_then(|route| route.gateway)
+            .and_then(|gateway| match gateway {
+                IpAddr::V6(value) => Some(value),
+                IpAddr::V4(_) => None,
+            });
         Some(Upstream {
             index: route.out_index,
-            gateway: route.gateway,
+            gateway: route.gateway.and_then(|gateway| match gateway {
+                IpAddr::V4(value) => Some(value),
+                IpAddr::V6(_) => None,
+            }),
             name,
+            v6_gateway,
         })
     }
 
@@ -200,17 +244,21 @@ mod linux {
             ))
         })?;
         br_core::info!(
-            "tun interface {adapter:?} index={adapter_index}, upstream={:?} index={} gateway={}",
+            "tun interface {adapter:?} index={adapter_index}, upstream={:?} index={} gateway={} ipv6_gateway={}",
             upstream.name,
             upstream.index,
             upstream
                 .gateway
                 .map(|value| value.to_string())
-                .unwrap_or_else(|| "(none)".to_string())
+                .unwrap_or_else(|| "(none)".to_string()),
+            upstream
+                .v6_gateway
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "(none)".to_string()),
         );
 
         netlink.link_up(adapter_index)?;
-        netlink.add_address(adapter_index, config.address, config.prefix_length)?;
+        netlink.add_address(adapter_index, IpAddr::V4(config.address), config.prefix_length)?;
 
         let mut guard = Guard {
             netlink,
@@ -221,31 +269,86 @@ mod linux {
             gateway: upstream.gateway,
             bypass: Vec::new(),
             rules_installed: false,
+            ipv6: None,
+            ipv6_upstream_index: upstream.index,
+            ipv6_gateway: upstream.v6_gateway,
+            v6_rules_installed: false,
         };
+
+        // IPv6 双栈：为适配器配置 ULA 地址；上游无 IPv6 时降级为仅 IPv4。
+        if config.ipv6 {
+            match guard
+                .netlink
+                .add_address(adapter_index, IpAddr::V6(IPV6_ADDRESS), IPV6_PREFIX)
+            {
+                Ok(()) => guard.ipv6 = Some((IPV6_ADDRESS, IPV6_PREFIX)),
+                Err(error) => {
+                    br_core::warn!(
+                        "failed to add the tun ipv6 address, falling back to ipv4 only: {error}"
+                    );
+                }
+            }
+        }
 
         // 清掉上一次异常退出可能残留的策略规则（不存在时忽略）
         best_effort(
-            guard.netlink.delete_rule(RULE_PREF, ROUTE_TABLE, None),
+            guard
+                .netlink
+                .delete_rule(RULE_PREF, ROUTE_TABLE, None, FAMILY_V4),
             "delete stale tun rule",
         );
         best_effort(
             guard
                 .netlink
-                .delete_rule(LOCAL_RULE_PREF, MAIN_TABLE, Some("lo")),
+                .delete_rule(LOCAL_RULE_PREF, MAIN_TABLE, Some("lo"), FAMILY_V4),
             "delete stale local rule",
+        );
+        best_effort(
+            guard
+                .netlink
+                .delete_rule(RULE_PREF, ROUTE_TABLE, None, FAMILY_V6),
+            "delete stale tun v6 rule",
+        );
+        best_effort(
+            guard
+                .netlink
+                .delete_rule(LOCAL_RULE_PREF, MAIN_TABLE, Some("lo"), FAMILY_V6),
+            "delete stale local v6 rule",
         );
 
         // 默认路由写入独立路由表，不动 main 表
-        guard
-            .netlink
-            .replace_route(guard.adapter_index, ROUTE_TABLE, None, 0, None)?;
+        guard.netlink.replace_route(
+            guard.adapter_index,
+            ROUTE_TABLE,
+            FAMILY_V4,
+            None,
+            0,
+            None,
+        )?;
+        if guard.ipv6.is_some() {
+            guard.netlink.replace_route(
+                guard.adapter_index,
+                ROUTE_TABLE,
+                FAMILY_V6,
+                None,
+                0,
+                None,
+            )?;
+        }
         guard.update_bypass(bypass)?;
         // 先让本机流量继续走 main 表，再让转发流量（LAN 客户端）进入 TUN
         guard
             .netlink
-            .add_rule(LOCAL_RULE_PREF, MAIN_TABLE, Some("lo"))?;
-        guard.netlink.add_rule(RULE_PREF, ROUTE_TABLE, None)?;
+            .add_rule(LOCAL_RULE_PREF, MAIN_TABLE, Some("lo"), FAMILY_V4)?;
+        guard.netlink.add_rule(RULE_PREF, ROUTE_TABLE, None, FAMILY_V4)?;
         guard.rules_installed = true;
+        if guard.ipv6.is_some() {
+            guard
+                .netlink
+                .add_rule(LOCAL_RULE_PREF, MAIN_TABLE, Some("lo"), FAMILY_V6)?;
+            guard.netlink.add_rule(RULE_PREF, ROUTE_TABLE, None, FAMILY_V6)?;
+            guard.v6_rules_installed = true;
+        }
 
         if !upstream.name.is_empty() {
             set_direct_egress_device(Some(upstream.name));
@@ -258,40 +361,77 @@ mod linux {
             self.adapter_index
         }
 
+        /// 删除一条绕过路由（按地址族选择前缀与网关）。
+        fn delete_bypass_route(&mut self, address: IpAddr) {
+            match address {
+                IpAddr::V4(address) => best_effort(
+                    self.netlink.delete_route(
+                        self.upstream_index,
+                        ROUTE_TABLE,
+                        FAMILY_V4,
+                        Some(IpAddr::V4(address)),
+                        HOST_PREFIX,
+                        self.gateway.map(IpAddr::V4),
+                    ),
+                    "delete bypass route",
+                ),
+                IpAddr::V6(address) => best_effort(
+                    self.netlink.delete_route(
+                        self.ipv6_upstream_index,
+                        ROUTE_TABLE,
+                        FAMILY_V6,
+                        Some(IpAddr::V6(address)),
+                        HOST_PREFIX_V6,
+                        self.ipv6_gateway.map(IpAddr::V6),
+                    ),
+                    "delete bypass v6 route",
+                ),
+            }
+        }
+
+        /// 添加一条绕过路由（按地址族选择前缀与网关）。
+        fn add_bypass_route(&mut self, address: IpAddr) -> Result<()> {
+            match address {
+                IpAddr::V4(address) => self.netlink.replace_route(
+                    self.upstream_index,
+                    ROUTE_TABLE,
+                    FAMILY_V4,
+                    Some(IpAddr::V4(address)),
+                    HOST_PREFIX,
+                    self.gateway.map(IpAddr::V4),
+                ),
+                IpAddr::V6(address) => self.netlink.replace_route(
+                    self.ipv6_upstream_index,
+                    ROUTE_TABLE,
+                    FAMILY_V6,
+                    Some(IpAddr::V6(address)),
+                    HOST_PREFIX_V6,
+                    self.ipv6_gateway.map(IpAddr::V6),
+                ),
+            }
+        }
+
         pub fn update_bypass(&mut self, addresses: &[IpAddr]) -> Result<()> {
-            let wanted: Vec<Ipv4Addr> = addresses
+            // IPv6 绕过路由只有在上游确有 IPv6 默认路由时才有意义。
+            let wanted: Vec<IpAddr> = addresses
                 .iter()
-                .filter_map(|address| match address {
-                    IpAddr::V4(value) => Some(*value),
-                    IpAddr::V6(_) => None,
+                .filter(|address| match address {
+                    IpAddr::V6(_) => self.ipv6.is_some() && self.ipv6_gateway.is_some(),
+                    IpAddr::V4(_) => true,
                 })
+                .copied()
                 .collect();
             for stale in &self.bypass {
                 if wanted.contains(stale) {
                     continue;
                 }
-                best_effort(
-                    self.netlink.delete_route(
-                        self.upstream_index,
-                        ROUTE_TABLE,
-                        Some(*stale),
-                        HOST_PREFIX,
-                        self.gateway,
-                    ),
-                    "delete bypass route",
-                );
+                self.delete_bypass_route(*stale);
             }
             for fresh in &wanted {
                 if self.bypass.contains(fresh) {
                     continue;
                 }
-                self.netlink.replace_route(
-                    self.upstream_index,
-                    ROUTE_TABLE,
-                    Some(*fresh),
-                    HOST_PREFIX,
-                    self.gateway,
-                )?;
+                self.add_bypass_route(*fresh)?;
             }
             self.bypass = wanted;
             Ok(())
@@ -302,37 +442,81 @@ mod linux {
         fn drop(&mut self) {
             if self.rules_installed {
                 best_effort(
-                    self.netlink.delete_rule(RULE_PREF, ROUTE_TABLE, None),
+                    self.netlink
+                        .delete_rule(RULE_PREF, ROUTE_TABLE, None, FAMILY_V4),
                     "delete tun rule",
                 );
                 best_effort(
-                    self.netlink
-                        .delete_rule(LOCAL_RULE_PREF, MAIN_TABLE, Some("lo")),
+                    self.netlink.delete_rule(
+                        LOCAL_RULE_PREF,
+                        MAIN_TABLE,
+                        Some("lo"),
+                        FAMILY_V4,
+                    ),
                     "delete local rule",
                 );
             }
-            best_effort(
-                self.netlink
-                    .delete_route(self.adapter_index, ROUTE_TABLE, None, 0, None),
-                "delete tun default route",
-            );
-            for address in &self.bypass {
+            if self.v6_rules_installed {
                 best_effort(
-                    self.netlink.delete_route(
-                        self.upstream_index,
-                        ROUTE_TABLE,
-                        Some(*address),
-                        HOST_PREFIX,
-                        self.gateway,
+                    self.netlink
+                        .delete_rule(RULE_PREF, ROUTE_TABLE, None, FAMILY_V6),
+                    "delete tun v6 rule",
+                );
+                best_effort(
+                    self.netlink.delete_rule(
+                        LOCAL_RULE_PREF,
+                        MAIN_TABLE,
+                        Some("lo"),
+                        FAMILY_V6,
                     ),
-                    "delete bypass route",
+                    "delete local v6 rule",
                 );
             }
             best_effort(
-                self.netlink
-                    .delete_address(self.adapter_index, self.address, self.prefix),
+                self.netlink.delete_route(
+                    self.adapter_index,
+                    ROUTE_TABLE,
+                    FAMILY_V4,
+                    None,
+                    0,
+                    None,
+                ),
+                "delete tun default route",
+            );
+            if self.ipv6.is_some() {
+                best_effort(
+                    self.netlink.delete_route(
+                        self.adapter_index,
+                        ROUTE_TABLE,
+                        FAMILY_V6,
+                        None,
+                        0,
+                        None,
+                    ),
+                    "delete tun default v6 route",
+                );
+            }
+            for address in &self.bypass {
+                self.delete_bypass_route(*address);
+            }
+            best_effort(
+                self.netlink.delete_address(
+                    self.adapter_index,
+                    IpAddr::V4(self.address),
+                    self.prefix,
+                ),
                 "delete tun address",
             );
+            if let Some((address, prefix)) = self.ipv6 {
+                best_effort(
+                    self.netlink.delete_address(
+                        self.adapter_index,
+                        IpAddr::V6(address),
+                        prefix,
+                    ),
+                    "delete tun ipv6 address",
+                );
+            }
             set_direct_egress_device(None);
         }
     }

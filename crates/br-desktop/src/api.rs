@@ -107,6 +107,41 @@ pub struct RegionNode {
     pub detail: String,
 }
 
+/// 单个云端贡献者节点快照。
+#[derive(Debug, Clone)]
+pub struct ContributorNode {
+    pub agent_id: String,
+    pub name: String,
+    pub platform: String,
+    pub tunnel_connected: bool,
+    pub active_conns: u32,
+}
+
+/// 单个活跃连接快照（`GET /connections`）。
+#[derive(Debug, Clone)]
+pub struct ConnectionSnapshot {
+    pub id: u64,
+    pub target: String,
+    pub action: String,
+    pub route: String,
+    pub process: Option<String>,
+    #[allow(dead_code)]
+    pub duration_ms: u64,
+    pub up: u64,
+    pub down: u64,
+}
+
+/// 单条日志快照（`GET /logs`）。
+#[derive(Debug, Clone)]
+pub struct LogEntrySnapshot {
+    #[allow(dead_code)]
+    pub seq: u64,
+    pub time: String,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+}
+
 /// 地区判定快照（`GET /probe/region`）。
 #[derive(Debug, Clone, Default)]
 pub struct RegionSnapshot {
@@ -154,10 +189,13 @@ impl RegionSnapshot {
 pub struct ConfigSnapshot {
     pub listen: String,
     pub api: String,
+    pub tun: bool,
     pub probe_target: String,
     pub probe_interval: u64,
     pub probe_timeout: u64,
+    #[allow(dead_code)]
     pub strategy: String,
+    #[allow(dead_code)]
     pub subscription: Option<String>,
     pub selected: Option<String>,
     /// 按进程分流的规则（进程名 → 动作）。
@@ -174,6 +212,7 @@ impl ConfigSnapshot {
         let mut snapshot = ConfigSnapshot {
             listen: value.str_field("listen").unwrap_or("").to_string(),
             api: value.str_field("api").unwrap_or("").to_string(),
+            tun: value.bool_field("tun").unwrap_or(false),
             probe_target: value.str_field("probe_target").unwrap_or("").to_string(),
             probe_interval: value.num_field("probe_interval").unwrap_or(0.0) as u64,
             probe_timeout: value.num_field("probe_timeout").unwrap_or(0.0) as u64,
@@ -651,8 +690,119 @@ impl DaemonClient {
     }
 
     /// 立即更新全部订阅（`POST /subscription/update`）。
-    pub async fn update_subscriptions(&self) -> Result<(), String> {
-        self.call("POST", "/subscription/update", PROBE_TIMEOUT)
+    pub async fn update_subscriptions(&self, use_proxy: bool) -> Result<(), String> {
+        let path = if use_proxy {
+            "/subscription/update?proxy=true"
+        } else {
+            "/subscription/update"
+        };
+        self.call("POST", path, PROBE_TIMEOUT).await.map(|_| ())
+    }
+
+    /// 切换选路策略（`POST /strategy?value=auto|manual`）。
+    pub async fn set_strategy(&self, strategy: &str) -> Result<(), String> {
+        let path = format!("/strategy?value={}", percent_encode(strategy));
+        self.call("POST", &path, REQUEST_TIMEOUT).await.map(|_| ())
+    }
+
+    /// 活跃连接列表（`GET /connections`）。
+    pub async fn connections(&self) -> Result<Vec<ConnectionSnapshot>, String> {
+        let value = self.call_json("GET", "/connections", REQUEST_TIMEOUT).await?;
+        let Some(crate::json::Json::Arr(arr)) = value.get("connections") else {
+            return Ok(Vec::new());
+        };
+        Ok(arr
+            .iter()
+            .filter_map(|item| {
+                Some(ConnectionSnapshot {
+                    id: item.num_field("id")? as u64,
+                    target: item.str_field("target").unwrap_or("").to_string(),
+                    action: item.str_field("action").unwrap_or("").to_string(),
+                    route: item.str_field("route").unwrap_or("").to_string(),
+                    process: item.str_field("process").map(str::to_string),
+                    duration_ms: item.num_field("duration_ms").unwrap_or(0.0) as u64,
+                    up: item.num_field("up").unwrap_or(0.0) as u64,
+                    down: item.num_field("down").unwrap_or(0.0) as u64,
+                })
+            })
+            .collect())
+    }
+
+    /// 最近日志（`GET /logs?limit=200`）。
+    pub async fn logs(&self) -> Result<Vec<LogEntrySnapshot>, String> {
+        let value = self
+            .call_json("GET", "/logs?limit=200", REQUEST_TIMEOUT)
+            .await?;
+        let Some(crate::json::Json::Arr(arr)) = value.get("records") else {
+            return Ok(Vec::new());
+        };
+        Ok(arr
+            .iter()
+            .map(|item| LogEntrySnapshot {
+                seq: item.num_field("seq").unwrap_or(0.0) as u64,
+                time: item.str_field("time").unwrap_or("").to_string(),
+                level: item.str_field("level").unwrap_or("INFO").to_string(),
+                target: item.str_field("target").unwrap_or("").to_string(),
+                message: item.str_field("message").unwrap_or("").to_string(),
+            })
+            .collect())
+    }
+
+    /// 查询开机自启状态（`GET /autostart`）。
+    pub async fn autostart(&self) -> Result<bool, String> {
+        let value = self.call_json("GET", "/autostart", REQUEST_TIMEOUT).await?;
+        Ok(value.bool_field("enabled").unwrap_or(false))
+    }
+
+    /// 开关开机自启（`POST /autostart/enable` 或 `/disable`）。
+    pub async fn set_autostart(&self, enable: bool) -> Result<bool, String> {
+        let path = if enable {
+            "/autostart/enable"
+        } else {
+            "/autostart/disable"
+        };
+        let value = self.call_json("POST", path, REQUEST_TIMEOUT).await?;
+        Ok(value.bool_field("enabled").unwrap_or(enable))
+    }
+
+    /// 创建桌面快捷方式（`POST /shortcut`）。
+    pub async fn create_shortcut(&self) -> Result<(), String> {
+        self.call("POST", "/shortcut", REQUEST_TIMEOUT)
+            .await
+            .map(|_| ())
+    }
+
+    /// 热重载配置文件（`POST /reload`）。
+    pub async fn reload(&self) -> Result<(), String> {
+        self.call("POST", "/reload", REQUEST_TIMEOUT)
+            .await
+            .map(|_| ())
+    }
+
+    /// 清理过期历史（`POST /prune`）。
+    pub async fn prune(&self) -> Result<u64, String> {
+        let value = self.call_json("POST", "/prune", REQUEST_TIMEOUT).await?;
+        Ok(value.num_field("pruned").unwrap_or(0.0) as u64)
+    }
+
+    /// 清空全部历史记录（`POST /history/clear`）。
+    pub async fn clear_history(&self) -> Result<(), String> {
+        self.call("POST", "/history/clear", REQUEST_TIMEOUT)
+            .await
+            .map(|_| ())
+    }
+
+    /// 更新单个订阅来源（`POST /subscription/update?url=`）。
+    pub async fn update_single_subscription(
+        &self,
+        url: &str,
+        use_proxy: bool,
+    ) -> Result<(), String> {
+        let mut path = format!("/subscription/update?url={}", percent_encode(url));
+        if use_proxy {
+            path.push_str("&proxy=true");
+        }
+        self.call("POST", &path, PROBE_TIMEOUT)
             .await
             .map(|_| ())
     }
@@ -661,6 +811,86 @@ impl DaemonClient {
     pub async fn pool(&self) -> Result<PoolSnapshot, String> {
         let value = self.call_json("GET", "/pool", REQUEST_TIMEOUT).await?;
         PoolSnapshot::parse(&value)
+    }
+
+    /// 拉取云端在线贡献者节点（`GET /pool/contributors`）。
+    pub async fn contributors(&self, url: &str, token: &str) -> Result<Vec<ContributorNode>, String> {
+        let mut params = Vec::new();
+        if !url.trim().is_empty() {
+            params.push(format!("url={}", percent_encode(url.trim())));
+        }
+        if !token.trim().is_empty() {
+            params.push(format!("token={}", percent_encode(token.trim())));
+        }
+        let path = if params.is_empty() {
+            "/pool/contributors".to_string()
+        } else {
+            format!("/pool/contributors?{}", params.join("&"))
+        };
+        let value = self.call_json("GET", &path, PROBE_TIMEOUT).await?;
+        let Some(crate::json::Json::Arr(arr)) = value.get("nodes") else {
+            return Err("contributors response missing nodes array".to_string());
+        };
+        Ok(arr
+            .iter()
+            .filter_map(|item| {
+                let agent_id = item.get("agent_id").and_then(|v| v.as_str())?.to_string();
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&agent_id)
+                    .to_string();
+                let platform = item
+                    .get("platform")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let tunnel_connected = item
+                    .get("tunnel_connected")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let active_conns = item
+                    .get("active_conns")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as u32;
+                Some(ContributorNode {
+                    agent_id,
+                    name,
+                    platform,
+                    tunnel_connected,
+                    active_conns,
+                })
+            })
+            .collect())
+    }
+
+    /// 接入并选中一个云端贡献者节点（`POST /pool/connect`）。
+    pub async fn connect_contributor(
+        &self,
+        agent_id: &str,
+        name: &str,
+        url: &str,
+        token: &str,
+    ) -> Result<String, String> {
+        let mut params = vec![format!("agent_id={}", percent_encode(agent_id))];
+        if !name.trim().is_empty() {
+            params.push(format!("name={}", percent_encode(name.trim())));
+        }
+        if !url.trim().is_empty() {
+            params.push(format!("url={}", percent_encode(url.trim())));
+        }
+        if !token.trim().is_empty() {
+            params.push(format!("token={}", percent_encode(token.trim())));
+        }
+        let path = format!("/pool/connect?{}", params.join("&"));
+        let value = self.call_json("POST", &path, PROBE_TIMEOUT).await?;
+        let selected = value
+            .get("selected")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok(selected)
     }
 
     /// 保存节点池设置（`POST /pool/settings`；空字段不下发，避免误清空）。
@@ -752,6 +982,13 @@ impl DaemonClient {
     pub async fn launcher_delete_preset(&self, name: &str) -> Result<(), String> {
         let path = format!("/launcher/preset/remove?name={}", percent_encode(name));
         self.call("POST", &path, REQUEST_TIMEOUT).await.map(|_| ())
+    }
+
+    /// 停止守护进程（`POST /shutdown`）。
+    pub async fn shutdown(&self) -> Result<(), String> {
+        self.call("POST", "/shutdown", REQUEST_TIMEOUT)
+            .await
+            .map(|_| ())
     }
 
     /// 可编辑配置快照（`GET /config`）。

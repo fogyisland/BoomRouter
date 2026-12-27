@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Context, Label, RichText, Sense, TextEdit, ViewportCommand};
 
 use crate::api::{
-    ExtraProbeSnapshot, LauncherSnapshot, NodesSnapshot, NodeSnapshot, PoolSnapshot,
-    ProxyBypassSnapshot, RegionSnapshot, StatsSnapshot, StatusSnapshot, SysProxySnapshot,
+    ConnectionSnapshot, ContributorNode, ExtraProbeSnapshot, LauncherSnapshot, LogEntrySnapshot,
+    NodeSnapshot, NodesSnapshot, PoolSnapshot, ProxyBypassSnapshot, RegionSnapshot,
+    StatsSnapshot, StatusSnapshot, SysProxySnapshot,
 };
 use crate::backend::{UiCommand, UiEvent};
 use crate::config_view::ConfigViewState;
@@ -35,33 +36,30 @@ enum RegionService {
 /// 主界面页面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
-    /// 节点列表与测速。
+    /// 节点管理（测速 / 策略 / 订阅 / 协议明细）。
     Nodes,
-    /// 系统代理模式。
+    /// 系统代理（模式切换与例外规则）。
     Proxy,
-    /// 节点池共享（把本机节点共享给其他设备访问）。
-    Pool,
-    /// 代理例外规则。
-    Bypass,
-    /// 设置（基础设置 / 应用规则 / 多配置）。
-    Settings,
-    /// 配置（订阅来源 / 节点协议明细）。
-    Config,
-    /// 程序代理（按进程注入代理环境变量启动程序）。
+    /// 程序代理（按进程启动与进程分流规则）。
     Launcher,
+    /// 节点共享（接入云端贡献者 + 共享本机节点）。
+    Pool,
+    /// 连接监控（60s 流量图 + 活跃连接 + 实时日志）。
+    Monitor,
+    /// 系统设置（运行参数 / 集成维护 / 多配置档案）。
+    Settings,
 }
 
 impl Page {
-    /// 侧栏导航文字。
+    /// 侧栏导航文字（统一四字）。
     fn label(self) -> &'static str {
         match self {
-            Page::Nodes => "节点",
+            Page::Nodes => "节点管理",
             Page::Proxy => "系统代理",
-            Page::Pool => "节点池",
-            Page::Bypass => "例外规则",
-            Page::Settings => "设置",
-            Page::Config => "配置",
             Page::Launcher => "程序代理",
+            Page::Pool => "节点共享",
+            Page::Monitor => "连接监控",
+            Page::Settings => "系统设置",
         }
     }
 }
@@ -71,6 +69,8 @@ pub struct DesktopApp {
     command_tx: mpsc::Sender<UiCommand>,
     event_rx: mpsc::Receiver<UiEvent>,
     tray_rx: mpsc::Receiver<TrayEvent>,
+    /// 是否由托盘「退出」触发的真实退出（避免被关闭拦截隐藏到托盘）。
+    exiting: bool,
     /// 主题偏好文件（desktop.json）。
     prefs_path: PathBuf,
     /// 当前主题模式。
@@ -129,6 +129,23 @@ pub struct DesktopApp {
     pending_mode: &'static str,
     /// 最近一次生效的非直连模式（总开关重新打开时使用）。
     last_active_mode: &'static str,
+    /// 核心服务是否在线。
+    daemon_online: bool,
+    /// 启停操作进行中。
+    daemon_busy: bool,
+    /// 云端贡献者列表。
+    contributors: Vec<ContributorNode>,
+    contributors_loading: bool,
+    contrib_url_input: String,
+    contrib_token_input: String,
+    /// 连接监控页数据。
+    connections: Vec<ConnectionSnapshot>,
+    logs: Vec<LogEntrySnapshot>,
+    traffic_samples: Vec<(u64, u64)>,
+    conn_filter: String,
+    log_filter: String,
+    log_level: String,
+    autostart_enabled: bool,
 }
 
 impl DesktopApp {
@@ -143,6 +160,7 @@ impl DesktopApp {
             command_tx,
             event_rx,
             tray_rx,
+            exiting: false,
             prefs_path,
             theme_mode,
             page: Page::Nodes,
@@ -177,6 +195,19 @@ impl DesktopApp {
             launcher_run_args: String::new(),
             pending_mode: "geo",
             last_active_mode: "geo",
+            daemon_online: false,
+            daemon_busy: false,
+            contributors: Vec::new(),
+            contributors_loading: false,
+            contrib_url_input: String::new(),
+            contrib_token_input: String::new(),
+            connections: Vec::new(),
+            logs: Vec::new(),
+            traffic_samples: Vec::new(),
+            conn_filter: String::new(),
+            log_filter: String::new(),
+            log_level: "ALL".to_string(),
+            autostart_enabled: false,
         }
     }
 
@@ -184,9 +215,31 @@ impl DesktopApp {
     fn drain_events(&mut self, ctx: &Context) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                UiEvent::Status(status) => self.status = Some(status),
+                UiEvent::DaemonState(online) => {
+                    self.daemon_online = online;
+                    self.daemon_busy = false;
+                    if !online {
+                        self.status = None;
+                        self.nodes = None;
+                        self.stats = None;
+                        self.sysproxy = None;
+                        self.connections.clear();
+                        self.logs.clear();
+                    }
+                }
+                UiEvent::Status(status) => {
+                    self.daemon_online = true;
+                    self.status = Some(status);
+                }
                 UiEvent::Nodes(nodes) => self.nodes = Some(nodes),
-                UiEvent::Stats(stats) => self.stats = Some(stats),
+                UiEvent::Stats(stats) => {
+                    self.traffic_samples.push((stats.up_rate, stats.down_rate));
+                    if self.traffic_samples.len() > 60 {
+                        let excess = self.traffic_samples.len() - 60;
+                        self.traffic_samples.drain(..excess);
+                    }
+                    self.stats = Some(stats);
+                }
                 UiEvent::SysProxy(sysproxy) => {
                     // 记录最近生效的模式：总开关重新打开时沿用。
                     let mode = static_mode(&sysproxy.mode);
@@ -207,10 +260,20 @@ impl DesktopApp {
                     if !self.pool_form_loaded {
                         self.pool_url_input = pool.pool_url.clone().unwrap_or_default();
                         self.pool_name_input = pool.pool_name.clone().unwrap_or_default();
+                        if self.contrib_url_input.is_empty() {
+                            self.contrib_url_input = self.pool_url_input.clone();
+                        }
                         self.pool_form_loaded = true;
                     }
                     self.pool = Some(pool);
                 }
+                UiEvent::Contributors(list) => {
+                    self.contributors = list;
+                    self.contributors_loading = false;
+                }
+                UiEvent::Connections(conns) => self.connections = conns,
+                UiEvent::Logs(logs) => self.logs = logs,
+                UiEvent::Autostart(enabled) => self.autostart_enabled = enabled,
                 UiEvent::Bypass(bypass) => {
                     // 用户正在编辑时不要覆盖草稿。
                     if !self.bypass_dirty {
@@ -226,10 +289,10 @@ impl DesktopApp {
                     }
                 }
                 UiEvent::Notice(text) => {
-                    if text == "测速完成" {
+                    if text == "测速完成" || text.starts_with("测速失败") {
                         self.probing = false;
                     }
-                    if text == "Gemini 连通性评估完成" {
+                    if text == "Gemini 连通性评估完成" || text.starts_with("Gemini 评估失败") {
                         self.probing_extra = false;
                     }
                     self.notice = Some((text, Instant::now()));
@@ -254,13 +317,22 @@ impl DesktopApp {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
-                TrayEvent::Exit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                TrayEvent::Exit => {
+                    self.exiting = true;
+                    let _ = self.command_tx.send(UiCommand::StopDaemon);
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    ctx.request_repaint();
+                }
             }
         }
     }
 
-    /// 关闭窗口时隐藏到托盘。
+    /// 关闭窗口时隐藏到托盘（除非已通过托盘菜单触发退出）。
     fn intercept_close(&mut self, ctx: &Context) {
+        if self.exiting {
+            return;
+        }
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         if close_requested {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -296,9 +368,55 @@ impl DesktopApp {
             ui.label(RichText::new("BoomingRouter").strong().size(15.0));
         });
         ui.add_space(4.0);
-        match &self.status {
-            Some(_) => theme::status_pill(ui, palette, true, "运行中"),
-            None => theme::status_pill(ui, palette, false, "离线"),
+        let proxy_active = self
+            .sysproxy
+            .as_ref()
+            .is_some_and(|sp| static_mode(&sp.mode) != "off");
+        if !self.daemon_online {
+            theme::status_pill(ui, palette, false, "服务离线");
+        } else if proxy_active {
+            theme::status_pill(ui, palette, true, "代理已启用");
+        } else {
+            theme::status_pill(ui, palette, false, "未启用代理");
+        }
+        ui.add_space(6.0);
+        let btn_label = if self.daemon_busy {
+            "处理中…"
+        } else if !self.daemon_online {
+            "启动服务"
+        } else if proxy_active {
+            "停用代理"
+        } else {
+            "启用代理"
+        };
+        let btn_fill = if self.daemon_online && proxy_active {
+            palette.widget_bg
+        } else {
+            palette.accent
+        };
+        let btn_text_color = if self.daemon_online && proxy_active {
+            palette.text
+        } else {
+            Color32::WHITE
+        };
+        let toggle_btn = egui::Button::new(RichText::new(btn_label).strong().color(btn_text_color))
+            .fill(btn_fill)
+            .rounding(egui::Rounding::same(6.0))
+            .min_size(egui::vec2(ui.available_width(), 28.0));
+        if ui
+            .add_enabled(!self.daemon_busy, toggle_btn)
+            .clicked()
+        {
+            if !self.daemon_online {
+                self.daemon_busy = true;
+                let _ = self.command_tx.send(UiCommand::StartDaemon);
+            } else if proxy_active {
+                let _ = self.command_tx.send(UiCommand::SetProxyMode("off"));
+            } else {
+                let _ = self
+                    .command_tx
+                    .send(UiCommand::SetProxyMode(self.last_active_mode));
+            }
         }
         ui.add_space(10.0);
         ui.separator();
@@ -311,11 +429,10 @@ impl DesktopApp {
         for page in [
             Page::Nodes,
             Page::Proxy,
-            Page::Pool,
-            Page::Bypass,
             Page::Launcher,
+            Page::Pool,
+            Page::Monitor,
             Page::Settings,
-            Page::Config,
         ] {
             let is_current = self.page == page;
             let (rect, response) = ui
@@ -355,17 +472,18 @@ impl DesktopApp {
         }
         ui.add_space(12.0);
 
-        // 页面专属快捷信息（系统代理当前模式）。
         if self.page == Page::Proxy {
             if let Some(proxy) = &self.sysproxy {
                 ui.label(RichText::new("当前模式").small().color(palette.text_weak));
                 ui.label(RichText::new(proxy_mode_label(&proxy.mode)).strong());
             }
-        }
-        if self.page == Page::Bypass {
             let count = self.bypass_draft.len();
             ui.label(RichText::new(format!("例外条目 {count} 条")).small().color(palette.text_weak));
+            ui.add_space(8.0);
         }
+
+        // 1 分钟实时流量迷你趋势图（每 2 秒采样一次，取最近 30 个点）。
+        self.sidebar_traffic_sparkline(ui, palette);
 
         // 底部：主题切换 + 运行信息。
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -382,6 +500,43 @@ impl DesktopApp {
                 self.toggle_theme(ui.ctx());
             }
         });
+    }
+
+    /// 侧边栏 1 分钟流量迷你趋势图。
+    fn sidebar_traffic_sparkline(&self, ui: &mut egui::Ui, palette: &Palette) {
+        let len = self.traffic_samples.len();
+        let window = &self.traffic_samples[len.saturating_sub(30)..];
+        let (up_now, down_now) = self
+            .stats
+            .as_ref()
+            .map(|s| (s.up_rate, s.down_rate))
+            .unwrap_or((0, 0));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("1 分钟流量").small().color(palette.text_weak));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("↓{}/s", fmt_bytes(down_now)))
+                        .small()
+                        .color(palette.ok),
+                );
+            });
+        });
+        let max_rate = draw_traffic_sparkline(ui, palette, window, 52.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("↑{}/s", fmt_bytes(up_now)))
+                    .small()
+                    .color(palette.accent),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(
+                    RichText::new(format!("峰值 {}/s", fmt_bytes(max_rate as u64)))
+                        .small()
+                        .color(palette.text_weak),
+                );
+            });
+        });
+        ui.add_space(6.0);
     }
 
     /// 节点页顶栏：当前节点 + 统计芯片 + 唯一主操作按钮。
@@ -405,7 +560,17 @@ impl DesktopApp {
                 Some((effective, strategy, nodes, listen)) => {
                     ui.label("当前节点");
                     ui.label(RichText::new(effective).strong().color(palette.accent));
-                    theme::chip(ui, palette, &format!("策略 {strategy}"), palette.text_weak, palette.chip_bg);
+                    let next_strategy = if strategy == "auto" { "manual" } else { "auto" };
+                    let strat_label = if strategy == "auto" { "策略: 自动" } else { "策略: 手动" };
+                    if ui
+                        .small_button(strat_label)
+                        .on_hover_text("点击切换自动选优 / 手动指定")
+                        .clicked()
+                    {
+                        let _ = self
+                            .command_tx
+                            .send(UiCommand::SetStrategy(next_strategy.to_string()));
+                    }
                     theme::chip(ui, palette, &format!("节点 {nodes}"), palette.accent, palette.chip_bg);
                     // Gemini 芯片可点击：即评估按钮。
                     self.gemini_chip_button(ui, palette);
@@ -414,7 +579,22 @@ impl DesktopApp {
                     });
                 }
                 None => {
-                    ui.weak(RichText::new("等待 daemon 连接，界面稍后自动填充").color(palette.text_weak));
+                    ui.weak(RichText::new("核心服务未连接，点击「启动服务」恢复").color(palette.text_weak));
+                    if ui
+                        .add_enabled(
+                            !self.daemon_busy,
+                            egui::Button::new(
+                                RichText::new(if self.daemon_busy { "启动中…" } else { "启动服务" })
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(palette.accent),
+                        )
+                        .clicked()
+                    {
+                        self.daemon_busy = true;
+                        let _ = self.command_tx.send(UiCommand::StartDaemon);
+                    }
                 }
             }
         });
@@ -422,16 +602,17 @@ impl DesktopApp {
         // 主操作行：唯一按钮。
         ui.horizontal(|ui| {
             let label = if self.probing { "测速中…" } else { "全部测速" };
-            let text = RichText::new(label).strong().color(if self.probing {
+            let text = RichText::new(label).strong().color(if self.probing || !self.daemon_online {
                 palette.text_weak
             } else {
                 palette.accent
             });
             let button = egui::Button::new(text)
                 .fill(palette.widget_bg)
-                .rounding(egui::Rounding::same(6.0));
-            let response = ui.add_sized([110.0, 30.0], button);
-            if response.clicked() && !self.probing {
+                .rounding(egui::Rounding::same(6.0))
+                .min_size(egui::vec2(110.0, 30.0));
+            let response = ui.add_enabled(self.daemon_online && !self.probing, button);
+            if response.clicked() {
                 self.probing = true;
                 let _ = self.command_tx.send(UiCommand::ProbeAll);
             }
@@ -531,64 +712,170 @@ impl DesktopApp {
     /// 被启动的程序走代理，系统其余流量不受影响。
     fn launcher_page(&mut self, ui: &mut egui::Ui) {
         let palette = theme::palette(self.theme_mode);
-        ui.heading("程序代理");
+        let listen = self
+            .status
+            .as_ref()
+            .map(|s| s.listen.clone())
+            .unwrap_or_else(|| "127.0.0.1:10808".to_string());
+
+        ui.horizontal(|ui| {
+            ui.heading("程序代理");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.daemon_online {
+                    let rule_count = self.settings.process_rules.len();
+                    let label = if rule_count > 0 {
+                        format!("环境变量 http://{listen} · 进程分流 {rule_count} 条")
+                    } else {
+                        format!("环境变量 http://{listen}")
+                    };
+                    theme::chip(ui, palette, &label, palette.accent, palette.chip_bg);
+                } else {
+                    theme::chip(ui, palette, "核心服务未启用", palette.text_weak, palette.chip_bg);
+                }
+            });
+        });
         ui.add_space(2.0);
         ui.label(
             RichText::new(
-                "被启动的程序自动带上代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY），\
-只有该程序走 BoomingRouter，系统其余流量不受影响。PowerShell、yt-dlp、curl、git 等均支持。",
+                "被启动的程序自动带上代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / SOCKS_PROXY），\
+只有该程序走 BoomingRouter，系统其余流量不受影响。",
             )
             .small()
             .color(palette.text_weak),
         );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
-        // 快速运行（不保存预设）。
-        ui.horizontal(|ui| {
-            ui.label("程序");
-            let program_box = TextEdit::singleline(&mut self.launcher_run_program)
-                .desired_width(ui.available_width() - 320.0)
-                .hint_text("如 powershell 或 C:\\path\\to\\app.exe");
-            ui.add_sized([ui.available_width() - 320.0, 20.0], program_box);
-            ui.label("参数");
-            let args_box =
-                TextEdit::singleline(&mut self.launcher_run_args).desired_width(240.0);
-            ui.add(args_box);
-            let run_enabled = !self.launcher_run_program.trim().is_empty();
+        // 快捷填充常见终端 / 浏览器。
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("快捷填入:").small().color(palette.text_weak));
+            for (label, prog, args) in [
+                ("PowerShell", "powershell", ""),
+                ("CMD", "cmd", ""),
+                ("Git Bash", "bash", "--login -i"),
+            ] {
+                if ui.small_button(label).clicked() {
+                    self.launcher_run_program = prog.to_string();
+                    self.launcher_run_args = args.to_string();
+                }
+            }
             if ui
-                .add_enabled(run_enabled, egui::Button::new("运行"))
+                .small_button("Chrome (独立代理)")
+                .on_hover_text("Chromium 默认不读取环境变量，需通过启动参数指定代理与独立数据目录")
                 .clicked()
             {
-                let program = self.launcher_run_program.trim().to_string();
-                let args = self.launcher_run_args.clone();
-                let _ = self
-                    .command_tx
-                    .send(UiCommand::LauncherStartCustom(program, args));
+                self.launcher_run_program = "chrome".to_string();
+                self.launcher_run_args = format!(
+                    "--proxy-server=http://{listen} --user-data-dir=%TEMP%\\br-chrome"
+                );
             }
-            ui.label(RichText::new("(启动后该窗口即为本程序的代理通道)").small().color(palette.text_weak));
         });
+        ui.add_space(6.0);
+
+        // 快速运行（两行响应式布局，避免窄窗口裁切）。
+        let run_enabled = self.daemon_online && !self.launcher_run_program.trim().is_empty();
+        let mut submit_run = false;
+        ui.horizontal(|ui| {
+            ui.label("程序");
+            let w = (ui.available_width() - 150.0).clamp(160.0, 560.0);
+            let resp = ui.add(
+                TextEdit::singleline(&mut self.launcher_run_program)
+                    .desired_width(w)
+                    .hint_text("点击右侧「浏览…」选择程序，或输入 powershell 等命令"),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && run_enabled {
+                submit_run = true;
+            }
+            if ui.button("浏览…").clicked() {
+                if let Some(path) = pick_executable_file() {
+                    if self.launcher_run_args.trim().is_empty() {
+                        if let Some(suggested) = suggest_browser_args(&path, &listen) {
+                            self.launcher_run_args = suggested;
+                        }
+                    }
+                    self.launcher_run_program = path;
+                }
+            }
+            let run_btn = egui::Button::new(
+                RichText::new("运行")
+                    .strong()
+                    .color(if run_enabled { Color32::WHITE } else { palette.text_weak }),
+            )
+            .fill(if run_enabled { palette.accent } else { palette.widget_bg });
+            if ui.add_enabled(run_enabled, run_btn).clicked() {
+                submit_run = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("参数");
+            let w = (ui.available_width() - 80.0).clamp(160.0, 560.0);
+            let resp = ui.add(
+                TextEdit::singleline(&mut self.launcher_run_args)
+                    .desired_width(w)
+                    .hint_text("可选启动参数（回车直接运行）"),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && run_enabled {
+                submit_run = true;
+            }
+        });
+        if submit_run {
+            let program = self.launcher_run_program.trim().to_string();
+            let args = self.launcher_run_args.clone();
+            let _ = self
+                .command_tx
+                .send(UiCommand::LauncherStartCustom(program, args));
+        }
         ui.add_space(10.0);
 
-        // 预设管理：新增 / 覆盖。
+        // 预设管理：新增 / 修改保存。
         ui.separator();
-        ui.label(RichText::new("常用预设").strong());
+        ui.label(RichText::new("添加 / 修改预设（保存后列在下方）").strong());
         ui.add_space(2.0);
+        let form_w = (ui.available_width() - 140.0).clamp(160.0, 480.0);
         egui::Grid::new("launcher_preset_form")
             .num_columns(2)
             .spacing([10.0, 4.0])
             .show(ui, |ui| {
                 ui.label("名称");
-                ui.add(TextEdit::singleline(&mut self.launcher_name).desired_width(200.0));
+                ui.add(
+                    TextEdit::singleline(&mut self.launcher_name)
+                        .desired_width(form_w.min(240.0))
+                        .hint_text("留空则在选文件后自动填入"),
+                );
                 ui.end_row();
                 ui.label("程序");
-                ui.add(TextEdit::singleline(&mut self.launcher_program).desired_width(400.0));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.launcher_program)
+                            .desired_width(form_w)
+                            .hint_text("点击「浏览…」选择 .exe 程序"),
+                    );
+                    if ui.button("浏览…").clicked() {
+                        if let Some(path) = pick_executable_file() {
+                            if self.launcher_name.trim().is_empty() {
+                                if let Some(stem) = std::path::Path::new(&path)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                {
+                                    self.launcher_name = stem.to_string();
+                                }
+                            }
+                            if self.launcher_args.trim().is_empty() {
+                                if let Some(suggested) = suggest_browser_args(&path, &listen) {
+                                    self.launcher_args = suggested;
+                                }
+                            }
+                            self.launcher_program = path;
+                        }
+                    }
+                });
                 ui.end_row();
                 ui.label("参数");
-                ui.add(TextEdit::singleline(&mut self.launcher_args).desired_width(400.0));
+                ui.add(TextEdit::singleline(&mut self.launcher_args).desired_width(form_w));
                 ui.end_row();
             });
         ui.horizontal(|ui| {
-            let can_save = !self.launcher_name.trim().is_empty()
+            let can_save = self.daemon_online
+                && !self.launcher_name.trim().is_empty()
                 && !self.launcher_program.trim().is_empty();
             if ui
                 .add_enabled(can_save, egui::Button::new("保存预设"))
@@ -601,38 +888,105 @@ impl DesktopApp {
                     .command_tx
                     .send(UiCommand::LauncherSavePreset(name, program, args));
             }
-            if !self.launcher_name.trim().is_empty()
-                && ui.button("删除该预设").clicked()
+            if (!self.launcher_name.trim().is_empty()
+                || !self.launcher_program.trim().is_empty()
+                || !self.launcher_args.trim().is_empty())
+                && ui.button("清空表单").clicked()
             {
-                let name = self.launcher_name.trim().to_string();
-                let _ = self.command_tx.send(UiCommand::LauncherDeletePreset(name));
+                self.launcher_name.clear();
+                self.launcher_program.clear();
+                self.launcher_args.clear();
             }
         });
         ui.add_space(10.0);
 
-        // 预设列表。
+        // 预设列表：直接启动 / 修改 / 打开目录 / 删除。
         if let Some(launcher) = self.launcher.clone() {
             if !launcher.presets.is_empty() {
                 ui.separator();
+                ui.label(RichText::new(format!("已保存的程序 ({})", launcher.presets.len())).strong());
                 egui::Grid::new("launcher_presets")
-                    .num_columns(4)
-                    .spacing([10.0, 4.0])
+                    .num_columns(7)
+                    .spacing([8.0, 4.0])
                     .show(ui, |ui| {
                         for preset in &launcher.presets {
                             ui.label(RichText::new(&preset.name).strong());
-                            ui.label(
-                                RichText::new(format!("{} {}", preset.program, preset.args))
-                                    .color(palette.text_weak),
-                            );
-                            if ui.button("启动").clicked() {
+                            let cmdline = format!("{} {}", preset.program, preset.args);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&cmdline).color(palette.text_weak),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&cmdline);
+                            if ui
+                                .add_enabled(self.daemon_online, egui::Button::new("启动"))
+                                .clicked()
+                            {
                                 let _ = self
                                     .command_tx
                                     .send(UiCommand::LauncherStartPreset(preset.name.clone()));
                             }
-                            if ui.button("填入表单").clicked() {
+                            let exe_name = executable_filename(&preset.program);
+                            let in_process_rules = exe_name.as_ref().is_some_and(|exe| {
+                                self.settings
+                                    .process_rules
+                                    .iter()
+                                    .any(|(p, a)| p.eq_ignore_ascii_case(exe) && a == "proxy")
+                            });
+                            if let Some(exe) = exe_name {
+                                let rule_label = if in_process_rules {
+                                    "✓ 已加进程分流"
+                                } else {
+                                    "加进程分流"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        self.daemon_online,
+                                        egui::Button::new(RichText::new(rule_label).color(
+                                            if in_process_rules {
+                                                palette.ok
+                                            } else {
+                                                palette.text
+                                            },
+                                        )),
+                                    )
+                                    .on_hover_text(format!(
+                                        "切换 rule process:{exe} proxy（配合 TUN 对任意 GUI/游戏生效）"
+                                    ))
+                                    .clicked()
+                                {
+                                    let mut rules = self.settings.process_rules.clone();
+                                    if in_process_rules {
+                                        rules.retain(|(p, _)| !p.eq_ignore_ascii_case(&exe));
+                                    } else {
+                                        rules.retain(|(p, _)| !p.eq_ignore_ascii_case(&exe));
+                                        rules.push((exe, "proxy".to_string()));
+                                    }
+                                    let _ = self.command_tx.send(UiCommand::SetProcessRules(rules));
+                                }
+                            } else {
+                                ui.label("");
+                            }
+                            if ui.button("修改").clicked() {
                                 self.launcher_name = preset.name.clone();
                                 self.launcher_program = preset.program.clone();
                                 self.launcher_args = preset.args.clone();
+                            }
+                            if ui
+                                .button("目录")
+                                .on_hover_text("在资源管理器中定位该程序")
+                                .clicked()
+                            {
+                                open_program_location(&preset.program);
+                            }
+                            if ui
+                                .add_enabled(self.daemon_online, egui::Button::new("删除"))
+                                .clicked()
+                            {
+                                let _ = self
+                                    .command_tx
+                                    .send(UiCommand::LauncherDeletePreset(preset.name.clone()));
                             }
                             ui.end_row();
                         }
@@ -641,25 +995,33 @@ impl DesktopApp {
             // 运行中列表。
             if !launcher.running.is_empty() {
                 ui.separator();
-                ui.label(RichText::new("运行中").strong());
+                ui.label(RichText::new(format!("运行中 ({})", launcher.running.len())).strong());
                 egui::Grid::new("launcher_running")
                     .num_columns(2)
                     .spacing([10.0, 4.0])
                     .show(ui, |ui| {
                         for view in &launcher.running {
-                            ui.label(RichText::new(format!(
-                                "pid={} {} {}",
-                                view.pid, view.program, view.args
-                            )));
-                            if ui.button("停止").clicked() {
+                            let desc = format!("pid={} {} {}", view.pid, view.program, view.args);
+                            ui.add(egui::Label::new(RichText::new(&desc)).truncate())
+                                .on_hover_text(&desc);
+                            if ui
+                                .add_enabled(self.daemon_online, egui::Button::new("停止"))
+                                .clicked()
+                            {
                                 let _ = self.command_tx.send(UiCommand::LauncherStop(view.pid));
                             }
                             ui.end_row();
                         }
                     });
             }
-        } else {
+        } else if self.daemon_online {
             ui.label(RichText::new("等待 daemon 快照…").small().color(palette.text_weak));
+        } else {
+            ui.label(
+                RichText::new("提示：请先在左侧点击「启用代理」，再运行需要代理的程序。")
+                    .small()
+                    .color(palette.text_weak),
+            );
         }
     }
 
@@ -877,9 +1239,9 @@ impl DesktopApp {
         ui.add_space(8.0);
 
         // 连接设置表单（token 不回显，留空表示不修改）。
-        ui.label(RichText::new("节点池连接").strong());
+        ui.label(RichText::new("云端平台接入").strong());
         ui.weak(
-            RichText::new("填写云端 br-relay 的控制面地址与访问令牌（与 agent_token 一致）。")
+            RichText::new("填写云端控制台地址（如 https://pool.example.com）与后台审批通过的设备专属令牌（br_ag_...）。")
                 .small()
                 .color(palette.text_weak),
         );
@@ -888,19 +1250,19 @@ impl DesktopApp {
             .num_columns(2)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
-                ui.label("池地址");
+                ui.label("平台地址");
                 ui.add_sized(
                     [360.0, 20.0],
                     TextEdit::singleline(&mut self.pool_url_input)
-                        .hint_text("如 http://pool.example.com:9090"),
+                        .hint_text("如 https://pool.example.com 或 http://127.0.0.1:18089"),
                 );
                 ui.end_row();
-                ui.label("访问令牌");
+                ui.label("设备令牌");
                 ui.add_sized(
                     [360.0, 20.0],
                     TextEdit::singleline(&mut self.pool_token_input)
                         .password(true)
-                        .hint_text(if pool.enabled { "留空表示不修改" } else { "agent_token" }),
+                        .hint_text(if pool.enabled { "留空表示不修改" } else { "br_ag_...（控制台申请并审批后获得）" }),
                 );
                 ui.end_row();
                 ui.label("展示名称");
@@ -916,6 +1278,7 @@ impl DesktopApp {
             let url = self.pool_url_input.trim().to_string();
             let token = self.pool_token_input.trim().to_string();
             let name = self.pool_name_input.trim().to_string();
+            self.pool_token_input.clear();
             let _ = self
                 .command_tx
                 .send(UiCommand::PoolSetSettings(url, token, name));
@@ -930,6 +1293,339 @@ impl DesktopApp {
             .small()
             .color(palette.text_weak),
         );
+    }
+
+    /// 贡献者连接页：从云端拉取在线贡献者并一键接入为当前代理节点。
+    fn contributors_page(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::palette(self.theme_mode);
+        ui.horizontal(|ui| {
+            ui.heading("贡献者连接");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(selected) = self.status.as_ref().and_then(|s| s.selected.as_deref()) {
+                    if selected.starts_with("贡献者-") {
+                        theme::chip(
+                            ui,
+                            palette,
+                            &format!("当前使用: {selected}"),
+                            palette.ok,
+                            palette.ok_soft,
+                        );
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "从云端节点池（br-relay）拉取当前在线的贡献者节点并一键接入；\
+接入并选中后，系统代理及「程序代理」中启动的应用都会通过该贡献者访问外网。",
+            )
+            .small()
+            .color(palette.text_weak),
+        );
+        ui.add_space(8.0);
+
+        let form_w = (ui.available_width() - 120.0).clamp(180.0, 380.0);
+        egui::Grid::new("contrib_conn_form")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("云端地址");
+                ui.add(
+                    TextEdit::singleline(&mut self.contrib_url_input)
+                        .desired_width(form_w)
+                        .hint_text("留空则沿用节点池 pool_url，如 https://relay.example.com"),
+                );
+                ui.end_row();
+                ui.label("访问令牌");
+                ui.add(
+                    TextEdit::singleline(&mut self.contrib_token_input)
+                        .desired_width(form_w)
+                        .password(true)
+                        .hint_text("可选：br-relay api_token（留空复用 pool_token）"),
+                );
+                ui.end_row();
+            });
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            let can_fetch = self.daemon_online && !self.contributors_loading;
+            let btn_text = if self.contributors_loading {
+                "拉取中…"
+            } else {
+                "从云端拉取贡献者"
+            };
+            let fetch_btn = egui::Button::new(
+                RichText::new(btn_text)
+                    .strong()
+                    .color(if can_fetch { Color32::WHITE } else { palette.text_weak }),
+            )
+            .fill(if can_fetch { palette.accent } else { palette.widget_bg });
+            if ui.add_enabled(can_fetch, fetch_btn).clicked() {
+                self.contributors_loading = true;
+                let _ = self.command_tx.send(UiCommand::FetchContributors(
+                    self.contrib_url_input.trim().to_string(),
+                    self.contrib_token_input.trim().to_string(),
+                ));
+            }
+            if ui.button("前往程序代理").clicked() {
+                self.page = Page::Launcher;
+            }
+        });
+        ui.add_space(8.0);
+        ui.separator();
+
+        if !self.daemon_online {
+            ui.label(
+                RichText::new("提示：请先在左侧点击「启用代理」，再从云端拉取贡献者节点。")
+                    .small()
+                    .color(palette.text_weak),
+            );
+            return;
+        }
+        if self.contributors.is_empty() {
+            ui.label(
+                RichText::new("暂无拉取到的在线贡献者，请点击上方「从云端拉取贡献者」。")
+                    .small()
+                    .color(palette.text_weak),
+            );
+            return;
+        }
+
+        let current_selected = self
+            .status
+            .as_ref()
+            .and_then(|s| s.selected.as_deref())
+            .unwrap_or("")
+            .to_string();
+
+        egui::ScrollArea::both()
+            .max_height(ui.available_height().max(260.0))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("contributors_list")
+                    .num_columns(5)
+                    .striped(true)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        for c in self.contributors.clone() {
+                            ui.label(RichText::new(&c.name).strong());
+                            ui.label(
+                                RichText::new(&c.agent_id)
+                                    .small()
+                                    .monospace()
+                                    .color(palette.text_weak),
+                            );
+                            theme::chip(
+                                ui,
+                                palette,
+                                &c.platform,
+                                palette.text_weak,
+                                palette.chip_bg,
+                            );
+                            let tunnel_label = if c.tunnel_connected {
+                                format!("隧道就绪 · {} 连接", c.active_conns)
+                            } else {
+                                "隧道未连".to_string()
+                            };
+                            theme::chip(
+                                ui,
+                                palette,
+                                &tunnel_label,
+                                if c.tunnel_connected {
+                                    palette.ok
+                                } else {
+                                    palette.text_weak
+                                },
+                                if c.tunnel_connected {
+                                    palette.ok_soft
+                                } else {
+                                    palette.chip_bg
+                                },
+                            );
+
+                            let expected_name = format!("贡献者-{}", c.name);
+                            let is_active = current_selected == expected_name;
+                            let action_label = if is_active { "使用中" } else { "接入并使用" };
+                            if ui
+                                .add_enabled(
+                                    c.tunnel_connected && !is_active,
+                                    egui::Button::new(action_label),
+                                )
+                                .clicked()
+                            {
+                                let _ = self.command_tx.send(UiCommand::ConnectContributor {
+                                    agent_id: c.agent_id,
+                                    name: c.name,
+                                    url: self.contrib_url_input.trim().to_string(),
+                                    token: self.contrib_token_input.trim().to_string(),
+                                });
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    /// 连接监控页：60 秒流量图 + 活跃连接 + 实时日志。
+    fn monitor_page(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::palette(self.theme_mode);
+        ui.heading("连接监控");
+        ui.add_space(6.0);
+
+        if !self.daemon_online {
+            ui.label(
+                RichText::new("核心服务未启用，点击左侧「启用代理」后可查看实时流量、连接与日志。")
+                    .small()
+                    .color(palette.text_weak),
+            );
+            return;
+        }
+
+        // 1. 实时流量曲线（最近 60 个采样点）
+        egui::CollapsingHeader::new(RichText::new("实时流量趋势（最近 60 次采样）").strong())
+            .default_open(true)
+            .show(ui, |ui| {
+                let max_rate = draw_traffic_sparkline(ui, palette, &self.traffic_samples, 90.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("● 上传").small().color(palette.accent));
+                    ui.label(RichText::new("● 下载").small().color(palette.ok));
+                    ui.weak(
+                        RichText::new(format!("峰值刻度: {}/s", fmt_bytes(max_rate as u64)))
+                            .small()
+                            .color(palette.text_weak),
+                    );
+                });
+            });
+        ui.add_space(6.0);
+
+        // 2. 活跃连接列表
+        egui::CollapsingHeader::new(
+            RichText::new(format!("活跃连接 ({})", self.connections.len())).strong(),
+        )
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("筛选");
+                ui.add(
+                    TextEdit::singleline(&mut self.conn_filter)
+                        .desired_width(240.0)
+                        .hint_text("目标 / 进程 / 路由"),
+                );
+            });
+            let needle = self.conn_filter.trim().to_ascii_lowercase();
+            let filtered: Vec<&ConnectionSnapshot> = self
+                .connections
+                .iter()
+                .filter(|c| {
+                    needle.is_empty()
+                        || c.target.to_ascii_lowercase().contains(&needle)
+                        || c.route.to_ascii_lowercase().contains(&needle)
+                        || c.process
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                })
+                .collect();
+            egui::ScrollArea::both()
+                .id_salt("monitor_conns")
+                .max_height(180.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        ui.weak(RichText::new("当前无匹配活跃连接").small().color(palette.text_weak));
+                    } else {
+                        egui::Grid::new("monitor_conns_grid")
+                            .num_columns(6)
+                            .striped(true)
+                            .spacing([12.0, 4.0])
+                            .show(ui, |ui| {
+                                for c in filtered {
+                                    ui.label(
+                                        RichText::new(format!("#{}", c.id))
+                                            .small()
+                                            .color(palette.text_weak),
+                                    );
+                                    ui.add(egui::Label::new(RichText::new(&c.target)).truncate())
+                                        .on_hover_text(&c.target);
+                                    theme::chip(
+                                        ui,
+                                        palette,
+                                        &c.action,
+                                        palette.accent,
+                                        palette.chip_bg,
+                                    );
+                                    ui.label(RichText::new(&c.route).small());
+                                    ui.label(
+                                        RichText::new(c.process.as_deref().unwrap_or("-"))
+                                            .small()
+                                            .color(palette.text_weak),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "↑{} ↓{}",
+                                            fmt_bytes(c.up),
+                                            fmt_bytes(c.down)
+                                        ))
+                                        .small()
+                                        .monospace(),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
+        });
+        ui.add_space(6.0);
+
+        // 3. 实时日志查看
+        egui::CollapsingHeader::new(RichText::new(format!("实时日志 ({})", self.logs.len())).strong())
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for lvl in ["ALL", "ERROR", "WARN", "INFO", "DEBUG"] {
+                        let active = self.log_level == lvl;
+                        if ui.selectable_label(active, lvl).clicked() {
+                            self.log_level = lvl.to_string();
+                        }
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut self.log_filter)
+                            .desired_width(200.0)
+                            .hint_text("搜索日志…"),
+                    );
+                });
+                let needle = self.log_filter.trim().to_ascii_lowercase();
+                egui::ScrollArea::vertical()
+                    .id_salt("monitor_logs")
+                    .max_height(220.0)
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for rec in self.logs.iter().filter(|r| {
+                            (self.log_level == "ALL" || r.level == self.log_level)
+                                && (needle.is_empty()
+                                    || r.message.to_ascii_lowercase().contains(&needle)
+                                    || r.target.to_ascii_lowercase().contains(&needle))
+                        }) {
+                            let color = match rec.level.as_str() {
+                                "ERROR" => palette.bad,
+                                "WARN" => palette.warn,
+                                _ => palette.text,
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} [{}] {}: {}",
+                                    rec.time, rec.level, rec.target, rec.message
+                                ))
+                                .small()
+                                .monospace()
+                                .color(color),
+                            );
+                        }
+                    });
+            });
     }
 
     /// 例外规则页：不走代理的目标列表（独立设置页）。
@@ -1271,6 +1967,7 @@ impl DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        crate::tray::register_ctx(ctx);
         self.drain_events(ctx);
         self.handle_tray(ctx);
         self.intercept_close(ctx);
@@ -1315,25 +2012,75 @@ impl eframe::App for DesktopApp {
             }
             match self.page {
                 Page::Nodes => {
-                    self.nodes_topbar(ui);
-                    self.filter_box(ui);
-                    ui.add_space(4.0);
-                    self.node_table(ui);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.nodes_topbar(ui);
+                            ui.add_space(4.0);
+                            let subscriptions = self.subscriptions.clone();
+                            self.config_view.subscriptions_block(
+                                ui,
+                                &self.command_tx,
+                                palette,
+                                &subscriptions,
+                            );
+                            ui.add_space(6.0);
+                            self.filter_box(ui);
+                            ui.add_space(4.0);
+                            self.node_table(ui);
+                            ui.add_space(10.0);
+                            ui.separator();
+                            let nodes = self
+                                .nodes
+                                .as_ref()
+                                .map(|snapshot| snapshot.nodes.clone())
+                                .unwrap_or_default();
+                            self.config_view.details_view(ui, palette, &nodes);
+                        });
                 }
-                Page::Proxy => self.proxy_page(ui),
-                Page::Pool => self.pool_page(ui),
-                Page::Bypass => self.bypass_page(ui),
-                Page::Launcher => self.launcher_page(ui),
-                Page::Settings => self.settings.view(ui, &self.command_tx, palette),
-                Page::Config => {
-                    let nodes = self
-                        .nodes
-                        .as_ref()
-                        .map(|snapshot| snapshot.nodes.clone())
-                        .unwrap_or_default();
-                    let subscriptions = self.subscriptions.clone();
-                    self.config_view
-                        .view(ui, &self.command_tx, palette, &subscriptions, &nodes);
+                Page::Proxy => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.proxy_page(ui);
+                            ui.add_space(12.0);
+                            ui.separator();
+                            self.bypass_page(ui);
+                        });
+                }
+                Page::Launcher => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.launcher_page(ui);
+                            ui.add_space(10.0);
+                            self.settings
+                                .process_rules_section(ui, &self.command_tx, palette);
+                        });
+                }
+                Page::Pool => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.contributors_page(ui);
+                            ui.add_space(12.0);
+                            ui.separator();
+                            self.pool_page(ui);
+                        });
+                }
+                Page::Monitor => self.monitor_page(ui),
+                Page::Settings => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.settings.view(
+                                ui,
+                                &self.command_tx,
+                                palette,
+                                self.daemon_online,
+                                self.autostart_enabled,
+                            );
+                        });
                 }
             }
         });
@@ -1422,6 +2169,205 @@ fn fmt_uptime(secs: u64) -> String {
     } else {
         format!("{seconds}s")
     }
+}
+
+/// 弹出原生文件选择框挑选可执行程序。
+#[cfg(windows)]
+fn pick_executable_file() -> Option<String> {
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: usize,
+        h_instance: usize,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_custom_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: usize,
+        lp_template_name: *const u16,
+        pv_reserved: *mut core::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    let mut buffer = vec![0u16; 4096];
+    let filter: Vec<u16> = "可执行程序 (*.exe;*.bat;*.cmd)\0*.exe;*.bat;*.cmd\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "选择要代理启动的程序\0".encode_utf16().collect();
+
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: 0,
+        h_instance: 0,
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_custom_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buffer.as_mut_ptr(),
+        n_max_file: buffer.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let path = String::from_utf16_lossy(&buffer[..end]).trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn pick_executable_file() -> Option<String> {
+    None
+}
+
+/// 在系统文件管理器中定位该程序或所在目录。
+fn open_program_location(program: &str) {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let path = std::path::Path::new(trimmed);
+        if path.exists() {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        } else {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "where", trimmed])
+                .spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = trimmed;
+    }
+}
+
+fn executable_filename(program: &str) -> Option<String> {
+    let name = std::path::Path::new(program.trim())
+        .file_name()
+        .and_then(|s| s.to_str())?
+        .trim()
+        .to_ascii_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    if name.ends_with(".exe") {
+        Some(name)
+    } else {
+        Some(format!("{name}.exe"))
+    }
+}
+
+fn suggest_browser_args(program: &str, listen: &str) -> Option<String> {
+    let exe = executable_filename(program)?;
+    if matches!(
+        exe.as_str(),
+        "chrome.exe" | "msedge.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe"
+    ) {
+        Some(format!(
+            "--proxy-server=http://{listen} --user-data-dir=%TEMP%\\br-browser"
+        ))
+    } else {
+        None
+    }
+}
+
+fn draw_traffic_sparkline(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    samples: &[(u64, u64)],
+    height: f32,
+) -> f32 {
+    let desired = egui::vec2(ui.available_width(), height);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, egui::Rounding::same(6.0), palette.chip_bg);
+    painter.rect_stroke(
+        rect,
+        egui::Rounding::same(6.0),
+        egui::Stroke::new(1.0_f32, palette.text_weak.gamma_multiply(0.3)),
+    );
+    let max_rate = samples
+        .iter()
+        .flat_map(|(u, d)| [*u, *d])
+        .max()
+        .unwrap_or(1024)
+        .max(1024) as f32;
+    let n = samples.len();
+    if n >= 2 {
+        let pad = 5.0;
+        let w = (rect.width() - pad * 2.0).max(1.0);
+        let h = (rect.height() - pad * 2.0).max(1.0);
+        let mut up_pts = Vec::with_capacity(n);
+        let mut down_pts = Vec::with_capacity(n);
+        for (i, (up, down)) in samples.iter().enumerate() {
+            let x = rect.left() + pad + w * (i as f32 / (n - 1) as f32);
+            let uy = rect.bottom() - pad - h * (*up as f32 / max_rate);
+            let dy = rect.bottom() - pad - h * (*down as f32 / max_rate);
+            up_pts.push(egui::pos2(x, uy));
+            down_pts.push(egui::pos2(x, dy));
+        }
+        painter.add(egui::Shape::line(
+            down_pts,
+            egui::Stroke::new(1.8_f32, palette.ok),
+        ));
+        painter.add(egui::Shape::line(
+            up_pts,
+            egui::Stroke::new(1.8_f32, palette.accent),
+        ));
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "等待采样…",
+            egui::TextStyle::Small.resolve(ui.style()),
+            palette.text_weak,
+        );
+    }
+    max_rate
 }
 
 #[cfg(test)]

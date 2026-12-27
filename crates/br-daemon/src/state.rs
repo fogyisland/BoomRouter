@@ -201,6 +201,11 @@ impl AppState {
         entries
     }
 
+    /// 当前活跃连接数（避免克隆与排序整张连接表）。
+    pub fn active_connection_count(&self) -> usize {
+        self.connections_lock().len()
+    }
+
     pub fn runtime(&self) -> Arc<Runtime> {
         match self.runtime.read() {
             Ok(guard) => guard.clone(),
@@ -611,6 +616,11 @@ impl AppState {
     ///
     /// 网络拉取失败时回退到数据库里的最后一次成功缓存，并在返回值里标明 `from_cache`。
     pub async fn update_subscription(&self) -> Result<SubUpdateInfo> {
+        self.update_subscription_with_proxy(false).await
+    }
+
+    /// 拉取全部订阅并替换节点；`use_proxy = true` 时通过本地 `listen` SOCKS5 代理拉取。
+    pub async fn update_subscription_with_proxy(&self, use_proxy: bool) -> Result<SubUpdateInfo> {
         let runtime = self.runtime();
         let urls: Vec<String> = {
             let config = &runtime.config;
@@ -630,7 +640,7 @@ impl AppState {
         let mut sources: HashMap<String, Vec<String>> = HashMap::new();
         let mut from_cache = false;
         for url in urls {
-            let body = match self.fetch_subscription_body(&url).await {
+            let body = match self.fetch_subscription_body(&url, use_proxy).await {
                 Ok(body) => body,
                 Err(error) => {
                     br_core::warn!("subscription fetch failed for {url}: {error}");
@@ -682,9 +692,106 @@ impl AppState {
         })
     }
 
-    /// 拉取订阅内容（成功时写入本地缓存）。
-    async fn fetch_subscription_body(&self, url: &str) -> Result<String> {
-        let response = http_client::get(url, Duration::from_secs(20)).await?;
+    /// 仅更新单个订阅来源，保留其他来源及手动节点，按来源映射增量替换。
+    pub async fn update_single_subscription(&self, target_url: &str) -> Result<SubUpdateInfo> {
+        self.update_single_subscription_with_proxy(target_url, false)
+            .await
+    }
+
+    /// 仅更新单个订阅来源；`use_proxy = true` 时通过本地 `listen` SOCKS5 代理拉取。
+    pub async fn update_single_subscription_with_proxy(
+        &self,
+        target_url: &str,
+        use_proxy: bool,
+    ) -> Result<SubUpdateInfo> {
+        let target_url = target_url.trim().to_string();
+        if target_url.is_empty() {
+            return Err(Error::config("subscription url must not be empty"));
+        }
+        let (existing_nodes, mut sources, known) = {
+            let runtime = self.runtime();
+            let known = runtime.config.subscriptions.iter().any(|u| u == &target_url)
+                || runtime.config.subscription.as_deref() == Some(target_url.as_str());
+            (
+                runtime.config.nodes.clone(),
+                self.subscription_sources_snapshot()
+                    .into_iter()
+                    .collect::<HashMap<String, Vec<String>>>(),
+                known,
+            )
+        };
+        if !known {
+            return Err(Error::not_found(format!(
+                "subscription {target_url:?} is not configured"
+            )));
+        }
+        let mut from_cache = false;
+        let body = match self.fetch_subscription_body(&target_url, use_proxy).await {
+            Ok(body) => body,
+            Err(error) => {
+                br_core::warn!("subscription fetch failed for {target_url}: {error}");
+                match self.cached_subscription_body(&target_url) {
+                    Some(cached) => {
+                        from_cache = true;
+                        cached
+                    }
+                    None => return Err(error),
+                }
+            }
+        };
+        let parsed = br_core::config::parse_subscription_detailed(&body)?;
+        for item in &parsed.skipped {
+            br_core::warn!(
+                "subscription {} skipped {} ({}): {}",
+                target_url,
+                if item.name.is_empty() { "<unnamed>" } else { item.name.as_str() },
+                item.proxy_type,
+                item.reason
+            );
+        }
+        let old_names: std::collections::HashSet<String> = sources
+            .remove(&target_url)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut merged: Vec<br_core::node::NodeConfig> = existing_nodes
+            .into_iter()
+            .filter(|node| !old_names.contains(&node.name))
+            .collect();
+        let mut new_names = Vec::new();
+        for mut node in parsed.nodes {
+            let base = node.name.clone();
+            let mut name = base.clone();
+            let mut index = 1usize;
+            while merged.iter().any(|item| item.name == name) {
+                name = format!("{base} #{index}");
+                index += 1;
+            }
+            node.name = name.clone();
+            new_names.push(name);
+            merged.push(node);
+        }
+        if merged.is_empty() {
+            return Err(Error::config("no subscription produced any usable node"));
+        }
+        sources.insert(target_url, new_names);
+        let info = self.apply_nodes(merged, sources)?;
+        Ok(SubUpdateInfo {
+            nodes: info.nodes,
+            selected: info.selected,
+            generation: info.generation,
+            from_cache,
+        })
+    }
+
+    /// 拉取订阅内容（成功时写入本地缓存）；`use_proxy = true` 时经由本地 `listen` 代理请求。
+    async fn fetch_subscription_body(&self, url: &str, use_proxy: bool) -> Result<String> {
+        let response = if use_proxy {
+            let proxy_addr = self.runtime().config.listen.clone();
+            http_client::get_via_socks5(url, &proxy_addr, Duration::from_secs(30)).await?
+        } else {
+            http_client::get(url, Duration::from_secs(30)).await?
+        };
         if response.status != 200 {
             return Err(Error::protocol(format!(
                 "subscription fetch returned HTTP {}",

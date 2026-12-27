@@ -139,6 +139,15 @@ pub async fn get(url: &str, timeout: Duration) -> Result<HttpResponse> {
     get_with_limit(url, timeout, DEFAULT_MAX_BODY, 5).await
 }
 
+/// 通过本地 SOCKS5 代理执行 GET 请求。
+pub async fn get_via_socks5(
+    url: &str,
+    proxy_addr: &str,
+    timeout: Duration,
+) -> Result<HttpResponse> {
+    get_with_limit_via(url, Some(proxy_addr), timeout, DEFAULT_MAX_BODY, 5).await
+}
+
 /// 对 `url` 发起 POST 请求（无请求体，不跟随重定向）。
 pub async fn post(url: &str, timeout: Duration) -> Result<HttpResponse> {
     let parsed = Url::parse(url)?;
@@ -149,7 +158,7 @@ pub async fn post(url: &str, timeout: Duration) -> Result<HttpResponse> {
         body: &[],
         max_body: DEFAULT_MAX_BODY,
     };
-    tokio::time::timeout_at(deadline, send_once(&parsed, &options))
+    tokio::time::timeout_at(deadline, send_once(&parsed, &options, None))
         .await
         .map_err(|_| Error::Timeout)?
 }
@@ -161,7 +170,7 @@ pub async fn post(url: &str, timeout: Duration) -> Result<HttpResponse> {
 pub async fn request(url: &str, options: RequestOptions<'_>, timeout: Duration) -> Result<HttpResponse> {
     let parsed = Url::parse(url)?;
     let deadline = tokio::time::Instant::now() + timeout;
-    tokio::time::timeout_at(deadline, send_once(&parsed, &options))
+    tokio::time::timeout_at(deadline, send_once(&parsed, &options, None))
         .await
         .map_err(|_| Error::Timeout)?
 }
@@ -169,6 +178,16 @@ pub async fn request(url: &str, options: RequestOptions<'_>, timeout: Duration) 
 /// 带响应体上限与重定向次数限制的 GET。
 pub async fn get_with_limit(
     url: &str,
+    timeout: Duration,
+    max_body: usize,
+    max_redirects: usize,
+) -> Result<HttpResponse> {
+    get_with_limit_via(url, None, timeout, max_body, max_redirects).await
+}
+
+async fn get_with_limit_via(
+    url: &str,
+    proxy_addr: Option<&str>,
     timeout: Duration,
     max_body: usize,
     max_redirects: usize,
@@ -184,7 +203,7 @@ pub async fn get_with_limit(
             body: &[],
             max_body,
         };
-        let response = tokio::time::timeout_at(deadline, send_once(&parsed, &options))
+        let response = tokio::time::timeout_at(deadline, send_once(&parsed, &options, proxy_addr))
             .await
             .map_err(|_| Error::Timeout)??;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
@@ -223,17 +242,127 @@ fn resolve_location(base: &Url, location: &str) -> Result<String> {
     Ok(format!("{}{}/{}", base.origin(), directory, location))
 }
 
-async fn send_once(url: &Url, options: &RequestOptions<'_>) -> Result<HttpResponse> {
+async fn connect_via_socks5(proxy_addr: &str, host: &str, port: u16) -> Result<TcpStream> {
+    let mut tcp = TcpStream::connect(proxy_addr)
+        .await
+        .map_err(|e| Error::Io(e).context(&format!("SOCKS5 proxy connect {proxy_addr}")))?;
+    tcp.write_all(&[0x05, 0x01, 0x00])
+        .await
+        .map_err(|e| Error::Io(e).context("SOCKS5 greeting write"))?;
+    let mut method_resp = [0u8; 2];
+    tcp.read_exact(&mut method_resp)
+        .await
+        .map_err(|e| Error::Io(e).context("SOCKS5 greeting read"))?;
+    if method_resp[0] != 0x05 || method_resp[1] != 0x00 {
+        return Err(Error::protocol("SOCKS5 proxy rejected no-auth greeting"));
+    }
+    let host_bytes = host.as_bytes();
+    if host_bytes.len() > 255 {
+        return Err(Error::config("SOCKS5 target host too long"));
+    }
+    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&port.to_be_bytes());
+    tcp.write_all(&req)
+        .await
+        .map_err(|e| Error::Io(e).context("SOCKS5 connect write"))?;
+    let mut head = [0u8; 4];
+    tcp.read_exact(&mut head)
+        .await
+        .map_err(|e| Error::Io(e).context("SOCKS5 connect reply"))?;
+    if head[0] != 0x05 || head[1] != 0x00 {
+        return Err(Error::protocol(format!(
+            "SOCKS5 proxy CONNECT failed with code {}",
+            head[1]
+        )));
+    }
+    let skip = match head[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut len = [0u8; 1];
+            tcp.read_exact(&mut len)
+                .await
+                .map_err(|e| Error::Io(e).context("SOCKS5 domain len"))?;
+            len[0] as usize + 2
+        }
+        other => {
+            return Err(Error::protocol(format!(
+                "SOCKS5 unexpected atyp {other:#x}"
+            )))
+        }
+    };
+    let mut discard = vec![0u8; skip];
+    tcp.read_exact(&mut discard)
+        .await
+        .map_err(|e| Error::Io(e).context("SOCKS5 bound addr"))?;
+    Ok(tcp)
+}
+
+async fn connect_direct_tcp(host: &str, port: u16) -> Result<TcpStream> {
+    let address = format!("{host}:{port}");
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| Error::Io(e).context(&format!("HTTP resolve {address}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(Error::protocol(format!("HTTP resolve {address}: no addresses")));
+    }
+    // 分离 IPv4 / IPv6 并交替尝试（每地址单次超时 4s），避免坏 IPv6 地址把整个 20s 超时耗尽。
+    let mut v4 = addrs.iter().copied().filter(|a| a.is_ipv4());
+    let mut v6 = addrs.iter().copied().filter(|a| a.is_ipv6());
+    let mut ordered = Vec::with_capacity(addrs.len());
+    loop {
+        match (v4.next(), v6.next()) {
+            (Some(a), Some(b)) => {
+                ordered.push(a);
+                ordered.push(b);
+            }
+            (Some(a), None) => ordered.push(a),
+            (None, Some(b)) => ordered.push(b),
+            (None, None) => break,
+        }
+    }
+    let per_addr = if ordered.len() > 1 {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_secs(15)
+    };
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in ordered {
+        match tokio::time::timeout(per_addr, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => last_err = Some(err),
+            Err(_) => {
+                last_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("connect {addr} timed out"),
+                ));
+            }
+        }
+    }
+    Err(Error::Io(
+        last_err.unwrap_or_else(|| std::io::Error::other("no reachable address")),
+    )
+    .context(&format!("HTTP connect {address}")))
+}
+
+async fn send_once(
+    url: &Url,
+    options: &RequestOptions<'_>,
+    proxy_addr: Option<&str>,
+) -> Result<HttpResponse> {
     let max_body = options.max_body;
     for (name, value) in options.headers {
         if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
             return Err(Error::protocol("invalid HTTP request header"));
         }
     }
-    let address = format!("{}:{}", url.host, url.port);
-    let tcp = TcpStream::connect(&address)
-        .await
-        .map_err(|e| Error::Io(e).context(&format!("HTTP connect {address}")))?;
+    let tcp = match proxy_addr {
+        Some(proxy) => connect_via_socks5(proxy, &url.host, url.port).await?,
+        None => connect_direct_tcp(&url.host, url.port).await?,
+    };
     let mut stream: Box<dyn AsyncStream> = match url.scheme.as_str() {
         "http" => Box::new(tcp),
         "https" => {

@@ -130,6 +130,7 @@ fn register_ok(interval_secs: u64) -> RegisterResponse {
         relay: Some(RelayEndpoint {
             url: "wss://relay.example/pool".to_string(),
             token: "relay-token".to_string(),
+            tls_sha256: "ab".repeat(32),
         }),
         policy: PoolPolicy {
             max_bandwidth_kbps: 2000,

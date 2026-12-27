@@ -156,11 +156,23 @@ impl PoolSupervisor {
         agent.shutdown(now).await
     }
 
-    /// 中继接入点与会话令牌（agent 侧建立反向隧道时使用）。
-    pub fn relay_endpoint(&self) -> Option<(String, String)> {
+    /// 中继接入点、会话令牌与数据面 TLS 指纹（agent 侧建立反向隧道时使用）。
+    pub fn relay_endpoint(&self) -> Option<(String, String, String)> {
         self.agent
             .as_ref()
             .and_then(|agent| agent.relay_endpoint())
+    }
+
+    /// 服务端策略句柄：心跳循环刷新，反向隧道任务实时读取。
+    ///
+    /// agent 尚未创建时返回独立的空策略句柄（等价于全部不限）。
+    pub fn policy_handle(&self) -> br_core::pool::relay_agent::SharedPolicy {
+        self.agent
+            .as_ref()
+            .map(|agent| agent.policy_handle())
+            .unwrap_or_else(|| {
+                Arc::new(std::sync::Mutex::new(br_core::pool::api::PoolPolicy::default()))
+            })
     }
 
     /// 生成当前状态快照。
@@ -345,6 +357,7 @@ fn test_config() -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use br_core::pool::api::{
         DeregisterRequest, HeartbeatRequest, HeartbeatResponse, PoolApiError, RegisterRequest,
         RegisterResponse,
@@ -536,5 +549,72 @@ mod tests {
             reason: "wifi unavailable".to_string(),
         };
         assert!(describe_event(&event).contains("wifi unavailable"));
+    }
+
+    #[tokio::test]
+    async fn policy_handle_reflects_latest_server_policy() {
+        use br_core::pool::api::{HeartbeatResponse, PoolPolicy, PoolAction};
+
+        let backend = Arc::new(MockBackend::new());
+        backend.register.lock().unwrap().push_back(Ok(RegisterResponse {
+            agent_id: "agent-x".to_string(),
+            session_token: "sess".to_string(),
+            heartbeat_interval_secs: 30,
+            expires_at: 0,
+            relay: None,
+            policy: PoolPolicy {
+                max_bandwidth_kbps: 10240,
+                max_conns: 32,
+                daily_quota_mb: 1024,
+                blocked_ports: vec![25, 445],
+            },
+        }));
+        let mut supervisor = PoolSupervisor::with_backend(backend.clone());
+        let mut config = test_config();
+        config.pool_enabled = true;
+        config.pool_agent_id = Some("agent-x".to_string());
+        config.pool_url = Some("https://pool.example.com".to_string());
+        config.pool_token = Some("dev-token".to_string());
+
+        let now = Instant::now();
+        supervisor
+            .tick(&config, WifiState::Connected, &AgentStats::default(), now)
+            .await;
+        let handle = supervisor.policy_handle();
+        {
+            let guard = handle.lock().unwrap();
+            assert_eq!(guard.max_bandwidth_kbps, 10240);
+            assert_eq!(guard.max_conns, 32);
+            assert_eq!(guard.daily_quota_mb, 1024);
+            assert_eq!(guard.blocked_ports, vec![25, 445]);
+        }
+
+        // 心跳带回新策略（收紧配额）→ 共享句柄实时更新。
+        backend.heartbeat.lock().unwrap().push_back(Ok(HeartbeatResponse {
+            action: PoolAction::Keep,
+            heartbeat_interval_secs: Some(30),
+            expires_at: None,
+            relay: None,
+            policy: Some(PoolPolicy {
+                max_bandwidth_kbps: 1024,
+                max_conns: 8,
+                daily_quota_mb: 512,
+                blocked_ports: vec![25],
+            }),
+        }));
+        // 前进一个心跳周期，确保状态机真正发出心跳而不是空转。
+        supervisor
+            .tick(
+                &config,
+                WifiState::Connected,
+                &AgentStats::default(),
+                now + Duration::from_secs(60),
+            )
+            .await;
+        let guard = handle.lock().unwrap();
+        assert_eq!(guard.max_bandwidth_kbps, 1024);
+        assert_eq!(guard.max_conns, 8);
+        assert_eq!(guard.daily_quota_mb, 512);
+        assert_eq!(guard.blocked_ports, vec![25]);
     }
 }

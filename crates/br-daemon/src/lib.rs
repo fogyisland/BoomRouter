@@ -271,6 +271,7 @@ async fn start_tun(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> 
         return None;
     }
     let adapter = runtime.config.tun_adapter.clone();
+    let ipv6 = runtime.config.ipv6;
     drop(runtime);
 
     let device = match tun::device::open_tun(&adapter) {
@@ -284,11 +285,11 @@ async fn start_tun(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> 
 
     // 配置适配器：地址、默认路由，以及绕过代理服务器的主机路由。
     let bypass = tun::upstream_addresses(&state).await;
-    let guard = match tun::network::apply(
-        &adapter,
-        &tun::network::NetworkConfig::default(),
-        &bypass,
-    ) {
+    let network_config = tun::network::NetworkConfig {
+        ipv6,
+        ..tun::network::NetworkConfig::default()
+    };
+    let guard = match tun::network::apply(&adapter, &network_config, &bypass) {
         Ok(guard) => Some(Arc::new(tokio::sync::Mutex::new(guard))),
         Err(error) => {
             br_core::warn!("failed to configure the tun interface: {error}");

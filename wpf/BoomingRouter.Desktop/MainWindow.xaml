@@ -35,7 +35,7 @@
                             </StackPanel>
                             <TextBlock x:Name="DetailText" Style="{StaticResource MutedText}"
                                        Margin="0,8,0,14"
-                                       Text="点击「启动代理」开始运行" />
+                                       Text="默认未启用代理，点击「启用代理」开始运行" />
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -44,7 +44,7 @@
                                 </Grid.ColumnDefinitions>
                                 <Button x:Name="StartStopButton" Grid.Column="0"
                                         Style="{StaticResource PrimaryButton}"
-                                        Content="启动代理" Click="OnStartStopClick" />
+                                        Content="启用代理" Click="OnStartStopClick" />
                                 <Button x:Name="RestartButton" Grid.Column="2"
                                         Style="{StaticResource SecondaryButton}"
                                         Content="重启" Click="OnRestartClick" IsEnabled="False" />
@@ -167,9 +167,9 @@
                                    HorizontalAlignment="Center" />
                         <TextBlock Style="{StaticResource MutedText}" Margin="0,10,0,18"
                                    TextAlignment="Center"
-                                   Text="启动代理后，这里会加载内嵌 Web 面板（节点、规则、日志、连接与历史曲线）。" />
+                                   Text="启用代理后，这里会加载内嵌 Web 面板（节点、规则、日志、连接与历史曲线）。" />
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                            <Button Style="{StaticResource PrimaryButton}" Content="启动代理"
+                            <Button Style="{StaticResource PrimaryButton}" Content="启用代理"
                                     Click="OnStartStopClick" />
                             <Button Style="{StaticResource SecondaryButton}" Content="在浏览器中打开"
                                     Margin="10,0,0,0" Click="OnOpenBrowserClick" />

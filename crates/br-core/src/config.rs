@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! listen 127.0.0.1:10808
-//! api 127.0.0.1:9090
+//! api 127.0.0.1:49090
 //! selected 香港-01
 //! subscription https://example.com/sub
 //! default proxy
@@ -177,6 +177,10 @@ pub struct Config {
     pub tun: bool,
     /// TUN 适配器名称
     pub tun_adapter: String,
+    /// DNS 上游服务器列表（TUN 劫持与本地解析使用；为空用内置默认）
+    pub dns_servers: Vec<String>,
+    /// 是否启用 IPv6 双栈（TUN 网卡 IPv6 地址与 ::/0 路由；默认关闭）
+    pub ipv6: bool,
     /// 是否允许作为跳板节点注册到云端节点池（默认关闭）
     pub pool_enabled: bool,
     /// 节点池 API 根地址（如 `https://pool.example.com`）
@@ -193,7 +197,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:10808".to_string(),
-            api: "127.0.0.1:9090".to_string(),
+            api: "127.0.0.1:49090".to_string(),
             selected: None,
             subscription: None,
             subscriptions: Vec::new(),
@@ -213,6 +217,8 @@ impl Default for Config {
             tray: false,
             tun: false,
             tun_adapter: "BoomingRouter".to_string(),
+            dns_servers: Vec::new(),
+            ipv6: false,
             pool_enabled: false,
             pool_url: None,
             pool_token: None,
@@ -358,6 +364,33 @@ impl Config {
                         config.tun = true;
                         config.tun_adapter = text.to_string();
                     }
+                }
+                "dns" => {
+                    let entry = value.trim().trim_end_matches('.').to_string();
+                    if entry.is_empty() {
+                        return Err(Error::config(format!(
+                            "line {line_number}: dns server must not be empty"
+                        )));
+                    }
+                    if entry.parse::<std::net::IpAddr>().is_err() {
+                        return Err(Error::config(format!(
+                            "line {line_number}: dns server {entry:?} must be an IP address"
+                        )));
+                    }
+                    if !config.dns_servers.contains(&entry) {
+                        config.dns_servers.push(entry);
+                    }
+                }
+                "ipv6" => {
+                    config.ipv6 = match value.trim().to_ascii_lowercase().as_str() {
+                        "1" | "on" | "true" | "yes" => true,
+                        "0" | "off" | "false" | "no" => false,
+                        other => {
+                            return Err(Error::config(format!(
+                                "line {line_number}: invalid ipv6 switch {other:?} (expected on|off)"
+                            )))
+                        }
+                    };
                 }
                 "node" => {
                     let node = NodeConfig::parse_uri(value).map_err(wrap)?;
@@ -513,6 +546,12 @@ impl Config {
             } else {
                 out.push_str(&format!("tun {}\n", self.tun_adapter));
             }
+        }
+        if self.ipv6 {
+            out.push_str("ipv6 on\n");
+        }
+        for server in &self.dns_servers {
+            out.push_str(&format!("dns {server}\n"));
         }
         if self.pool_enabled {
             out.push_str("pool on\n");
@@ -824,6 +863,55 @@ fn clash_entry_to_node(entry: &[(String, String)]) -> Result<NodeConfig> {
                     .ok_or_else(|| Error::config("ss proxy has no password"))?,
             }
         }
+        "hysteria2" => {
+            let password = non_empty_field(entry, "password")
+                .ok_or_else(|| Error::config("hysteria2 proxy has no password"))?;
+            let allow_insecure = get_field(entry, "skip-cert-verify")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            ProtocolAuth::Hysteria2(crate::node::QuicConfig {
+                auth: password,
+                obfs: non_empty_field(entry, "obfs"),
+                obfs_password: non_empty_field(entry, "obfs-password"),
+                up_mbps: non_empty_field(entry, "up").and_then(|v| v.trim_end_matches(" Mbps").trim().parse().ok()),
+                down_mbps: non_empty_field(entry, "down").and_then(|v| v.trim_end_matches(" Mbps").trim().parse().ok()),
+                congestion_control: None,
+                alpn: Vec::new(),
+                sni: non_empty_field(entry, "sni").or_else(|| non_empty_field(entry, "servername")),
+                allow_insecure,
+                ports: non_empty_field(entry, "ports"),
+            })
+        }
+        "tuic" => {
+            let uuid = non_empty_field(entry, "uuid")
+                .ok_or_else(|| Error::config("tuic proxy has no uuid"))?;
+            let password = non_empty_field(entry, "password")
+                .ok_or_else(|| Error::config("tuic proxy has no password"))?;
+            let allow_insecure = get_field(entry, "skip-cert-verify")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let alpn = non_empty_field(entry, "alpn")
+                .map(|v| {
+                    v.trim_matches(|c| c == '[' || c == ']')
+                        .split(',')
+                        .map(|s| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["h3".to_string()]);
+            ProtocolAuth::Tuic(crate::node::QuicConfig {
+                auth: format!("{uuid}:{password}"),
+                obfs: None,
+                obfs_password: None,
+                up_mbps: None,
+                down_mbps: None,
+                congestion_control: non_empty_field(entry, "congestion-controller"),
+                alpn,
+                sni: non_empty_field(entry, "sni").or_else(|| non_empty_field(entry, "servername")),
+                allow_insecure,
+                ports: None,
+            })
+        }
         other => {
             return Err(Error::unsupported(format!(
                 "clash proxy type {other:?} is not supported"
@@ -836,6 +924,8 @@ fn clash_entry_to_node(entry: &[(String, String)]) -> Result<NodeConfig> {
         ProtocolAuth::Trojan { .. } => ProtocolKind::Trojan,
         ProtocolAuth::AnyTls { .. } => ProtocolKind::AnyTls,
         ProtocolAuth::Shadowsocks { .. } => ProtocolKind::Shadowsocks,
+        ProtocolAuth::Hysteria2(_) => ProtocolKind::Hysteria2,
+        ProtocolAuth::Tuic(_) => ProtocolKind::Tuic,
         _ => return Err(Error::internal("clash proxy auth has no protocol kind")),
     };
     Ok(NodeConfig {
@@ -1289,6 +1379,40 @@ mod tests {
     }
 
     #[test]
+    fn parses_dns_and_ipv6_directives() {
+        let parsed = Config::parse("dns 223.5.5.5\ndns 2606:4700::1111\nipv6 on\n").unwrap();
+        assert_eq!(
+            parsed.dns_servers,
+            vec![
+                "223.5.5.5".to_string(),
+                "2606:4700::1111".to_string()
+            ]
+        );
+        assert!(parsed.ipv6);
+
+        // 非法值拒绝。
+        assert!(Config::parse("dns not-an-ip\n").is_err());
+        assert!(Config::parse("dns\n").is_err());
+        assert!(Config::parse("ipv6 maybe\n").is_err());
+        // 重复条目去重。
+        let deduped = Config::parse("dns 1.1.1.1\ndns 1.1.1.1\n").unwrap();
+        assert_eq!(deduped.dns_servers, vec!["1.1.1.1".to_string()]);
+
+        // 往返保持一致。
+        let config = Config {
+            dns_servers: vec!["1.1.1.1".to_string()],
+            ipv6: true,
+            ..Config::default()
+        };
+        let text = config.to_text();
+        assert!(text.contains("dns 1.1.1.1\n"));
+        assert!(text.contains("ipv6 on\n"));
+        let reparsed = Config::parse(&text).unwrap();
+        assert!(reparsed.ipv6);
+        assert_eq!(reparsed.dns_servers, config.dns_servers);
+    }
+
+    #[test]
     fn config_parses_pool_options_and_validates() {
         // 默认关闭，且关闭时不要求 url/token。
         let default = Config::default();
@@ -1466,15 +1590,35 @@ proxies:
     fn subscription_clash_yaml_errors_when_nothing_usable() {
         let yaml = r#"proxies:
 - name: 不支持
-  type: hysteria2
-  server: hy2.example.com
+  type: snell
+  server: snell.example.com
   port: 8443
-  password: 78a05dea32cb7f0d
+  psk: 78a05dea32cb7f0d
 "#;
         let error = parse_subscription(yaml).unwrap_err();
         assert!(error.to_string().contains("no usable nodes"));
         // 没有 proxies 段的 YAML 仍然走链接列表逻辑并报错。
         assert!(parse_subscription("mode: Rule\nrules:\n- MATCH,DIRECT\n").is_err());
+
+        // hysteria2 与 tuic 现在均可正常解析
+        let quic_yaml = r#"proxies:
+- name: hy2
+  type: hysteria2
+  server: hy2.example.com
+  port: 8443
+  password: secret
+  ports: 20000-30000
+- name: tuic
+  type: tuic
+  server: tuic.example.com
+  port: 443
+  uuid: 11111111-2222-3333-4444-555555555555
+  password: secret
+"#;
+        let parsed = parse_subscription(quic_yaml).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].protocol, ProtocolKind::Hysteria2);
+        assert_eq!(parsed[1].protocol, ProtocolKind::Tuic);
     }
 
     #[test]

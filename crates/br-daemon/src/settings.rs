@@ -22,10 +22,11 @@ pub const HOT_FIELDS: &[&str] = &[
     "strategy",
     "subscription",
     "selected",
+    "dns",
 ];
 
 /// 需要重启 daemon 才生效的字段名。
-pub const RESTART_FIELDS: &[&str] = &["listen", "api"];
+pub const RESTART_FIELDS: &[&str] = &["listen", "api", "tun", "ipv6"];
 
 /// 按进程分流的规则（进程名 → 动作）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +49,8 @@ impl ProcessRule {
 pub struct ConfigView {
     pub listen: String,
     pub api: String,
+    pub tun: bool,
+    pub ipv6: bool,
     pub probe_target: String,
     pub probe_interval: u64,
     pub probe_timeout: u64,
@@ -57,6 +60,7 @@ pub struct ConfigView {
     pub rules: Vec<String>,
     pub process_rules: Vec<ProcessRule>,
     pub bypass: Vec<String>,
+    pub dns_servers: Vec<String>,
     pub config_path: String,
     pub profiles: Vec<String>,
     pub current_profile: String,
@@ -77,6 +81,8 @@ pub fn config_view(state: &AppState) -> ConfigView {
     ConfigView {
         listen: config.listen.clone(),
         api: config.api.clone(),
+        tun: config.tun,
+        ipv6: config.ipv6,
         probe_target: config.probe_target.clone(),
         probe_interval: config.probe_interval,
         probe_timeout: config.probe_timeout,
@@ -86,6 +92,7 @@ pub fn config_view(state: &AppState) -> ConfigView {
         rules: config.rules.iter().map(|rule| rule.to_string()).collect(),
         process_rules: extract_process_rules(&config.rules),
         bypass: config.bypass.clone(),
+        dns_servers: config.dns_servers.clone(),
         config_path: state.config_path.display().to_string(),
         profiles: list_profiles(state).unwrap_or_default(),
         current_profile: state.current_profile().to_string(),
@@ -110,6 +117,12 @@ pub fn set_field(state: &AppState, key: &str, value: &str) -> Result<SetOutcome>
         match key.as_str() {
             "listen" => config.listen = value.to_string(),
             "api" => config.api = value.to_string(),
+            "tun" => {
+                config.tun = matches!(value.to_ascii_lowercase().as_str(), "on" | "true" | "1");
+            }
+            "ipv6" => {
+                config.ipv6 = matches!(value.to_ascii_lowercase().as_str(), "on" | "true" | "1");
+            }
             _ => unreachable!("key 已白名单校验"),
         }
         config.validate()?;
@@ -148,6 +161,11 @@ fn validate_hot_value(state: &AppState, key: &str, value: &str) -> Result<()> {
         "strategy" => {
             Strategy::parse(value)?;
         }
+        "tun" => {
+            if !matches!(value.to_ascii_lowercase().as_str(), "on" | "off" | "true" | "false" | "1" | "0") {
+                return Err(Error::config("tun must be 'on' or 'off'"));
+            }
+        }
         "selected" => {
             if !value.is_empty() {
                 let exists = state
@@ -162,10 +180,35 @@ fn validate_hot_value(state: &AppState, key: &str, value: &str) -> Result<()> {
                 }
             }
         }
+        "dns" => {
+            // 逗号分隔的上游列表；空值表示清空（回退内置默认）。
+            for server in parse_dns_servers(value)? {
+                if server.parse::<std::net::IpAddr>().is_err() {
+                    return Err(Error::config(format!(
+                        "dns server {server:?} must be an IP address"
+                    )));
+                }
+            }
+        }
         "subscription" => {}
         _ => {}
     }
     Ok(())
+}
+
+/// 把逗号/空白分隔的 DNS 上游列表拆成去重后的条目。
+fn parse_dns_servers(value: &str) -> Result<Vec<String>> {
+    let mut servers = Vec::new();
+    for item in value.split([',', ' ']) {
+        let server = item.trim().trim_end_matches('.');
+        if server.is_empty() {
+            continue;
+        }
+        if !servers.iter().any(|existing| existing == server) {
+            servers.push(server.to_string());
+        }
+    }
+    Ok(servers)
 }
 
 /// 把热生效字段写进配置对象。
@@ -178,6 +221,9 @@ fn apply_hot_value(config: &mut Config, key: &str, value: &str) {
             if let Ok(strategy) = Strategy::parse(value) {
                 config.strategy = strategy;
             }
+        }
+        "tun" => {
+            config.tun = matches!(value.to_ascii_lowercase().as_str(), "on" | "true" | "1");
         }
         "subscription" => {
             config.subscription = if value.is_empty() {
@@ -192,6 +238,9 @@ fn apply_hot_value(config: &mut Config, key: &str, value: &str) {
             } else {
                 Some(value.to_string())
             };
+        }
+        "dns" => {
+            config.dns_servers = parse_dns_servers(value).unwrap_or_default();
         }
         _ => {}
     }

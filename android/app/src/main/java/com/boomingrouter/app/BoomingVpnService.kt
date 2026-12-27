@@ -105,6 +105,23 @@ class BoomingVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
             .addDnsServer("8.8.8.8")
+        // IPv6 双栈：配置里 `ipv6 on` 时给接口加 ULA 地址并接管 ::/0 路由；
+        // 地址必须与内核 network.rs 的 IPV6_ADDRESS 保持一致。
+        val ipv6Enabled = try {
+            ConfigStore.configFile(this).readLines().any { line ->
+                line.trim().equals("ipv6 on", ignoreCase = true) ||
+                    line.trim().equals("ipv6 1", ignoreCase = true) ||
+                    line.trim().equals("ipv6 true", ignoreCase = true)
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "failed to read the config for the ipv6 flag", error)
+            false
+        }
+        if (ipv6Enabled) {
+            builder.addAddress("fd00:4242:4242::1", 64)
+            builder.addRoute("::", 0)
+            Log.i(TAG, "ipv6 dual-stack enabled on the vpn interface")
+        }
         try {
             builder.addDisallowedApplication(packageName)
         } catch (error: Exception) {

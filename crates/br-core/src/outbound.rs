@@ -1,10 +1,11 @@
 //! 出站连接：把「目标地址」经出站节点转发。
 //!
-//! 支持的协议：VLESS、Trojan、Shadowsocks、VMess、SOCKS5、HTTP、AnyTLS、Hysteria2。
-//! 各协议在 [`crate::dial`] 建立的传输层之上叠加自己的握手；
-//! WireGuard / TUIC 目前只完成配置解析，拨号会明确报「不支持」。
+//! 支持的协议：VLESS、Trojan、Shadowsocks、VMess、SOCKS5、HTTP、AnyTLS、ShadowTLS、
+//! Hysteria2、TUIC（QUIC）、WireGuard（纯用户态）、中继（relay://）。
+//! 各协议在 [`crate::dial`] 建立的传输层之上叠加自己的握手。
 //!
-//! UDP 由 VLESS、VMess、Hysteria2 与 SS-2022 实现了隧道（[`connect_udp`]），其它协议会明确报「不支持」。
+//! UDP 由 VLESS、VMess、Hysteria2、SS-2022、TUIC 与 WireGuard 实现了隧道
+//! （[`connect_udp`]），其它协议会明确报「不支持」。
 //! 注意 Shadowsocks 只有 2022 系列加密支持 UDP（SIP022），旧版 AEAD 会明确报「不支持」。
 //!
 //! VLESS 的连接顺序（自底向上）：
@@ -80,13 +81,12 @@ pub async fn connect(
         ProtocolKind::Hysteria2 => {
             crate::protocol::hysteria2::connect(node, address, port, timeout).await
         }
-        ProtocolKind::WireGuard => Err(Error::unsupported(
-            "wireguard nodes require a system WireGuard interface (not implemented yet)",
-        )),
-        ProtocolKind::Tuic => Err(Error::unsupported(format!(
-            "{} nodes require the QUIC transport (not implemented yet)",
-            node.protocol.as_str()
-        ))),
+        ProtocolKind::WireGuard => {
+            crate::protocol::wireguard::connect(node, address, port, timeout).await
+        }
+        ProtocolKind::Tuic => {
+            crate::protocol::tuic::connect(node, address, port, timeout).await
+        }
     }
 }
 
@@ -173,6 +173,8 @@ enum UdpInner {
     Vless(LazyHeaderStream),
     Vmess(Box<crate::protocol::vmess_stream::VmessUdpStream<BoxStream>>),
     Hysteria2(crate::protocol::hysteria2::Hy2UdpSession),
+    Tuic(crate::protocol::tuic::TuicUdpSession),
+    WireGuard(crate::protocol::wireguard::WgUdpSession),
     Shadowsocks(crate::protocol::shadowsocks::Ss2022UdpSession),
 }
 
@@ -213,6 +215,8 @@ impl UdpStream {
                 .await
                 .map_err(|e| Error::Io(e).context("VMess UDP packet send")),
             UdpInner::Hysteria2(session) => session.send(payload).await,
+            UdpInner::Tuic(session) => session.send(payload).await,
+            UdpInner::WireGuard(session) => session.send(payload).await,
             UdpInner::Shadowsocks(session) => session.send(payload).await,
         }
     }
@@ -244,6 +248,8 @@ impl UdpStream {
                 .await
                 .map_err(|e| Error::Io(e).context("VMess UDP packet recv")),
             UdpInner::Hysteria2(session) => session.recv().await,
+            UdpInner::Tuic(session) => session.recv().await,
+            UdpInner::WireGuard(session) => session.recv().await,
             UdpInner::Shadowsocks(session) => session.recv().await.map(Some),
         }
     }
@@ -319,6 +325,20 @@ pub async fn connect_udp(
                 crate::protocol::hysteria2::connect_udp(node, address, port, timeout).await?;
             Ok(UdpStream {
                 inner: UdpInner::Hysteria2(session),
+            })
+        }
+        ProtocolKind::Tuic => {
+            let session =
+                crate::protocol::tuic::connect_udp(node, address, port, timeout).await?;
+            Ok(UdpStream {
+                inner: UdpInner::Tuic(session),
+            })
+        }
+        ProtocolKind::WireGuard => {
+            let session =
+                crate::protocol::wireguard::connect_udp(node, address, port, timeout).await?;
+            Ok(UdpStream {
+                inner: UdpInner::WireGuard(session),
             })
         }
         ProtocolKind::Shadowsocks => {

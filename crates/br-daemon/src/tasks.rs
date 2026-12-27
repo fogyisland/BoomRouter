@@ -155,10 +155,13 @@ pub async fn run_probe_round(state: &Arc<AppState>) -> usize {
         return 0;
     }
     let mut set = tokio::task::JoinSet::new();
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
     for node in nodes {
         let name = node.name.clone();
         let host = probe_host.clone();
+        let sem = semaphore.clone();
         set.spawn(async move {
+            let _permit = sem.acquire_owned().await;
             let result = outbound::probe_latency(&node, &host, probe_port, timeout).await;
             (name, result)
         });
@@ -223,10 +226,13 @@ pub async fn run_extra_probe_round(
         return Ok(0);
     }
     let mut set = tokio::task::JoinSet::new();
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
     for node in nodes {
         let name = node.name.clone();
         let host = host.clone();
+        let sem = semaphore.clone();
         set.spawn(async move {
+            let _permit = sem.acquire_owned().await;
             let result = outbound::probe_latency(&node, &host, port, timeout).await;
             (name, result)
         });
@@ -264,9 +270,12 @@ pub async fn run_region_probe_round(state: &Arc<AppState>) -> Result<usize> {
         return Ok(0);
     }
     let mut set = tokio::task::JoinSet::new();
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
     for node in nodes {
         let name = node.name.clone();
+        let sem = semaphore.clone();
         set.spawn(async move {
+            let _permit = sem.acquire_owned().await;
             let info = crate::region::probe_node(&node, timeout).await;
             (name, info)
         });
@@ -388,26 +397,35 @@ pub async fn pool_loop(state: Arc<AppState>) {
 
         let wifi_state = wifi::state();
         let stats = pool_stats(&state);
-        let (events, endpoint) = {
+        let (events, endpoint, policy_handle) = {
             let mut supervisor = state.pool.lock().await;
             let events = supervisor
                 .tick(&config, wifi_state, &stats, tokio::time::Instant::now())
                 .await;
             let endpoint = supervisor.relay_endpoint();
+            let policy_handle = supervisor.policy_handle();
             let snapshot = supervisor.snapshot(wifi_state);
             state.set_pool_snapshot(snapshot);
-            (events, endpoint)
+            (events, endpoint, policy_handle)
         };
         // 维护反向隧道：接入点变化时重启任务，未注册时停止任务。
-        let endpoint = endpoint.map(|(url, token)| (normalize_relay_address(&url), token));
+        let endpoint = endpoint.map(|(url, token, fingerprint)| {
+            (normalize_relay_address(&url), token, fingerprint)
+        });
         match (endpoint, relay_task.as_ref()) {
-            (Some((address, _token)), Some((current, _))) if *current == address => {}
-            (Some((address, token)), _) => {
+            (Some((address, _token, _tls)), Some((current, _))) if *current == address => {}
+            (Some((address, token, tls_fingerprint)), _) => {
                 if let Some((_, handle)) = relay_task.take() {
                     handle.abort();
                 }
                 let agent_id = config.pool_agent_id.clone().unwrap_or_default();
                 let task_address = address.clone();
+                let task_policy = Arc::clone(&policy_handle);
+                let task_tls = if tls_fingerprint.trim().is_empty() {
+                    None
+                } else {
+                    Some(tls_fingerprint.trim().to_string())
+                };
                 let handle = tokio::spawn(async move {
                     let mut delay = 2u64;
                     loop {
@@ -415,6 +433,10 @@ pub async fn pool_loop(state: Arc<AppState>) {
                             agent_id: agent_id.clone(),
                             session_token: token.clone(),
                             address: task_address.clone(),
+                            // 与心跳循环共享的策略句柄：服务端改策略，隧道实时生效。
+                            policy: Some(Arc::clone(&task_policy)),
+                            // 服务端下发证书指纹时走 pin 指纹的 TLS 连接。
+                            tls_fingerprint: task_tls.clone(),
                         };
                         if let Err(error) = br_core::pool::relay_agent::serve(agent).await {
                             br_core::warn!("relay tunnel ended: {error}");
@@ -457,7 +479,7 @@ fn normalize_relay_address(url: &str) -> String {
 /// 采集心跳需要的本地统计：活跃连接数、累计上下行字节与负载百分比。
 fn pool_stats(state: &AppState) -> AgentStats {
     let traffic = state.traffic.snapshot();
-    let active_conns = state.connections_snapshot().len() as u32;
+    let active_conns = state.active_connection_count() as u32;
     // 负载以 20 条并发连接为 100% 估算，仅用于云端调度参考。
     let load_percent = u8::try_from(active_conns.saturating_mul(5)).unwrap_or(100).min(100);
     AgentStats {

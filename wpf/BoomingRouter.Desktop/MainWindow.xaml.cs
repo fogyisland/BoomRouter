@@ -119,7 +119,7 @@ public partial class MainWindow : Window
         var muted = (System.Windows.Media.Brush)FindResource("MutedBrush");
         StatusDot.Fill = running ? success : muted;
         StatusText.Text = running ? "运行中" : "已停止";
-        StartStopButton.Content = running ? "停止代理" : "启动代理";
+        StartStopButton.Content = running ? "停止代理" : "启用代理";
         RestartButton.IsEnabled = running && !_busy;
         if (running)
         {
@@ -129,7 +129,7 @@ public partial class MainWindow : Window
         else
         {
             DetailText.Text = string.IsNullOrEmpty(_daemon.LastError)
-                ? "点击「启动代理」开始运行"
+                ? "默认未启用代理，点击「启用代理」开始运行"
                 : _daemon.LastError;
             UpRateText.Text = "—";
             DownRateText.Text = "—";
@@ -224,6 +224,10 @@ public partial class MainWindow : Window
                     ApplyNodes(nodes);
                 }
             }
+        }
+        catch (Exception ex)
+        {
+            DetailText.Text = $"状态刷新失败：{ex.Message}";
         }
         finally
         {
@@ -470,7 +474,7 @@ public partial class MainWindow : Window
         {
             await _daemon.StopAsync();
             UpdateRunningUi(false);
-            DetailText.Text = "已停止 · 点击「启动代理」开始运行";
+            DetailText.Text = "已停止 · 点击「启用代理」开始运行";
         }
         finally
         {

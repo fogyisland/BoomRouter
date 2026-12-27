@@ -11,14 +11,28 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-/// 找到与给定四元组匹配的连接所属进程名（小写文件名）。
+/// 找到与给定入站连接匹配的客户端进程名（入站看到的是服务端行，内部会反转四元组匹配客户端）。
 pub fn name_for_connection(
     local_ip: Ipv4Addr,
     local_port: u16,
     remote_ip: Ipv4Addr,
     remote_port: u16,
 ) -> Result<Option<String>> {
-    let pid = match find_pid(local_ip, local_port, remote_ip, remote_port)? {
+    let pid = match find_pid(remote_ip, remote_port, local_ip, local_port)? {
+        Some(pid) => pid,
+        None => return Ok(None),
+    };
+    Ok(process_name(pid))
+}
+
+/// 找到与给定出站五元组（如 TUN 捕获的客户端 SYN）匹配的本机进程名（不反转四元组）。
+pub fn name_for_outbound_flow(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+) -> Result<Option<String>> {
+    let pid = match find_pid(src_ip, src_port, dst_ip, dst_port)? {
         Some(pid) => pid,
         None => return Ok(None),
     };
@@ -69,19 +83,17 @@ fn find_pid(
     }
 
     // Windows 的 TCP 连接表里地址按主机字节序存放（小端），端口按网络字节序。
-    // 代理端看到的是「服务端」那一行，其属主是代理自己；客户端进程在反向的一行里，
-    // 因此这里按反向四元组匹配。
-    let local_addr = u32::from_le_bytes(remote_ip.octets());
-    let remote_addr = u32::from_le_bytes(local_ip.octets());
+    let local_addr = u32::from_le_bytes(local_ip.octets());
+    let remote_addr = u32::from_le_bytes(remote_ip.octets());
     let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
     let count = table.dwNumEntries as usize;
     let base = table.table.as_ptr();
     for index in 0..count {
         let row = unsafe { *base.add(index) };
-        if (row.dwLocalPort & 0xffff) != encode_port(remote_port) {
+        if (row.dwLocalPort & 0xffff) != encode_port(local_port) {
             continue;
         }
-        if (row.dwRemotePort & 0xffff) != encode_port(local_port) {
+        if (row.dwRemotePort & 0xffff) != encode_port(remote_port) {
             continue;
         }
         if row.dwLocalAddr != local_addr || row.dwRemoteAddr != remote_addr {

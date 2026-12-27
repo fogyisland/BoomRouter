@@ -29,6 +29,8 @@ pub const MAX_HEARTBEAT_SECS: u64 = 3600;
 pub struct RelayEndpoint {
     pub url: String,
     pub token: String,
+    /// 数据面 TLS 证书指纹（SHA-256 十六进制，空表示服务端未启用 TLS）。
+    pub tls_sha256: String,
 }
 
 /// 云端下发的限流/访问策略。
@@ -455,9 +457,15 @@ fn parse_relay(value: Option<&Value>) -> std::result::Result<Option<RelayEndpoin
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let tls_sha256 = value
+        .get("tls_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     Ok(Some(RelayEndpoint {
         url: url.to_string(),
         token,
+        tls_sha256,
     }))
 }
 

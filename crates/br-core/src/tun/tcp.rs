@@ -42,8 +42,12 @@ pub struct TcpOutcome {
 pub struct TcpFlow {
     pub source_port: u16,
     pub destination_port: u16,
-    pub source_ip: [u8; 4],
-    pub destination_ip: [u8; 4],
+    /// 客户端（TUN 内）地址：v4 存前 4 字节（后 12 字节为 0），v6 存全 16 字节。
+    pub source_ip: [u8; 16],
+    /// 目标地址：同上。
+    pub destination_ip: [u8; 16],
+    /// 地址族：`true` 为 IPv6。
+    pub ipv6: bool,
     pub state: TcpState,
     /// 我们使用的初始序号。
     pub initial_sequence: u32,
@@ -66,11 +70,39 @@ impl TcpFlow {
         destination_port: u16,
         initial_sequence: u32,
     ) -> Self {
+        let mut source = [0u8; 16];
+        source[..4].copy_from_slice(&source_ip);
+        let mut destination = [0u8; 16];
+        destination[..4].copy_from_slice(&destination_ip);
+        Self {
+            source_port,
+            destination_port,
+            source_ip: source,
+            destination_ip: destination,
+            ipv6: false,
+            state: TcpState::SynReceived,
+            initial_sequence,
+            next_sequence: initial_sequence,
+            receive_next: 0,
+            pending: VecDeque::new(),
+            delivered: 0,
+        }
+    }
+
+    /// 创建一个 IPv6 流。
+    pub fn new_v6(
+        source_ip: [u8; 16],
+        source_port: u16,
+        destination_ip: [u8; 16],
+        destination_port: u16,
+        initial_sequence: u32,
+    ) -> Self {
         Self {
             source_port,
             destination_port,
             source_ip,
             destination_ip,
+            ipv6: true,
             state: TcpState::SynReceived,
             initial_sequence,
             next_sequence: initial_sequence,
@@ -212,13 +244,23 @@ impl TcpFlow {
         self.wrap(segment)
     }
 
-    /// 给 TCP 段套上 IPv4 头。
+    /// 给 TCP 段套上 IP 头（按流自身的地址族选择 v4 / v6）。
     fn wrap(&self, segment: Vec<u8>) -> Vec<u8> {
-        super::packet::build_ipv4_tcp(
-            self.destination_ip,
-            self.source_ip,
-            &segment,
-        )
+        if self.ipv6 {
+            super::packet::build_ipv6_tcp(
+                self.destination_ip,
+                self.source_ip,
+                &segment,
+            )
+        } else {
+            super::packet::build_ipv4_tcp(
+                self.destination_ip[..4]
+                    .try_into()
+                    .unwrap_or([0, 0, 0, 0]),
+                self.source_ip[..4].try_into().unwrap_or([0, 0, 0, 0]),
+                &segment,
+            )
+        }
     }
 }
 
@@ -324,5 +366,31 @@ mod tests {
         let second = flow.handle(&client_syn()).unwrap();
         assert_eq!(first.replies.len(), 1);
         assert_eq!(second.replies.len(), 1);
+    }
+
+    #[test]
+    fn ipv6_flow_wraps_replies_with_ipv6_headers() {
+        let mut flow = TcpFlow::new_v6(
+            [0xfd_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            5000,
+            [0x26, 0x06, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11],
+            80,
+            9000,
+        );
+        let outcome = flow.handle(&client_syn()).unwrap();
+        assert_eq!(outcome.replies.len(), 1);
+        let packet = IpPacket::parse(&outcome.replies[0]).unwrap();
+        assert_eq!(packet.protocol, super::super::packet::IpProtocol::V6);
+        assert_eq!(
+            std::net::IpAddr::from(packet.source).to_string(),
+            "2606:4700::1111"
+        );
+        // 上游数据同样走 IPv6 头。
+        let replies = flow.push_upstream(b"v6-data");
+        assert_eq!(replies.len(), 1);
+        let packet = IpPacket::parse(&replies[0]).unwrap();
+        assert_eq!(packet.protocol, super::super::packet::IpProtocol::V6);
+        let segment = TcpSegment::parse(&packet.payload).unwrap();
+        assert_eq!(segment.payload, b"v6-data");
     }
 }

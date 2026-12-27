@@ -81,7 +81,7 @@ fn node_quic_config(node: &NodeConfig) -> Result<&QuicConfig> {
     }
 }
 
-/// TCP 出站：经 Hysteria2 节点转发到 `address:port`。
+/// TCP 出站：经 Hysteria2 节点转发到 `address:port`（复用已认证的 QUIC 连接）。
 pub async fn connect(
     node: &NodeConfig,
     address: &Address,
@@ -89,10 +89,61 @@ pub async fn connect(
     timeout: Duration,
 ) -> Result<Box<dyn crate::outbound::AsyncStream>> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let connection = get_or_establish_pooled(node, deadline).await?;
+    match open_tcp_relay(&connection, address, port, deadline).await {
+        Ok(stream) => Ok(Box::new(Hy2TcpStream::new(stream.0, stream.1))),
+        Err(_) => {
+            evict_pooled(node).await;
+            let fresh = get_or_establish_pooled(node, deadline).await?;
+            let stream = open_tcp_relay(&fresh, address, port, deadline).await?;
+            Ok(Box::new(Hy2TcpStream::new(stream.0, stream.1)))
+        }
+    }
+}
+
+fn hy2_pool() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, quinn::Connection>> {
+    static POOL: OnceLock<tokio::sync::Mutex<std::collections::HashMap<String, quinn::Connection>>> =
+        OnceLock::new();
+    POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn hy2_pool_key(node: &NodeConfig, config: &QuicConfig) -> String {
+    format!(
+        "{}:{}|{}|{}|{}",
+        node.server,
+        node.port,
+        config.sni.as_deref().unwrap_or(""),
+        config.allow_insecure,
+        config.auth
+    )
+}
+
+async fn evict_pooled(node: &NodeConfig) {
+    if let Ok(config) = node_quic_config(node) {
+        let key = hy2_pool_key(node, config);
+        hy2_pool().lock().await.remove(&key);
+    }
+}
+
+async fn get_or_establish_pooled(
+    node: &NodeConfig,
+    deadline: tokio::time::Instant,
+) -> Result<quinn::Connection> {
+    let config = node_quic_config(node)?;
+    let key = hy2_pool_key(node, config);
+    {
+        let mut guard = hy2_pool().lock().await;
+        if let Some(conn) = guard.get(&key) {
+            if conn.close_reason().is_none() {
+                return Ok(conn.clone());
+            }
+            guard.remove(&key);
+        }
+    }
     let (connection, response) = establish(node, deadline).await?;
     ensure_auth_ok(&response)?;
-    let stream = open_tcp_relay(&connection, address, port, deadline).await?;
-    Ok(Box::new(Hy2TcpStream::new(stream.0, stream.1)))
+    hy2_pool().lock().await.insert(key, connection.clone());
+    Ok(connection)
 }
 
 /// UDP 出站：经 Hysteria2 节点建立一个 UDP 会话（独占 QUIC 连接）。
@@ -146,14 +197,15 @@ async fn establish(
     Ok((connection, response))
 }
 
-/// 建立 QUIC 连接（复用全局客户端 endpoint）。
+/// 建立 QUIC 连接（复用全局客户端 endpoint，支持 `mport` 端口跳跃）。
 async fn connect_quic(
     node: &NodeConfig,
     config: &QuicConfig,
     deadline: tokio::time::Instant,
 ) -> Result<quinn::Connection> {
     let endpoint = shared_endpoint()?;
-    let remote = resolve_server(&node.server, node.port, deadline).await?;
+    let port = pick_hop_port(node.port, config.ports.as_deref());
+    let remote = resolve_server(&node.server, port, deadline).await?;
     let client_config = quinn_client_config(config)?;
     let server_name = config
         .sni
@@ -175,8 +227,40 @@ async fn connect_quic(
     Ok(connecting)
 }
 
+/// 从 `mport`（如 `20000-30000,40000`）中挑选一个目标端口；解析失败时回落到默认端口。
+fn pick_hop_port(default_port: u16, ports: Option<&str>) -> u16 {
+    let Some(spec) = ports.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_port;
+    };
+    let mut ranges: Vec<(u16, u16)> = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                if start > 0 && end >= start {
+                    ranges.push((start, end));
+                }
+            }
+        } else if let Ok(p) = part.parse::<u16>() {
+            if p > 0 {
+                ranges.push((p, p));
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return default_port;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 ^ d.as_secs())
+        .unwrap_or(1);
+    let (start, end) = ranges[(nanos as usize) % ranges.len()];
+    let span = u64::from(end - start) + 1;
+    start + (nanos % span) as u16
+}
+
 /// 解析服务器地址。
-async fn resolve_server(
+pub(crate) async fn resolve_server(
     server: &str,
     port: u16,
     _deadline: tokio::time::Instant,
@@ -191,7 +275,7 @@ async fn resolve_server(
 }
 
 /// 全局共享的 QUIC 客户端 endpoint（绑定任意本地端口，进程生命周期复用）。
-fn shared_endpoint() -> Result<&'static quinn::Endpoint> {
+pub(crate) fn shared_endpoint() -> Result<&'static quinn::Endpoint> {
     static ENDPOINT: OnceLock<quinn::Endpoint> = OnceLock::new();
     if let Some(endpoint) = ENDPOINT.get() {
         return Ok(endpoint);
@@ -203,6 +287,14 @@ fn shared_endpoint() -> Result<&'static quinn::Endpoint> {
 
 /// 组装 quinn 客户端配置（rustls TLS + 传输参数）。
 fn quinn_client_config(config: &QuicConfig) -> Result<quinn::ClientConfig> {
+    quinn_client_config_with_alpn(config, &[b"h3".to_vec()])
+}
+
+/// 组装指定 ALPN 列表的 quinn 客户端配置。
+pub(crate) fn quinn_client_config_with_alpn(
+    config: &QuicConfig,
+    alpn_protocols: &[Vec<u8>],
+) -> Result<quinn::ClientConfig> {
     #[allow(deprecated)] // ring provider 无后量子算法，但 QUIC 隧道场景无需 PQ。
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -222,8 +314,7 @@ fn quinn_client_config(config: &QuicConfig) -> Result<quinn::ClientConfig> {
             .extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         builder.with_root_certificates(roots).with_no_client_auth()
     };
-    // HTTP/3 的 ALPN 固定为 "h3"。
-    tls_config.alpn_protocols = vec![b"h3".to_vec()];
+    tls_config.alpn_protocols = alpn_protocols.to_vec();
 
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
         .map_err(|error| Error::Tls(format!("quic tls config: {error}")))?;

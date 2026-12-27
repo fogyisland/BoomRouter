@@ -22,6 +22,7 @@ aes.workspace = true
 h2.workspace = true
 quinn.workspace = true
 rustls.workspace = true
+tokio-rustls.workspace = true
 http.workspace = true
 bytes.workspace = true
 rusqlite.workspace = true

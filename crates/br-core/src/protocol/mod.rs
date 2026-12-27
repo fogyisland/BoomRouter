@@ -23,10 +23,12 @@ pub mod shadowsocks;
 pub mod shadowtls;
 pub mod socks_client;
 pub mod trojan;
+pub mod tuic;
 pub mod vless;
 pub mod vmess;
 pub mod vmess_crypto;
 pub mod vmess_stream;
+pub mod wireguard;
 
 pub use address::Address;
 pub use vless::{Addons, Command, RequestHeader, FLOW_VISION, VLESS_VERSION};

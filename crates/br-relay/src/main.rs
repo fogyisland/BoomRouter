@@ -80,17 +80,27 @@ async fn run() -> Result<()> {
         config.max_conns_per_agent,
     )?);
     let tickets = Arc::new(TicketIssuer::new(&config.ticket_key));
+
+    // 数据面 TLS：自签证书持久化到 relay.db，指纹经控制面下发，两端 pin。
+    let relay_tls = Arc::new(br_relay::tls::load_or_create(config.db_path.as_deref())?);
+    br_core::info!(
+        "tunnel tls enabled, certificate fingerprint: {}",
+        relay_tls.fingerprint
+    );
+
     let control = Arc::new(br_relay::httpd::ControlState {
         registry: registry.clone(),
         tickets: tickets.clone(),
         agent_token: config.agent_token.clone(),
-        api_token: String::new(),
+        api_token: config.api_token.clone(),
         tunnel_address: config.tunnel.clone(),
+        tunnel_tls_sha256: relay_tls.fingerprint.clone(),
     });
     let server = Arc::new(TunnelServer::new(
         registry.clone(),
         tickets,
         config.allow_private_targets,
+        Some(relay_tls.acceptor.clone()),
     ));
 
     let control_listener = tokio::net::TcpListener::bind(&config.listen)
@@ -129,6 +139,10 @@ async fn run() -> Result<()> {
             let removed = cleanup_registry.prune_stale(now);
             if removed > 0 {
                 br_core::info!("pruned {removed} stale agent(s)");
+            }
+            let flushed = cleanup_registry.persist_traffic();
+            if flushed > 0 {
+                br_core::debug!("flushed traffic counters for {flushed} agent(s)");
             }
         }
     });

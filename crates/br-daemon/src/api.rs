@@ -275,6 +275,16 @@ async fn handle_api(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> {
         let wants_text = query_param(&request.query, "format")
             .map(|value| value.eq_ignore_ascii_case("text"))
             .unwrap_or(false);
+        if !is_valid_host(&state, &request) {
+            let response = Response::error(403, "Forbidden", "invalid host header");
+            write_response(&mut stream, response, false).await?;
+            return Ok(());
+        }
+        if request.method.eq_ignore_ascii_case("POST") && !is_same_origin(&state, &request) {
+            let response = Response::error(403, "Forbidden", "cross-origin post rejected");
+            write_response(&mut stream, response, false).await?;
+            return Ok(());
+        }
         // /pac 是浏览器的 AutoConfigURL，无法携带 token；api 只监听回环地址，脚本仅含分流规则。
         let is_public = matches!(request.path.as_str(), "/" | "/ui" | "/ui.css" | "/ui.js" | "/pac");
         let response = if !is_public && !is_authorized(&state, &request) {
@@ -323,14 +333,75 @@ fn is_authorized(state: &AppState, request: &Request) -> bool {
 fn constant_time_eq(left: &str, right: &str) -> bool {
     let left = left.as_bytes();
     let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
+    let max_len = left.len().max(right.len());
+    let mut diff = u8::from(left.len() != right.len());
+    for i in 0..max_len {
+        let a = left.get(i).copied().unwrap_or(0);
+        let b = right.get(i).copied().unwrap_or(0);
         diff |= a ^ b;
     }
     diff == 0
+}
+
+fn extract_host_without_port(authority: &str) -> &str {
+    let trimmed = authority.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ip, _)) = rest.split_once(']') {
+            return ip;
+        }
+    }
+    trimmed
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(trimmed)
+}
+
+fn is_allowed_api_host(state: &AppState, host: &str) -> bool {
+    let host = extract_host_without_port(host);
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
+        return true;
+    }
+    let runtime = state.runtime();
+    let api_host = extract_host_without_port(&runtime.config.api);
+    if api_host == "0.0.0.0" || api_host == "::" {
+        return host.parse::<std::net::IpAddr>().is_ok();
+    }
+    host.eq_ignore_ascii_case(api_host)
+}
+
+/// 防止 DNS 重绑定：校验 Host 头是否为回环或配置的监听地址。
+fn is_valid_host(state: &AppState, request: &Request) -> bool {
+    match request.header("host") {
+        Some(host) => is_allowed_api_host(state, host),
+        None => !request.is_http11,
+    }
+}
+
+/// 防止跨站 POST（CSRF）：若浏览器携带 Origin / Referer，必须与允许的本地地址一致。
+fn is_same_origin(state: &AppState, request: &Request) -> bool {
+    if let Some(origin) = request.header("origin") {
+        let trimmed = origin.trim();
+        if trimmed.eq_ignore_ascii_case("null") {
+            return false;
+        }
+        let authority = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        return is_allowed_api_host(state, authority);
+    }
+    if let Some(referer) = request.header("referer") {
+        let trimmed = referer.trim();
+        if let Some((_, rest)) = trimmed.split_once("://") {
+            let authority = rest.split('/').next().unwrap_or("");
+            return is_allowed_api_host(state, authority);
+        }
+        return false;
+    }
+    true
 }
 
 async fn read_request_head(
@@ -451,12 +522,14 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
         ("POST", "/pool/enable") => pool_enable_response(state, request, wants_text),
         ("POST", "/pool/disable") => pool_disable_response(state, wants_text),
         ("POST", "/pool/settings") => pool_settings_response(state, request, wants_text),
+        ("GET", "/pool/contributors") => pool_contributors_response(state, request).await,
+        ("POST", "/pool/connect") => pool_connect_response(state, request).await,
         ("POST", "/probe") => probe_response(state, wants_text).await,
         ("POST", "/probe/extra") => extra_probe_response(state, request, wants_text).await,
         ("GET", "/probe/extra") => extra_probe_list_response(state, wants_text),
         ("POST", "/probe/region") => region_probe_response(state, wants_text).await,
         ("GET", "/probe/region") => region_probe_list_response(state, wants_text),
-        ("POST", "/subscription/update") => subscription_update_response(state, wants_text).await,
+        ("POST", "/subscription/update") => subscription_update_response(state, request, wants_text).await,
         ("GET", "/subscriptions") => subscriptions_response(state, wants_text),
         ("POST", "/subscriptions/add") => subscription_add_response(state, request, wants_text),
         ("POST", "/subscriptions/remove") => subscription_remove_response(state, request, wants_text),
@@ -505,6 +578,8 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
             | "/pool/enable"
             | "/pool/disable"
             | "/pool/settings"
+            | "/pool/contributors"
+            | "/pool/connect"
             | "/probe"
             | "/probe/extra"
             | "/probe/region"
@@ -753,17 +828,24 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         })
         .collect();
     let bypass: Vec<String> = view.bypass.iter().map(|item| json::string(item)).collect();
+    let dns_servers: Vec<String> = view
+        .dns_servers
+        .iter()
+        .map(|item| json::string(item))
+        .collect();
     let profiles: Vec<String> = view
         .profiles
         .iter()
         .map(|name| json::string(name))
         .collect();
     let body = format!(
-        "{{\"listen\":{},\"api\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\
+        "{{\"listen\":{},\"api\":{},\"tun\":{},\"ipv6\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\
 \"strategy\":{},\"subscription\":{},\"selected\":{},\"rules\":[{}],\"process_rules\":[{}],\
-\"bypass\":[{}],\"config_path\":{},\"current_profile\":{},\"profiles\":[{}]}}",
+\"bypass\":[{}],\"dns_servers\":[{}],\"config_path\":{},\"current_profile\":{},\"profiles\":[{}]}}",
         json::string(&view.listen),
         json::string(&view.api),
+        view.tun,
+        view.ipv6,
         json::string(&view.probe_target),
         view.probe_interval,
         view.probe_timeout,
@@ -773,6 +855,7 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         rules.join(","),
         process_rules.join(","),
         bypass.join(","),
+        dns_servers.join(","),
         json::string(&view.config_path),
         json::string(&view.current_profile),
         profiles.join(","),
@@ -1957,6 +2040,161 @@ fn pool_settings_response(state: &AppState, request: &Request, wants_text: bool)
     }
 }
 
+fn resolve_pool_endpoint(state: &AppState, request: &Request) -> std::result::Result<(String, Option<String>), Response> {
+    let runtime = state.runtime();
+    let url = query_param(&request.query, "url")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| runtime.config.pool_url.clone())
+        .unwrap_or_default();
+    let token = query_param(&request.query, "token")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| runtime.config.pool_token.clone());
+    if url.is_empty() {
+        return Err(Response::error(400, "Bad Request", "pool_url is not configured"));
+    }
+    Ok((url.trim_end_matches('/').to_string(), token))
+}
+
+/// 从云端节点池拉取当前在线的贡献者节点列表（`GET /pool/contributors`）。
+async fn pool_contributors_response(state: &AppState, request: &Request) -> Response {
+    let (base_url, token) = match resolve_pool_endpoint(state, request) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let endpoint = format!("{base_url}/relay/nodes");
+    let auth_header = token.as_deref().map(|t| format!("Bearer {t}"));
+    let headers: Vec<(&str, &str)> = match auth_header.as_deref() {
+        Some(val) => vec![("Authorization", val)],
+        None => Vec::new(),
+    };
+    let opts = br_core::http_client::RequestOptions {
+        method: "GET",
+        headers: &headers,
+        body: &[],
+        max_body: 1024 * 1024,
+    };
+    match br_core::http_client::request(&endpoint, opts, Duration::from_secs(10)).await {
+        Ok(resp) if resp.status == 200 => match resp.body_text() {
+            Ok(body) => Response::json(200, "OK", body),
+            Err(error) => Response::error(502, "Bad Gateway", &error.to_string()),
+        },
+        Ok(resp) => Response::error(
+            502,
+            "Bad Gateway",
+            &format!("relay /relay/nodes returned HTTP {}", resp.status),
+        ),
+        Err(error) => Response::error(502, "Bad Gateway", &error.to_string()),
+    }
+}
+
+/// 向云端节点池申请票据，将贡献者作为 `relay://` 节点写入配置并选中（`POST /pool/connect`）。
+async fn pool_connect_response(state: &AppState, request: &Request) -> Response {
+    let (base_url, token) = match resolve_pool_endpoint(state, request) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let agent_id = query_param(&request.query, "agent_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    if agent_id.is_empty() {
+        return Response::error(400, "Bad Request", "missing 'agent_id' parameter");
+    }
+    let display_name = query_param(&request.query, "name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| agent_id.clone());
+
+    let endpoint = format!("{base_url}/relay/tickets");
+    let req_body = format!(
+        "{{\"agent_id\":{},\"target\":\"*\"}}",
+        json::string(&agent_id)
+    );
+    let auth_header = token.as_deref().map(|t| format!("Bearer {t}"));
+    let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+    if let Some(val) = auth_header.as_deref() {
+        headers.push(("Authorization", val));
+    }
+    let opts = br_core::http_client::RequestOptions {
+        method: "POST",
+        headers: &headers,
+        body: req_body.as_bytes(),
+        max_body: 64 * 1024,
+    };
+    let resp = match br_core::http_client::request(&endpoint, opts, Duration::from_secs(10)).await {
+        Ok(resp) => resp,
+        Err(error) => return Response::error(502, "Bad Gateway", &error.to_string()),
+    };
+    if resp.status != 200 {
+        return Response::error(
+            502,
+            "Bad Gateway",
+            &format!("relay /relay/tickets returned HTTP {}", resp.status),
+        );
+    }
+    let text = match resp.body_text() {
+        Ok(t) => t,
+        Err(error) => return Response::error(502, "Bad Gateway", &error.to_string()),
+    };
+    let parsed = match br_core::json::Value::parse(&text) {
+        Ok(v) => v,
+        Err(error) => return Response::error(502, "Bad Gateway", &error.to_string()),
+    };
+    let ticket = match parsed.get("ticket").and_then(|v| v.as_str()) {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => return Response::error(502, "Bad Gateway", "relay response missing ticket"),
+    };
+    let relay_url = parsed
+        .get("relay")
+        .and_then(|r| r.get("url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let relay_host_port = relay_url
+        .strip_prefix("tcp://")
+        .or_else(|| relay_url.strip_prefix("http://"))
+        .or_else(|| relay_url.strip_prefix("https://"))
+        .unwrap_or(&relay_url)
+        .trim_end_matches('/');
+    if relay_host_port.is_empty() {
+        return Response::error(502, "Bad Gateway", "relay response missing relay.url");
+    }
+
+    let node_name = format!("贡献者-{display_name}");
+    let uri = format!(
+        "relay://{relay_host_port}?ticket={ticket}#{}",
+        node_name.replace('#', "%23")
+    );
+    let node = match br_core::node::relay::parse(&uri) {
+        Ok(node) => node,
+        Err(error) => return Response::error(500, "Internal Server Error", &error.to_string()),
+    };
+    let selected_name = node.name.clone();
+    let update = state.update_config(|config| {
+        config.nodes.retain(|n| n.name != selected_name);
+        config.nodes.push(node);
+        config.selected = Some(selected_name.clone());
+    });
+    match update {
+        Ok(()) => {
+            br_core::info!("connected contributor node {selected_name:?} via {relay_host_port}");
+            Response::json(
+                200,
+                "OK",
+                format!(
+                    "{{\"ok\":true,\"selected\":{},\"relay\":{}}}",
+                    json::string(&selected_name),
+                    json::string(relay_host_port)
+                ),
+            )
+        }
+        Err(error) => Response::error(400, "Bad Request", &error.to_string()),
+    }
+}
+
 /// 空字符串视为「清空该字段」。
 fn non_empty(value: String) -> Option<String> {
     let trimmed = value.trim();
@@ -2184,8 +2422,23 @@ fn subscription_remove_response(state: &Arc<AppState>, request: &Request, wants_
     }
 }
 
-async fn subscription_update_response(state: &Arc<AppState>, wants_text: bool) -> Response {
-    match state.update_subscription().await {
+async fn subscription_update_response(
+    state: &Arc<AppState>,
+    request: &Request,
+    wants_text: bool,
+) -> Response {
+    let use_proxy = query_param(&request.query, "proxy")
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    let result = match query_param(&request.query, "url") {
+        Some(url) if !url.trim().is_empty() => {
+            state
+                .update_single_subscription_with_proxy(&url, use_proxy)
+                .await
+        }
+        _ => state.update_subscription_with_proxy(use_proxy).await,
+    };
+    match result {
         Ok(info) => {
             br_core::info!(
                 "subscription updated via api ({} nodes, generation {})",

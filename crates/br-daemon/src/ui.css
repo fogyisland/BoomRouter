@@ -58,7 +58,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 button.primary { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
 button.danger { background: rgba(248, 81, 73, .12); border-color: rgba(248, 81, 73, .45); color: var(--bad); }
 button.link { background: none; border: none; color: var(--accent); padding: 2px 4px; }
-button:disabled { opacity: .5; cursor: default; }
+button:disabled { opacity: .5; cursor: not-allowed; }
 input, select {
   background: var(--bg-soft);
   border: 1px solid var(--border);
@@ -213,8 +213,8 @@ main { padding: 20px 24px 48px; max-width: 1320px; width: 100%; }
 .bypass-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .bypass-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: var(--panel, rgba(255,255,255,0.04)); border: 1px solid var(--border); border-radius: 8px; }
 .bypass-list li code { font-size: 12px; }
-.bypass-add { display: flex; gap: 8px; margin-top: 8px; }
-.bypass-add input { flex: 1; }
+.bypass-add { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.bypass-add input { flex: 1 1 180px; }
 .chart-wrap { position: relative; height: 190px; }
 .chart-wrap canvas { width: 100%; height: 100%; display: block; }
 
@@ -280,9 +280,10 @@ tr.current td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
   .brand { padding: 0 8px 0 0; border-bottom: none; margin-bottom: 0; }
   .brand small, .nav-label, nav button kbd, .side-foot { display: none; }
   nav { flex-direction: row; overflow-x: auto; gap: 4px; }
-  nav button { padding: 7px 10px; }
+  nav button { padding: 7px 10px; white-space: nowrap; flex-shrink: 0; }
   nav button::before { display: none; }
   .two-col { grid-template-columns: 1fr; }
   main { padding: 14px 12px 40px; }
   .topbar { padding: 10px 12px; }
+  .setting input { min-width: 0; width: 100%; }
 }

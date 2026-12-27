@@ -6,6 +6,7 @@
 //! listen 0.0.0.0:9090
 //! tunnel 0.0.0.0:9443
 //! agent_token <设备令牌>
+//! api_token <客户端接口令牌>
 //! ticket_key <票据签名密钥>
 //! db /data/br-relay.db
 //! heartbeat_timeout 120
@@ -25,6 +26,8 @@ pub struct Config {
     pub tunnel: String,
     /// agent 注册令牌（与 agent 的 `pool_token` 一致）
     pub agent_token: String,
+    /// 客户端接口令牌（`/relay/nodes` / `/relay/tickets`，空表示不鉴权，仅建议回环使用）
+    pub api_token: String,
     /// 票据签名密钥
     pub ticket_key: String,
     /// 持久化数据库路径（空表示只用内存）
@@ -43,6 +46,7 @@ impl Default for Config {
             listen: "0.0.0.0:9090".to_string(),
             tunnel: "0.0.0.0:9443".to_string(),
             agent_token: String::new(),
+            api_token: String::new(),
             ticket_key: String::new(),
             db_path: None,
             heartbeat_timeout: 120,
@@ -73,6 +77,7 @@ impl Config {
                 "listen" => config.listen = value.to_string(),
                 "tunnel" => config.tunnel = value.to_string(),
                 "agent_token" => config.agent_token = value.to_string(),
+                "api_token" => config.api_token = value.to_string(),
                 "ticket_key" => config.ticket_key = value.to_string(),
                 "db" => {
                     config.db_path = if value.is_empty() || value.eq_ignore_ascii_case("off") {
@@ -134,13 +139,21 @@ mod tests {
 
     #[test]
     fn parses_and_validates() {
-        let text = "listen 0.0.0.0:9090\ntunnel 0.0.0.0:9443\nagent_token abc\nticket_key 0123456789abcdef\ndb /tmp/relay.db\nheartbeat_timeout 90\nmax_conns_per_agent 8\n";
+        let text = "listen 0.0.0.0:9090\ntunnel 0.0.0.0:9443\nagent_token abc\napi_token client-secret\nticket_key 0123456789abcdef\ndb /tmp/relay.db\nheartbeat_timeout 90\nmax_conns_per_agent 8\n";
         let config = Config::parse(text).unwrap();
         assert_eq!(config.listen, "0.0.0.0:9090");
         assert_eq!(config.tunnel, "0.0.0.0:9443");
+        assert_eq!(config.agent_token, "abc");
+        assert_eq!(config.api_token, "client-secret");
         assert_eq!(config.heartbeat_timeout, 90);
         assert_eq!(config.max_conns_per_agent, 8);
         assert_eq!(config.db_path, Some(PathBuf::from("/tmp/relay.db")));
+    }
+
+    #[test]
+    fn api_token_is_optional() {
+        let config = Config::parse("agent_token abc\nticket_key 0123456789abcdef\n").unwrap();
+        assert_eq!(config.api_token, "");
     }
 
     #[test]

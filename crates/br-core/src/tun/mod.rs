@@ -1,13 +1,13 @@
 //! TUN 透明代理的协议层：IP 包解析、TCP 状态机与 UDP 流。
 //!
 //! 这一层不依赖具体的 TUN 设备实现，方便用单元测试覆盖；
-//! 设备与代理接入在 `br-daemon` 侧完成。
+//! 设备与代理接入在 `br-daemon` 侧完成。IPv4 / IPv6 双栈。
 
 pub mod packet;
 pub mod tcp;
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 use crate::error::Result;
 
@@ -80,23 +80,36 @@ pub struct UdpFlow {
     pub last_seen: std::time::Instant,
 }
 
-/// 从 IP 包里提取 UDP 客户端四元组与载荷。
+/// 从 IP 包里提取 UDP 客户端四元组与载荷（IPv4 / IPv6 通用）。
 pub fn parse_udp_flow(packet: &IpPacket) -> Result<(UdpFlowKey, Vec<u8>)> {
     let datagram = UdpDatagram::parse(&packet.payload)?;
-    let source_ip = Ipv4Addr::from(<[u8; 4]>::try_from(&packet.source[..4]).map_err(|_| {
-        crate::error::Error::protocol("tun: invalid IPv4 source address")
-    })?);
-    let destination_ip = Ipv4Addr::from(
-        <[u8; 4]>::try_from(&packet.destination[..4])
-            .map_err(|_| crate::error::Error::protocol("tun: invalid IPv4 destination address"))?,
-    );
+    let (source_ip, destination_ip) = flow_addrs(packet);
     Ok((
         UdpFlowKey {
-            source: SocketAddr::from((source_ip, datagram.source_port)),
-            destination: SocketAddr::from((destination_ip, datagram.destination_port)),
+            source: SocketAddr::new(source_ip, datagram.source_port),
+            destination: SocketAddr::new(destination_ip, datagram.destination_port),
         },
         datagram.payload,
     ))
+}
+
+/// 提取 IP 包的源/目标地址（按包的地址族解析，v4 取前 4 字节）。
+pub fn flow_addrs(packet: &IpPacket) -> (IpAddr, IpAddr) {
+    match packet.protocol {
+        packet::IpProtocol::V6 => (
+            IpAddr::V6(std::net::Ipv6Addr::from(packet.source)),
+            IpAddr::V6(std::net::Ipv6Addr::from(packet.destination)),
+        ),
+        packet::IpProtocol::V4 => {
+            let source = <[u8; 4]>::try_from(&packet.source[..4])
+                .map(std::net::Ipv4Addr::from)
+                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+            let destination = <[u8; 4]>::try_from(&packet.destination[..4])
+                .map(std::net::Ipv4Addr::from)
+                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+            (IpAddr::V4(source), IpAddr::V4(destination))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -114,6 +127,28 @@ mod tests {
         assert_eq!(key.destination.port(), 53);
         assert_eq!(key.source.ip().to_string(), "192.168.1.10");
         assert_eq!(payload, b"query");
+    }
+
+    #[test]
+    fn parses_udp_flow_from_ipv6_packet() {
+        let datagram = packet::UdpDatagram::build(5353, 53, b"query6");
+        let raw = packet::build_ipv6_udp(
+            [0xfd_u8, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            [0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11],
+            &datagram,
+        );
+        let parsed = IpPacket::parse(&raw).unwrap();
+        assert_eq!(parsed.protocol, packet::IpProtocol::V6);
+        let (key, payload) = parse_udp_flow(&parsed).unwrap();
+        assert_eq!(
+            key.source.ip().to_string(),
+            "fd00::2"
+        );
+        assert_eq!(
+            key.destination.ip().to_string(),
+            "2606:4700::1111"
+        );
+        assert_eq!(payload, b"query6");
     }
 
     #[test]

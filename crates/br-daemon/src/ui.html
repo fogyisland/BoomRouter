@@ -15,11 +15,11 @@
     </div>
     <nav id="nav" aria-label="主导航">
       <div class="nav-label">导航</div>
-      <button type="button" data-view="overview" class="active"><i>◈</i>总览<kbd>1</kbd></button>
-      <button type="button" data-view="nodes"><i>☰</i>节点<kbd>2</kbd></button>
-      <button type="button" data-view="connections"><i>⇄</i>连接<kbd>3</kbd></button>
-      <button type="button" data-view="logs"><i>≡</i>日志<kbd>4</kbd></button>
-      <button type="button" data-view="settings"><i>⚙</i>设置<kbd>5</kbd></button>
+      <button type="button" data-view="overview" class="active"><i aria-hidden="true">◈</i>总览<kbd aria-hidden="true">1</kbd></button>
+      <button type="button" data-view="nodes"><i aria-hidden="true">☰</i>节点<kbd aria-hidden="true">2</kbd></button>
+      <button type="button" data-view="connections"><i aria-hidden="true">⇄</i>连接<kbd aria-hidden="true">3</kbd></button>
+      <button type="button" data-view="logs"><i aria-hidden="true">≡</i>日志<kbd aria-hidden="true">4</kbd></button>
+      <button type="button" data-view="settings"><i aria-hidden="true">⚙</i>设置<kbd aria-hidden="true">5</kbd></button>
     </nav>
     <div class="side-foot">
       <div class="side-line"><span class="dot" id="health-dot"></span><span id="side-status">连接中…</span></div>
@@ -36,7 +36,7 @@
       <div class="top-actions">
         <span class="pill" id="pill-strategy">-</span>
         <span class="pill" id="pill-listen">-</span>
-        <button type="button" id="btn-theme" title="切换主题 (t)">◐</button>
+        <button type="button" id="btn-theme" title="切换主题 (t)" aria-label="切换主题">◐</button>
         <button type="button" id="btn-refresh" title="立即刷新 (r)">刷新</button>
       </div>
     </header>
@@ -95,7 +95,7 @@
             <button type="button" data-strategy="auto">自动选择</button>
             <button type="button" data-strategy="manual">手动指定</button>
           </div>
-          <input id="node-filter" placeholder="筛选名称 / 地址 / 协议…" autocomplete="off">
+          <input id="node-filter" placeholder="筛选名称 / 地址 / 协议…" aria-label="筛选节点" autocomplete="off">
           <span class="grow"></span>
           <button type="button" class="primary" data-action="probe">立即测速</button>
           <button type="button" data-action="probe-gemini">Gemini 评估</button>
@@ -106,14 +106,14 @@
             <thead>
               <tr><th>名称</th><th>地址</th><th>协议 / 传输 / 安全</th><th>延迟</th><th>Gemini</th><th>状态</th><th>最近错误</th><th></th></tr>
             </thead>
-            <tbody id="nodes-body"></tbody>
+            <tbody id="nodes-body"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
           </table>
         </div>
       </section>
 
       <section class="view" id="view-connections">
         <div class="toolbar">
-          <input id="conn-filter" placeholder="筛选目标 / 进程 / 路由…" autocomplete="off">
+          <input id="conn-filter" placeholder="筛选目标 / 进程 / 路由…" aria-label="筛选连接" autocomplete="off">
           <span class="grow"></span>
           <span class="muted" id="conn-count"></span>
         </div>
@@ -122,14 +122,14 @@
             <thead>
               <tr><th>#</th><th>目标</th><th>动作</th><th>路由</th><th>进程</th><th>时长</th><th>上传</th><th>下载</th></tr>
             </thead>
-            <tbody id="conns-body"></tbody>
+            <tbody id="conns-body"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
           </table>
         </div>
       </section>
 
       <section class="view" id="view-logs">
         <div class="toolbar">
-          <select id="log-level">
+          <select id="log-level" aria-label="筛选日志级别">
             <option value="">全部级别</option>
             <option value="ERROR">ERROR</option>
             <option value="WARN">WARN</option>
@@ -137,7 +137,7 @@
             <option value="DEBUG">DEBUG</option>
             <option value="TRACE">TRACE</option>
           </select>
-          <input id="log-filter" placeholder="搜索日志内容…" autocomplete="off">
+          <input id="log-filter" placeholder="搜索日志内容…" aria-label="搜索日志内容" autocomplete="off">
           <label class="check"><input type="checkbox" id="log-live" checked> 自动刷新</label>
           <label class="check"><input type="checkbox" id="log-follow" checked> 跟随最新</label>
           <span class="grow"></span>

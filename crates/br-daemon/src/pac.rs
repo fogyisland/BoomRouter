@@ -83,6 +83,9 @@ pub fn generate(rules: &[Rule], bypass: &[String], default_action: Action, proxy
             Matcher::Process(_) => {
                 script.push_str("  // process: rule skipped: browsers do not expose client process info.\n");
             }
+            Matcher::GeoCn => {
+                script.push_str("  // geoip: rule skipped: PAC cannot evaluate server-side geo tables.\n");
+            }
         }
     }
     script.push_str(&format!(

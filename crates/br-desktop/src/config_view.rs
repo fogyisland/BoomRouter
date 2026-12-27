@@ -17,6 +17,8 @@ use crate::theme::Palette;
 pub struct ConfigViewState {
     /// 新增订阅的 URL 输入。
     pub subscription_input: String,
+    /// 更新订阅时是否经由当前本地代理（默认直连，不走代理）。
+    pub sub_use_proxy: bool,
     /// 协议筛选（空表示全部）。
     pub protocol_filter: String,
     /// 来源筛选（空表示全部）。
@@ -24,24 +26,20 @@ pub struct ConfigViewState {
 }
 
 impl ConfigViewState {
-    /// 渲染配置页。
-    pub fn view(
+    /// 渲染节点协议解析明细（协议分布 + 节点明细表）。
+    pub fn details_view(
         &mut self,
         ui: &mut egui::Ui,
-        command_tx: &mpsc::Sender<UiCommand>,
         palette: &Palette,
-        subscriptions: &[(String, u32)],
         nodes: &[NodeSnapshot],
     ) {
-        self.subscriptions_block(ui, command_tx, palette, subscriptions);
-        ui.add_space(8.0);
         self.protocol_summary(ui, palette, nodes);
         ui.add_space(8.0);
         self.nodes_block(ui, palette, nodes);
     }
 
-    /// 订阅来源管理。
-    fn subscriptions_block(
+    /// 订阅来源管理（支持放在节点页顶部）。
+    pub fn subscriptions_block(
         &mut self,
         ui: &mut egui::Ui,
         command_tx: &mpsc::Sender<UiCommand>,
@@ -76,6 +74,12 @@ impl ConfigViewState {
                             if ui.small_button("移除").clicked() {
                                 let _ = command_tx.send(UiCommand::RemoveSubscription(url.clone()));
                             }
+                            if ui.small_button("更新").clicked() {
+                                let _ = command_tx.send(UiCommand::UpdateSingleSubscription {
+                                    url: url.clone(),
+                                    use_proxy: self.sub_use_proxy,
+                                });
+                            }
                         });
                     });
                 }
@@ -94,8 +98,14 @@ impl ConfigViewState {
                         }
                     }
                     if ui.button("更新全部订阅").clicked() {
-                        let _ = command_tx.send(UiCommand::UpdateSubscriptions);
+                        let _ = command_tx.send(UiCommand::UpdateSubscriptions {
+                            use_proxy: self.sub_use_proxy,
+                        });
                     }
+                    ui.checkbox(&mut self.sub_use_proxy, "更新时走代理")
+                        .on_hover_text(
+                            "默认直连拉取订阅；若订阅地址需要通过当前代理访问，请先启用代理并勾选此项",
+                        );
                 });
             });
     }
@@ -179,35 +189,58 @@ impl ConfigViewState {
                     );
                 });
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
+                let list_height = ui.available_height().max(320.0);
+                egui::ScrollArea::both()
+                    .max_height(list_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for node in self.filtered(nodes) {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&node.name).strong());
-                                theme_chip(ui, palette, &node.protocol);
-                                theme_chip(ui, palette, &node.transport);
-                                theme_chip(ui, palette, &node.security);
-                                if let Some(flow) = &node.flow {
-                                    theme_chip(ui, palette, flow);
-                                }
-                                ui.weak(
-                                    RichText::new(format!("{}:{}", node.server, node.port))
-                                        .small()
-                                        .monospace()
-                                        .color(palette.text_weak),
-                                );
-                                if let Some(source) = &node.source {
-                                    let short = source.rsplit('/').next().unwrap_or(source.as_str());
-                                    ui.weak(
-                                        RichText::new(short)
+                        egui::Grid::new("config_node_details")
+                            .num_columns(4)
+                            .striped(true)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                for node in self.filtered(nodes) {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&node.name).strong())
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(&node.name);
+
+                                    ui.horizontal(|ui| {
+                                        theme_chip(ui, palette, &node.protocol);
+                                        theme_chip(ui, palette, &node.transport);
+                                        theme_chip(ui, palette, &node.security);
+                                        if let Some(flow) = &node.flow {
+                                            theme_chip(ui, palette, flow);
+                                        }
+                                    });
+
+                                    ui.label(
+                                        RichText::new(format!("{}:{}", node.server, node.port))
                                             .small()
+                                            .monospace()
                                             .color(palette.text_weak),
                                     );
+
+                                    if let Some(source) = &node.source {
+                                        let short =
+                                            source.rsplit('/').next().unwrap_or(source.as_str());
+                                        ui.label(
+                                            RichText::new(short)
+                                                .small()
+                                                .color(palette.text_weak),
+                                        )
+                                        .on_hover_text(source);
+                                    } else {
+                                        ui.label(
+                                            RichText::new("(手动)")
+                                                .small()
+                                                .color(palette.text_weak),
+                                        );
+                                    }
+                                    ui.end_row();
                                 }
                             });
-                        }
                     });
             });
     }
@@ -219,8 +252,7 @@ impl ConfigViewState {
         nodes
             .iter()
             .filter(|node| {
-                (!protocol.is_empty() && !node.protocol.to_ascii_lowercase().contains(&protocol))
-                    || (protocol.is_empty())
+                protocol.is_empty() || node.protocol.to_ascii_lowercase().contains(&protocol)
             })
             .filter(|node| {
                 if source.is_empty() {

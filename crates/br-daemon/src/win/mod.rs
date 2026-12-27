@@ -204,3 +204,21 @@ pub fn process_name_for_socket(
         Ok(None)
     }
 }
+
+/// 通过 TUN 捕获的出站四元组（客户端本地 IP:Port → 远端 IP:Port）反查进程名。
+pub fn process_name_for_outbound_flow(
+    src_ip: std::net::Ipv4Addr,
+    src_port: u16,
+    dst_ip: std::net::Ipv4Addr,
+    dst_port: u16,
+) -> Result<Option<String>> {
+    #[cfg(windows)]
+    {
+        process::name_for_outbound_flow(src_ip, src_port, dst_ip, dst_port)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (src_ip, src_port, dst_ip, dst_port);
+        Ok(None)
+    }
+}

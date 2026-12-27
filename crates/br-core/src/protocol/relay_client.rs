@@ -8,8 +8,7 @@
 
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::config::{NodeConfig, ProtocolAuth};
 use crate::error::{Error, Result};
@@ -36,17 +35,19 @@ pub async fn connect(
 
     // 1) 申请票据（目标由本次连接指定）。
     let ticket = request_ticket(auth, node, deadline).await?;
-    let data_plane = ticket.data_plane.clone();
 
-    // 2) 连接数据面并完成握手。
-    let mut stream = match tokio::time::timeout_at(deadline, TcpStream::connect(&data_plane)).await {
+    // 2) 连接数据面（控制面下发 TLS 指纹时走 pin 证书的 TLS）并完成握手。
+    let mut stream = match tokio::time::timeout_at(
+        deadline,
+        crate::pool::relay_tls::connect(&ticket.data_plane, Some(ticket.tls_sha256.as_str())),
+    )
+    .await
+    {
         Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            return Err(Error::Io(error).context("relay data plane connect"));
-        }
+        Ok(Err(error)) => return Err(error),
         Err(_) => return Err(Error::Timeout.context("relay data plane connect")),
     };
-    let _ = stream.set_nodelay(true);
+    stream.set_nodelay(true);
 
     let target = format_target(address, port);
     let handshake = format!("TICKET {}\nTARGET {}\n", ticket.ticket, target);
@@ -82,6 +83,8 @@ pub async fn connect(
 struct Ticket {
     ticket: String,
     data_plane: String,
+    /// 数据面 TLS 证书指纹（空表示服务端未启用 TLS）。
+    tls_sha256: String,
 }
 
 /// 向中继控制面申请隧道票据。
@@ -145,7 +148,17 @@ async fn request_ticket(
         .filter(|text| !text.is_empty())
         .ok_or_else(|| Error::protocol("relay ticket response missing 'relay.url'"))?
         .to_string();
-    Ok(Ticket { ticket, data_plane })
+    let tls_sha256 = value
+        .get("relay")
+        .and_then(|relay| relay.get("tls_sha256"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok(Ticket {
+        ticket,
+        data_plane,
+        tls_sha256,
+    })
 }
 
 /// 目标地址文本（`host:port`）。
@@ -163,7 +176,10 @@ fn format_target(address: &Address, port: u16) -> String {
 }
 
 /// 读取一行（以 `\n` 结束），最多 4 KiB。
-async fn read_line(stream: &mut TcpStream, deadline: tokio::time::Instant) -> Result<String> {
+async fn read_line<S>(stream: &mut S, deadline: tokio::time::Instant) -> Result<String>
+where
+    S: AsyncRead + Unpin,
+{
     let mut line: Vec<u8> = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     loop {

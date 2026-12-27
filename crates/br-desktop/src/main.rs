@@ -17,6 +17,7 @@ mod api;
 mod app;
 mod backend;
 mod config_view;
+mod daemon;
 mod fonts;
 mod icon;
 mod json;
@@ -25,15 +26,7 @@ mod theme;
 mod tray;
 
 fn main() -> Result<(), String> {
-    let config_path = match config_path()? {
-        Some(path) => path,
-        None => {
-            return Err(
-                "找不到 br.conf：请用 --config <路径> 指定，或先运行 daemon 生成配置"
-                    .to_string(),
-            );
-        }
-    };
+    let config_path = daemon::ensure_config_path()?;
     let config = Config::load(&config_path)
         .map_err(|error| format!("读取配置 {}: {error}", config_path.display()))?;
 
@@ -59,8 +52,8 @@ fn main() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title("BoomingRouter")
             .with_icon(window_icon)
-            .with_inner_size([860.0, 580.0])
-            .with_min_inner_size([680.0, 440.0]),
+            .with_inner_size([1040.0, 700.0])
+            .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -71,32 +64,11 @@ fn main() -> Result<(), String> {
             // 全局视觉主题（深/浅色，圆角控件，统一配色）。
             theme::apply(&creator.egui_ctx, theme_mode);
             // 后台桥接需要 egui 上下文来在推送事件后唤醒界面重绘。
-            let (command_tx, event_rx) = backend::spawn(client, creator.egui_ctx.clone());
+            let (command_tx, event_rx) =
+                backend::spawn(client, config_path, creator.egui_ctx.clone());
             let app = app::DesktopApp::new(command_tx, event_rx, tray_rx, prefs_path, theme_mode);
             Ok(Box::new(app))
         }),
     )
     .map_err(|error| format!("GUI 启动失败: {error}"))
-}
-
-/// 解析配置路径：`--config <路径>` 优先，否则用 `%APPDATA%\BoomingRouter\br.conf`。
-fn config_path() -> Result<Option<PathBuf>, String> {
-    let args: Vec<String> = std::env::args().collect();
-    if let Some(position) = args.iter().position(|arg| arg == "--config") {
-        let path = args
-            .get(position + 1)
-            .ok_or_else(|| "--config 参数缺少路径".to_string())?;
-        return Ok(Some(PathBuf::from(path)));
-    }
-    // 依次尝试可执行文件目录与 %APPDATA%（与 WPF 客户端一致）。
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("br.conf"));
-        }
-    }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        candidates.push(PathBuf::from(&appdata).join("BoomingRouter").join("br.conf"));
-    }
-    Ok(candidates.into_iter().find(|path| path.is_file()))
 }

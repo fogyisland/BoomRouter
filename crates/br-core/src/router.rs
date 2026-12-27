@@ -8,8 +8,9 @@
 //! - `keyword:google`：包含子串（大小写不敏感）
 //! - `ip:10.0.0.0/8`、`ip:2001:db8::/32`：CIDR 匹配目标 IP
 //! - `port:443`、`port:8000-9000`：端口或闭区间匹配
+//! - `geoip:cn`：内置中国 IPv4 地址段（见 [`crate::geoip`]，数据随二进制发布）
 //!
-//! 不支持 `regexp:` / `geosite:` / `geoip:` 等需要外部数据源的写法，
+//! 不支持 `regexp:` / `geosite:` 及其他 `geoip:` 国家等需要外部数据源的写法，
 //! 遇到时在解析阶段直接报错，避免运行期静默失效。
 
 use std::fmt;
@@ -138,6 +139,8 @@ pub enum Matcher {
     Port { start: u16, end: u16 },
     /// 按客户端进程名匹配（`process:chrome.exe`）
     Process(String),
+    /// 按内置国家地址段匹配（当前仅支持 `geoip:cn`，数据见 [`crate::geoip`]）
+    GeoCn,
 }
 
 impl Matcher {
@@ -188,6 +191,15 @@ impl Matcher {
                 Ok(Matcher::Port { start, end })
             }
             "process" | "proc" => Ok(Matcher::Process(value.to_ascii_lowercase())),
+            "geoip" => {
+                if value.eq_ignore_ascii_case("cn") {
+                    Ok(Matcher::GeoCn)
+                } else {
+                    Err(Error::unsupported(format!(
+                        "route matcher {text:?}: only geoip:cn is supported"
+                    )))
+                }
+            }
             other => Err(Error::unsupported(format!(
                 "route matcher kind {other:?} is not supported"
             ))),
@@ -204,13 +216,17 @@ impl Matcher {
                         && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
             }
             Matcher::DomainKeyword(keyword) => host.contains(keyword.as_str()),
-            Matcher::Ip(_) | Matcher::Port { .. } | Matcher::Process(_) => false,
+            Matcher::Ip(_) | Matcher::Port { .. } | Matcher::Process(_) | Matcher::GeoCn => false,
         }
     }
 
     fn matches_ip(&self, address: IpAddr) -> bool {
         match self {
             Matcher::Ip(cidr) => cidr.contains(address),
+            Matcher::GeoCn => match address {
+                IpAddr::V4(ip) => crate::geoip::is_china_ipv4(ip),
+                IpAddr::V6(_) => false,
+            },
             _ => false,
         }
     }
@@ -245,6 +261,7 @@ impl fmt::Display for Matcher {
             Matcher::Port { start, end } if start == end => write!(f, "port:{start}"),
             Matcher::Port { start, end } => write!(f, "port:{start}-{end}"),
             Matcher::Process(value) => write!(f, "process:{value}"),
+            Matcher::GeoCn => write!(f, "geoip:cn"),
         }
     }
 }
@@ -334,7 +351,7 @@ impl Router {
                         .map(|value| rule.matcher.matches_domain(value))
                         .unwrap_or(false)
                 }
-                Matcher::Ip(_) => target
+                Matcher::Ip(_) | Matcher::GeoCn => target
                     .ip
                     .map(|address| rule.matcher.matches_ip(address))
                     .unwrap_or(false),
@@ -475,10 +492,60 @@ mod tests {
             Matcher::parse("geosite:cn"),
             Err(Error::Unsupported(_))
         ));
+        assert!(matches!(
+            Matcher::parse("geoip:jp"),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(Matcher::parse("geoip:cn").unwrap(), Matcher::GeoCn);
         assert!(Matcher::parse("port:9000-8000").is_err());
         assert!(Matcher::parse("port:70000").is_err());
         assert!(Matcher::parse("domain:").is_err());
         assert!(Matcher::parse("domain").is_err());
+    }
+
+    #[test]
+    fn geoip_cn_routes_china_ipv4_direct() {
+        let router = Router::new(
+            vec![Rule::new(Matcher::GeoCn, Action::Direct)],
+            Action::Proxy,
+        );
+        let china: IpAddr = "223.5.5.5".parse().unwrap();
+        let foreign: IpAddr = "8.8.8.8".parse().unwrap();
+        assert_eq!(
+            router.route(&Target {
+                host: None,
+                ip: Some(china),
+                port: 443,
+                process: None,
+            }),
+            Action::Direct
+        );
+        assert_eq!(
+            router.route(&Target {
+                host: None,
+                ip: Some(foreign),
+                port: 443,
+                process: None,
+            }),
+            Action::Proxy
+        );
+        // IPv6 目标不命中 geoip:cn，落到默认动作。
+        let v6: IpAddr = "2606:4700::1111".parse().unwrap();
+        assert_eq!(
+            router.route(&Target {
+                host: None,
+                ip: Some(v6),
+                port: 443,
+                process: None,
+            }),
+            Action::Proxy
+        );
+    }
+
+    #[test]
+    fn geoip_cn_display_round_trips() {
+        let rule = Rule::parse("geoip:cn direct").unwrap();
+        assert_eq!(rule.to_string(), "geoip:cn direct");
     }
 
     #[test]

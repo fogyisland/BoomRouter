@@ -4,10 +4,10 @@
 //! 非 Windows 平台提供空实现，返回 `None` 保持接口一致。
 
 #[cfg(windows)]
-pub use self::windows_impl::{TrayEvent, spawn};
+pub use self::windows_impl::{register_ctx, set_web_url, spawn, TrayEvent};
 
 #[cfg(not(windows))]
-pub use self::other_impl::{TrayEvent, spawn};
+pub use self::other_impl::{register_ctx, set_web_url, spawn, TrayEvent};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -40,7 +40,31 @@ mod windows_impl {
     /// 托盘事件发送端（消息窗口过程线程访问）。
     static EVENT_TX: OnceLock<mpsc::Sender<TrayEvent>> = OnceLock::new();
     /// 网页管理面板 URL（来自 br.conf 的 api 地址，启动时注入）。
-    static WEB_URL: OnceLock<String> = OnceLock::new();
+    static WEB_URL: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
+    /// egui 上下文（窗口隐藏到托盘时用于立即唤醒 UI 线程处理 Show/Exit 事件）。
+    static UI_CTX: OnceLock<egui::Context> = OnceLock::new();
+
+    /// 注册 egui 上下文，便于托盘事件立即触发重绘。
+    pub fn register_ctx(ctx: &egui::Context) {
+        let _ = UI_CTX.set(ctx.clone());
+    }
+
+    fn send_tray_event(event: TrayEvent) {
+        if let Some(event_tx) = EVENT_TX.get() {
+            let _ = event_tx.send(event);
+        }
+        if let Some(ctx) = UI_CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// 动态更新托盘「打开网页面板」目标 URL（例如用户在设置里改了控制接口端口后）。
+    pub fn set_web_url(web_url: &str) {
+        let lock = WEB_URL.get_or_init(|| std::sync::Mutex::new(String::new()));
+        if let Ok(mut guard) = lock.lock() {
+            *guard = web_url.to_string();
+        }
+    }
 
     /// 托盘事件。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +80,7 @@ mod windows_impl {
     /// `web_url` 是网页管理面板地址（如 `http://127.0.0.1:19091/ui`），
     /// 右键菜单「打开网页面板」用它调起默认浏览器。
     pub fn spawn(web_url: &str) -> mpsc::Receiver<TrayEvent> {
-        let _ = WEB_URL.set(web_url.to_string());
+        set_web_url(web_url);
         let (event_tx, event_rx) = mpsc::channel::<TrayEvent>();
         EVENT_TX
             .set(event_tx)
@@ -195,9 +219,7 @@ mod windows_impl {
                 // 左键单击 / 双击唤出主窗口；右键弹菜单。
                 let mouse = (lparam.0 as u32) & 0xFFFF;
                 if mouse == WM_LBUTTONUP || mouse == WM_LBUTTONDBLCLK {
-                    if let Some(event_tx) = EVENT_TX.get() {
-                        let _ = event_tx.send(TrayEvent::Show);
-                    }
+                    send_tray_event(TrayEvent::Show);
                 } else if mouse == WM_RBUTTONUP {
                     show_context_menu(hwnd);
                 }
@@ -206,16 +228,17 @@ mod windows_impl {
             WM_COMMAND => {
                 let item = (wparam.0 & 0xFFFF) as u16;
                 match item {
-                    MENU_SHOW => {
-                        if let Some(event_tx) = EVENT_TX.get() {
-                            let _ = event_tx.send(TrayEvent::Show);
-                        }
-                    }
+                    MENU_SHOW => send_tray_event(TrayEvent::Show),
                     MENU_WEB => open_web_panel(),
                     MENU_EXIT => {
-                        if let Some(event_tx) = EVENT_TX.get() {
-                            let _ = event_tx.send(TrayEvent::Exit);
-                        }
+                        let _ = remove_tray_icon(hwnd);
+                        send_tray_event(TrayEvent::Exit);
+                        PostQuitMessage(0);
+                        // 若主窗口处于隐藏状态导致 eframe 未立即退出，1.5s 后兜底结束进程（留足停止 daemon 的时间）。
+                        std::thread::spawn(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                            std::process::exit(0);
+                        });
                     }
                     _ => {}
                 }
@@ -231,7 +254,11 @@ mod windows_impl {
 
     /// 用默认浏览器打开网页管理面板。
     fn open_web_panel() {
-        let Some(url) = WEB_URL.get() else {
+        let url = WEB_URL
+            .get()
+            .and_then(|lock| lock.lock().ok().map(|g| g.clone()))
+            .filter(|s| !s.is_empty());
+        let Some(url) = url else {
             eprintln!("打开网页面板失败: URL 未初始化");
             return;
         };
@@ -296,6 +323,10 @@ mod other_impl {
         Show,
         Exit,
     }
+
+    pub fn register_ctx(_ctx: &egui::Context) {}
+
+    pub fn set_web_url(_web_url: &str) {}
 
     /// 非 Windows 平台没有 Shell_NotifyIcon，明确不支持。
     pub fn spawn(web_url: &str) -> mpsc::Receiver<TrayEvent> {

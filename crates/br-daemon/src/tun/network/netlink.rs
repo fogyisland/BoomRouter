@@ -12,7 +12,7 @@
 //! 消息体构造与解析见 `netlink_msg.rs`。
 use std::ffi::{CStr, CString};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::os::raw::c_int;
 
 use br_core::error::{Error, Result};
@@ -93,8 +93,8 @@ impl Netlink {
         self.request(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, &body, "link up")
     }
 
-    /// 为接口添加（或替换）IPv4 地址。
-    pub fn add_address(&mut self, index: u32, address: Ipv4Addr, prefix: u8) -> Result<()> {
+    /// 为接口添加（或替换）地址（IPv4 / IPv6 通用）。
+    pub fn add_address(&mut self, index: u32, address: IpAddr, prefix: u8) -> Result<()> {
         let body = address_body(index, address, prefix);
         self.request(
             RTM_NEWADDR,
@@ -104,8 +104,8 @@ impl Netlink {
         )
     }
 
-    /// 删除接口上的 IPv4 地址。
-    pub fn delete_address(&mut self, index: u32, address: Ipv4Addr, prefix: u8) -> Result<()> {
+    /// 删除接口上的地址（IPv4 / IPv6 通用）。
+    pub fn delete_address(&mut self, index: u32, address: IpAddr, prefix: u8) -> Result<()> {
         let body = address_body(index, address, prefix);
         self.request(
             RTM_DELADDR,
@@ -115,16 +115,18 @@ impl Netlink {
         )
     }
 
-    /// 替换路由（默认路由或 /32 主机路由）。
+    /// 替换路由（默认路由或主机路由，IPv4 / IPv6 通用）。
+    #[allow(clippy::too_many_arguments)]
     pub fn replace_route(
         &mut self,
         index: u32,
         table: u32,
-        destination: Option<Ipv4Addr>,
+        family: u8,
+        destination: Option<IpAddr>,
         prefix: u8,
-        gateway: Option<Ipv4Addr>,
+        gateway: Option<IpAddr>,
     ) -> Result<()> {
-        let body = route_body(index, table, destination, prefix, gateway);
+        let body = route_body(index, table, family, destination, prefix, gateway);
         self.request(
             RTM_NEWROUTE,
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
@@ -133,16 +135,18 @@ impl Netlink {
         )
     }
 
-    /// 删除路由。
+    /// 删除路由（IPv4 / IPv6 通用）。
+    #[allow(clippy::too_many_arguments)]
     pub fn delete_route(
         &mut self,
         index: u32,
         table: u32,
-        destination: Option<Ipv4Addr>,
+        family: u8,
+        destination: Option<IpAddr>,
         prefix: u8,
-        gateway: Option<Ipv4Addr>,
+        gateway: Option<IpAddr>,
     ) -> Result<()> {
-        let body = route_body(index, table, destination, prefix, gateway);
+        let body = route_body(index, table, family, destination, prefix, gateway);
         self.request(
             RTM_DELROUTE,
             NLM_F_REQUEST | NLM_F_ACK,
@@ -151,9 +155,15 @@ impl Netlink {
         )
     }
 
-    /// 添加策略规则（可按优先级、路由表与入接口匹配）。
-    pub fn add_rule(&mut self, preference: u32, table: u32, iif: Option<&str>) -> Result<()> {
-        let body = rule_body(preference, table, iif);
+    /// 添加策略规则（可按优先级、路由表、入接口与地址族匹配）。
+    pub fn add_rule(
+        &mut self,
+        preference: u32,
+        table: u32,
+        iif: Option<&str>,
+        family: u8,
+    ) -> Result<()> {
+        let body = rule_body(preference, table, iif, family);
         self.request(
             RTM_NEWRULE,
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
@@ -162,9 +172,15 @@ impl Netlink {
         )
     }
 
-    /// 删除策略规则。
-    pub fn delete_rule(&mut self, preference: u32, table: u32, iif: Option<&str>) -> Result<()> {
-        let body = rule_body(preference, table, iif);
+    /// 删除策略规则（可按优先级、路由表、入接口与地址族匹配）。
+    pub fn delete_rule(
+        &mut self,
+        preference: u32,
+        table: u32,
+        iif: Option<&str>,
+        family: u8,
+    ) -> Result<()> {
+        let body = rule_body(preference, table, iif, family);
         self.request(
             RTM_DELRULE,
             NLM_F_REQUEST | NLM_F_ACK,
@@ -196,12 +212,12 @@ impl Netlink {
         Some(text.to_string())
     }
 
-    /// 导出当前所有 IPv4 路由（用于查找上游默认出口）。
+    /// 导出当前所有路由（IPv4 + IPv6，用于查找上游默认出口）。
     pub fn dump_routes(&mut self) -> Result<Vec<RouteEntry>> {
         self.seq = self.seq.wrapping_add(1);
         let sequence = self.seq;
         let mut body = Vec::with_capacity(RTMSG_LEN);
-        body.extend_from_slice(&[libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 0]);
+        body.extend_from_slice(&[libc::AF_UNSPEC as u8, 0, 0, 0, 0, 0, 0, 0]);
         body.extend_from_slice(&0u32.to_ne_bytes());
         self.send(
             RTM_GETROUTE,

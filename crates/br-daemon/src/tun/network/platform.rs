@@ -4,7 +4,7 @@
 //! 避免子进程带来的本地化与权限问题。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use br_core::error::{Error, Result};
 use windows::core::PCSTR;
@@ -17,11 +17,11 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{
-    AF_INET, IN_ADDR, MIB_IPPROTO_NETMGMT, NL_DAD_STATE, NL_PREFIX_ORIGIN, NL_ROUTE_ORIGIN,
-    NL_SUFFIX_ORIGIN, SOCKADDR_INET, SOCKADDR_IN,
+    AF_INET, AF_INET6, IN6_ADDR, IN_ADDR, MIB_IPPROTO_NETMGMT, NL_DAD_STATE, NL_PREFIX_ORIGIN,
+    NL_ROUTE_ORIGIN, NL_SUFFIX_ORIGIN, SOCKADDR_INET, SOCKADDR_IN, SOCKADDR_IN6,
 };
 
-use super::NetworkConfig;
+use super::{NetworkConfig, IPV6_ADDRESS, IPV6_PREFIX};
 
 /// 路由来源：由本程序手动添加。
 const ROUTE_ORIGIN_NETMGMT: NL_ROUTE_ORIGIN = NL_ROUTE_ORIGIN(0);
@@ -35,8 +35,12 @@ const DAD_STATE_PREFERRED: NL_DAD_STATE = NL_DAD_STATE(0);
 const LIFETIME_FOREVER: u32 = 0xFFFF_FFFF;
 /// 用于探测物理出口的目标地址（安装 TUN 路由之前查询）。
 const PROBE_TARGET: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
-/// 主机路由的前缀长度。
+/// 用于探测 IPv6 物理出口的目标地址。
+const PROBE_TARGET_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888);
+/// IPv4 主机路由的前缀长度。
 const HOST_PREFIX_LENGTH: u8 = 32;
+/// IPv6 主机路由的前缀长度。
+const HOST_PREFIX_LENGTH_V6: u8 = 128;
 
 /// 已应用的适配器网络配置；释放时回滚。
 pub struct Guard {
@@ -54,6 +58,16 @@ pub struct Guard {
     upstream: Option<(u32, Ipv4Addr)>,
     /// 接口原来的度量值，关闭时恢复。
     original_metric: Option<u32>,
+    /// IPv6 地址行（双栈时才有）。
+    ipv6_address_row: Option<MIB_UNICASTIPADDRESS_ROW>,
+    /// IPv6 默认路由行（`::/0`，双栈时才有）。
+    ipv6_default_route: Option<MIB_IPFORWARD_ROW2>,
+    /// 安装 TUN 路由之前捕获的 IPv6 物理默认出口。
+    ipv6_upstream: Option<(u32, Ipv6Addr)>,
+    /// IPv6 绕过地址对应的物理出口。
+    ipv6_upstream_cache: HashMap<Ipv6Addr, (u32, Ipv6Addr)>,
+    /// 接口原来的 IPv6 度量值，关闭时恢复。
+    original_ipv6_metric: Option<u32>,
 }
 
 impl Guard {
@@ -62,15 +76,8 @@ impl Guard {
         self.interface_index
     }
 
-    /// 更新回环规避的地址集合（切换代理节点后调用）。
+    /// 更新回环规避的地址集合（切换代理节点后调用，IPv4 / IPv6）。
     pub fn update_bypass(&mut self, addresses: &[IpAddr]) -> Result<()> {
-        let wanted: Vec<Ipv4Addr> = addresses
-            .iter()
-            .filter_map(|address| match address {
-                IpAddr::V4(value) => Some(*value),
-                IpAddr::V6(_) => None,
-            })
-            .collect();
         // 先删掉旧的路由，避免同一地址出现两条记录。
         let stale = std::mem::take(&mut self.bypass_routes);
         for route in stale {
@@ -79,10 +86,32 @@ impl Guard {
                 br_core::warn!("failed to remove a bypass route: {}", code.0);
             }
         }
-        self.upstream_cache.retain(|address, _| wanted.contains(address));
-        for address in wanted {
+        let wanted_v4: Vec<Ipv4Addr> = addresses
+            .iter()
+            .filter_map(|address| match address {
+                IpAddr::V4(value) => Some(*value),
+                IpAddr::V6(_) => None,
+            })
+            .collect();
+        self.upstream_cache.retain(|address, _| wanted_v4.contains(address));
+        for address in wanted_v4 {
             if let Err(error) = self.add_bypass(address) {
                 br_core::warn!("failed to add a bypass route for {address}: {error}");
+            }
+        }
+        // IPv6 绕过路由只有在捕获过 IPv6 物理出口时才有意义。
+        let wanted_v6: Vec<Ipv6Addr> = addresses
+            .iter()
+            .filter_map(|address| match address {
+                IpAddr::V6(value) if self.ipv6_upstream.is_some() => Some(*value),
+                _ => None,
+            })
+            .collect();
+        self.ipv6_upstream_cache
+            .retain(|address, _| wanted_v6.contains(address));
+        for address in wanted_v6 {
+            if let Err(error) = self.add_bypass_v6(address) {
+                br_core::warn!("failed to add an ipv6 bypass route for {address}: {error}");
             }
         }
         Ok(())
@@ -96,7 +125,7 @@ impl Guard {
             None => {
                 // 注意：TUN 的默认路由装好之后，最佳路由会指向 TUN 自己，
                 // 这时必须改用启动时捕获的物理出口，否则会形成回环。
-                let resolved = best_route(address).ok().and_then(|route| {
+                let resolved = best_route(IpAddr::V4(address)).ok().and_then(|route| {
                     if route.InterfaceIndex == self.interface_index {
                         return None;
                     }
@@ -116,20 +145,12 @@ impl Guard {
                 entry
             }
         };
-        let row = MIB_IPFORWARD_ROW2 {
-            InterfaceIndex: interface_index,
-            DestinationPrefix: IP_ADDRESS_PREFIX {
-                Prefix: sockaddr_in(address),
-                PrefixLength: HOST_PREFIX_LENGTH,
-            },
-            NextHop: sockaddr_in(next_hop),
-            Metric: 1,
-            Protocol: MIB_IPPROTO_NETMGMT,
-            Origin: ROUTE_ORIGIN_NETMGMT,
-            ValidLifetime: LIFETIME_FOREVER,
-            PreferredLifetime: LIFETIME_FOREVER,
-            ..Default::default()
-        };
+        let row = host_route_row(
+            interface_index,
+            sockaddr_in(IpAddr::V4(address)),
+            HOST_PREFIX_LENGTH,
+            sockaddr_in(IpAddr::V4(next_hop)),
+        );
         let code = unsafe { CreateIpForwardEntry2(&row) };
         if code != WIN32_ERROR(0) {
             return Err(Error::internal(format!(
@@ -139,6 +160,70 @@ impl Guard {
         }
         self.bypass_routes.push(row);
         Ok(())
+    }
+
+    /// 为一个 IPv6 地址添加绕过 TUN 的 `/128` 主机路由。
+    fn add_bypass_v6(&mut self, address: Ipv6Addr) -> Result<()> {
+        let cached = self.ipv6_upstream_cache.get(&address).copied();
+        let (interface_index, next_hop) = match cached {
+            Some(entry) => entry,
+            None => {
+                let resolved = best_route(IpAddr::V6(address)).ok().and_then(|route| {
+                    if route.InterfaceIndex == self.interface_index {
+                        return None;
+                    }
+                    let next_hop =
+                        ipv6_from_sockaddr(&route.NextHop).unwrap_or(Ipv6Addr::UNSPECIFIED);
+                    Some((route.InterfaceIndex, next_hop))
+                });
+                let entry = match resolved {
+                    Some(entry) => entry,
+                    None => self.ipv6_upstream.ok_or_else(|| {
+                        Error::internal(format!("no usable route to {address}"))
+                    })?,
+                };
+                self.ipv6_upstream_cache.insert(address, entry);
+                entry
+            }
+        };
+        let row = host_route_row(
+            interface_index,
+            sockaddr_in6(address),
+            HOST_PREFIX_LENGTH_V6,
+            sockaddr_in6(next_hop),
+        );
+        let code = unsafe { CreateIpForwardEntry2(&row) };
+        if code != WIN32_ERROR(0) {
+            return Err(Error::internal(format!(
+                "CreateIpForwardEntry2 failed for {address}: {}",
+                code.0
+            )));
+        }
+        self.bypass_routes.push(row);
+        Ok(())
+    }
+}
+
+/// 构造一条主机路由行（IPv4 / IPv6 通用）。
+fn host_route_row(
+    interface_index: u32,
+    prefix: SOCKADDR_INET,
+    prefix_length: u8,
+    next_hop: SOCKADDR_INET,
+) -> MIB_IPFORWARD_ROW2 {
+    MIB_IPFORWARD_ROW2 {
+        InterfaceIndex: interface_index,
+        DestinationPrefix: IP_ADDRESS_PREFIX {
+            Prefix: prefix,
+            PrefixLength: prefix_length,
+        },
+        NextHop: next_hop,
+        Metric: 1,
+        Protocol: MIB_IPPROTO_NETMGMT,
+        Origin: ROUTE_ORIGIN_NETMGMT,
+        ValidLifetime: LIFETIME_FOREVER,
+        PreferredLifetime: LIFETIME_FOREVER,
+        ..Default::default()
     }
 }
 
@@ -159,7 +244,22 @@ impl Drop for Guard {
             br_core::warn!("failed to remove the tun address: {}", code.0);
         }
         if let Some(metric) = self.original_metric {
-            restore_interface_metric(self.interface_index, metric);
+            restore_interface_metric(self.interface_index, metric, AF_INET);
+        }
+        if let Some(route) = self.ipv6_default_route.take() {
+            let code = unsafe { DeleteIpForwardEntry2(&route) };
+            if code != WIN32_ERROR(0) {
+                br_core::warn!("failed to remove the tun ipv6 default route: {}", code.0);
+            }
+        }
+        if let Some(row) = self.ipv6_address_row.take() {
+            let code = unsafe { DeleteUnicastIpAddressEntry(&row) };
+            if code != WIN32_ERROR(0) {
+                br_core::warn!("failed to remove the tun ipv6 address: {}", code.0);
+            }
+        }
+        if let Some(metric) = self.original_ipv6_metric {
+            restore_interface_metric(self.interface_index, metric, AF_INET6);
         }
     }
 }
@@ -170,7 +270,7 @@ pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result
     br_core::info!("tun interface {adapter:?} resolved to index {interface_index}");
 
     // 1) 先捕获物理出口：此时系统里还没有 TUN 的默认路由。
-    let upstream = match best_route(PROBE_TARGET) {
+    let upstream = match best_route(IpAddr::V4(PROBE_TARGET)) {
         Ok(route) => {
             let next_hop = ipv4_from_sockaddr(&route.NextHop).unwrap_or(Ipv4Addr::UNSPECIFIED);
             Some((route.InterfaceIndex, next_hop))
@@ -180,23 +280,54 @@ pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result
             None
         }
     };
+    let ipv6_upstream = if config.ipv6 {
+        match best_route(IpAddr::V6(PROBE_TARGET_V6)) {
+            Ok(route) => {
+                let next_hop =
+                    ipv6_from_sockaddr(&route.NextHop).unwrap_or(Ipv6Addr::UNSPECIFIED);
+                Some((route.InterfaceIndex, next_hop))
+            }
+            Err(error) => {
+                br_core::warn!("no physical ipv6 default route, ipv6 disabled: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // 2) 同样在默认路由装好之前，解析每个绕过地址真正使用的出口。
     let mut upstream_cache: HashMap<Ipv4Addr, (u32, Ipv4Addr)> = HashMap::new();
     for address in bypass {
         let IpAddr::V4(address) = address else { continue };
-        if let Ok(route) = best_route(*address) {
+        if let Ok(route) = best_route(IpAddr::V4(*address)) {
             let next_hop = ipv4_from_sockaddr(&route.NextHop).unwrap_or(Ipv4Addr::UNSPECIFIED);
             upstream_cache.insert(*address, (route.InterfaceIndex, next_hop));
         }
     }
+    let mut ipv6_upstream_cache: HashMap<Ipv6Addr, (u32, Ipv6Addr)> = HashMap::new();
+    if ipv6_upstream.is_some() {
+        for address in bypass {
+            let IpAddr::V6(address) = address else { continue };
+            if let Ok(route) = best_route(IpAddr::V6(*address)) {
+                let next_hop =
+                    ipv6_from_sockaddr(&route.NextHop).unwrap_or(Ipv6Addr::UNSPECIFIED);
+                ipv6_upstream_cache.insert(*address, (route.InterfaceIndex, next_hop));
+            }
+        }
+    }
 
     // 3) 调低接口度量值，让 TUN 的默认路由优先于物理网卡。
-    let original_metric = lower_interface_metric(interface_index, config.interface_metric);
+    let original_metric = lower_interface_metric(interface_index, config.interface_metric, AF_INET);
+    let original_ipv6_metric = if config.ipv6 {
+        lower_interface_metric(interface_index, config.interface_metric, AF_INET6)
+    } else {
+        None
+    };
 
     // 4) 配置适配器地址。
     let address_row = MIB_UNICASTIPADDRESS_ROW {
-        Address: sockaddr_in(config.address),
+        Address: sockaddr_in(IpAddr::V4(config.address)),
         InterfaceIndex: interface_index,
         PrefixOrigin: PREFIX_ORIGIN_MANUAL,
         SuffixOrigin: SUFFIX_ORIGIN_MANUAL,
@@ -211,23 +342,52 @@ pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result
     let _ = unsafe { DeleteUnicastIpAddressEntry(&address_row) };
     let code = unsafe { CreateUnicastIpAddressEntry(&address_row) };
     if code != WIN32_ERROR(0) {
-        if let Some(metric) = original_metric {
-            restore_interface_metric(interface_index, metric);
-        }
+        restore_metrics(original_metric, original_ipv6_metric, interface_index);
         return Err(Error::internal(format!(
             "failed to assign {} to the tun interface: {}",
             config.address, code.0
         )));
     }
 
+    // 4b) IPv6 双栈：为适配器配置 ULA 地址。
+    let ipv6_address_row = if config.ipv6 {
+        let row = MIB_UNICASTIPADDRESS_ROW {
+            Address: sockaddr_in6(IPV6_ADDRESS),
+            InterfaceIndex: interface_index,
+            PrefixOrigin: PREFIX_ORIGIN_MANUAL,
+            SuffixOrigin: SUFFIX_ORIGIN_MANUAL,
+            ValidLifetime: LIFETIME_FOREVER,
+            PreferredLifetime: LIFETIME_FOREVER,
+            OnLinkPrefixLength: IPV6_PREFIX,
+            SkipAsSource: false,
+            DadState: DAD_STATE_PREFERRED,
+            ..Default::default()
+        };
+        let _ = unsafe { DeleteUnicastIpAddressEntry(&row) };
+        let code = unsafe { CreateUnicastIpAddressEntry(&row) };
+        match code {
+            WIN32_ERROR(0) => Some(row),
+            _ => {
+                br_core::warn!(
+                    "failed to assign {IPV6_ADDRESS} to the tun interface: {} (falling back to ipv4 only)",
+                    code.0
+                );
+                restore_metrics(original_metric, original_ipv6_metric, interface_index);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // 5) 添加默认路由。
     let default_route = MIB_IPFORWARD_ROW2 {
         InterfaceIndex: interface_index,
         DestinationPrefix: IP_ADDRESS_PREFIX {
-            Prefix: sockaddr_in(Ipv4Addr::UNSPECIFIED),
+            Prefix: sockaddr_in(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             PrefixLength: 0,
         },
-        NextHop: sockaddr_in(Ipv4Addr::UNSPECIFIED),
+        NextHop: sockaddr_in(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
         Metric: config.route_metric,
         Protocol: MIB_IPPROTO_NETMGMT,
         Origin: ROUTE_ORIGIN_NETMGMT,
@@ -238,14 +398,46 @@ pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result
     let code = unsafe { CreateIpForwardEntry2(&default_route) };
     if code != WIN32_ERROR(0) {
         let _ = unsafe { DeleteUnicastIpAddressEntry(&address_row) };
-        if let Some(metric) = original_metric {
-            restore_interface_metric(interface_index, metric);
+        if let Some(row) = &ipv6_address_row {
+            let _ = unsafe { DeleteUnicastIpAddressEntry(row) };
         }
+        restore_metrics(original_metric, original_ipv6_metric, interface_index);
         return Err(Error::internal(format!(
             "failed to install the tun default route: {}",
             code.0
         )));
     }
+
+    // 5b) IPv6 双栈：添加 `::/0` 默认路由（地址已就绪时）。
+    let ipv6_default_route = if ipv6_address_row.is_some() {
+        let route = MIB_IPFORWARD_ROW2 {
+            InterfaceIndex: interface_index,
+            DestinationPrefix: IP_ADDRESS_PREFIX {
+                Prefix: sockaddr_in6(Ipv6Addr::UNSPECIFIED),
+                PrefixLength: 0,
+            },
+            NextHop: sockaddr_in6(Ipv6Addr::UNSPECIFIED),
+            Metric: config.route_metric,
+            Protocol: MIB_IPPROTO_NETMGMT,
+            Origin: ROUTE_ORIGIN_NETMGMT,
+            ValidLifetime: LIFETIME_FOREVER,
+            PreferredLifetime: LIFETIME_FOREVER,
+            ..Default::default()
+        };
+        let code = unsafe { CreateIpForwardEntry2(&route) };
+        match code {
+            WIN32_ERROR(0) => Some(route),
+            _ => {
+                br_core::warn!(
+                    "failed to install the tun ipv6 default route: {} (falling back to ipv4 only)",
+                    code.0
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let mut guard = Guard {
         interface_index,
@@ -255,6 +447,11 @@ pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result
         upstream_cache,
         upstream,
         original_metric,
+        ipv6_address_row,
+        ipv6_default_route,
+        ipv6_upstream,
+        ipv6_upstream_cache,
+        original_ipv6_metric,
     };
 
     // 6) 添加回环规避路由。
@@ -263,6 +460,20 @@ pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result
         br_core::warn!("failed to update the bypass routes: {error}");
     }
     Ok(guard)
+}
+
+/// 恢复 IPv4 / IPv6 接口度量值（失败路径上的部分回滚）。
+fn restore_metrics(
+    v4_metric: Option<u32>,
+    v6_metric: Option<u32>,
+    interface_index: u32,
+) {
+    if let Some(metric) = v4_metric {
+        restore_interface_metric(interface_index, metric, AF_INET);
+    }
+    if let Some(metric) = v6_metric {
+        restore_interface_metric(interface_index, metric, AF_INET6);
+    }
 }
 
 /// 查找适配器的接口索引。
@@ -302,9 +513,12 @@ fn interface_index(name: &str) -> Result<u32> {
     )))
 }
 
-/// 查询到目标地址的最佳路由。
-fn best_route(destination: Ipv4Addr) -> Result<MIB_IPFORWARD_ROW2> {
-    let target = sockaddr_in(destination);
+/// 查询到目标地址的最佳路由（IPv4 / IPv6）。
+fn best_route(destination: IpAddr) -> Result<MIB_IPFORWARD_ROW2> {
+    let target = match destination {
+        IpAddr::V4(address) => sockaddr_in(IpAddr::V4(address)),
+        IpAddr::V6(address) => sockaddr_in6(address),
+    };
     let mut route = MIB_IPFORWARD_ROW2::default();
     let mut source = SOCKADDR_INET::default();
     let code = unsafe { GetBestRoute2(None, 0, None, &target, 0, &mut route, &mut source) };
@@ -317,10 +531,10 @@ fn best_route(destination: Ipv4Addr) -> Result<MIB_IPFORWARD_ROW2> {
     Ok(route)
 }
 
-/// 调低接口度量值，返回原来的度量值（用于回滚）。
-fn lower_interface_metric(interface_index: u32, metric: u32) -> Option<u32> {
+/// 调低接口度量值，返回原来的度量值（用于回滚）。`family` 选择地址族。
+fn lower_interface_metric(interface_index: u32, metric: u32, family: windows::Win32::Networking::WinSock::ADDRESS_FAMILY) -> Option<u32> {
     let mut row = MIB_IPINTERFACE_ROW {
-        Family: AF_INET,
+        Family: family,
         InterfaceIndex: interface_index,
         ..Default::default()
     };
@@ -343,10 +557,10 @@ fn lower_interface_metric(interface_index: u32, metric: u32) -> Option<u32> {
     Some(original)
 }
 
-/// 恢复接口度量值。
-fn restore_interface_metric(interface_index: u32, metric: u32) {
+/// 恢复接口度量值。`family` 选择地址族。
+fn restore_interface_metric(interface_index: u32, metric: u32, family: windows::Win32::Networking::WinSock::ADDRESS_FAMILY) {
     let mut row = MIB_IPINTERFACE_ROW {
-        Family: AF_INET,
+        Family: family,
         InterfaceIndex: interface_index,
         ..Default::default()
     };
@@ -365,7 +579,10 @@ fn restore_interface_metric(interface_index: u32, metric: u32) {
 }
 
 /// 把 IPv4 地址转换成 `SOCKADDR_INET`。
-fn sockaddr_in(address: Ipv4Addr) -> SOCKADDR_INET {
+fn sockaddr_in(address: IpAddr) -> SOCKADDR_INET {
+    let IpAddr::V4(address) = address else {
+        unreachable!("sockaddr_in called with an ipv6 address")
+    };
     let mut sin_addr = IN_ADDR::default();
     sin_addr.S_un.S_addr = u32::from_be_bytes(address.octets());
     let mut out = SOCKADDR_INET::default();
@@ -374,6 +591,21 @@ fn sockaddr_in(address: Ipv4Addr) -> SOCKADDR_INET {
         sin_port: 0,
         sin_addr,
         sin_zero: [0; 8],
+    };
+    out
+}
+
+/// 把 IPv6 地址转换成 `SOCKADDR_INET`。
+fn sockaddr_in6(address: Ipv6Addr) -> SOCKADDR_INET {
+    let mut sin6_addr = IN6_ADDR::default();
+    sin6_addr.u.Byte = address.octets();
+    let mut out = SOCKADDR_INET::default();
+    out.Ipv6 = SOCKADDR_IN6 {
+        sin6_family: AF_INET6,
+        sin6_port: 0,
+        sin6_flowinfo: 0,
+        sin6_addr,
+        Anonymous: Default::default(),
     };
     out
 }
@@ -387,6 +619,18 @@ fn ipv4_from_sockaddr(address: &SOCKADDR_INET) -> Option<Ipv4Addr> {
         }
         let raw = address.Ipv4.sin_addr.S_un.S_addr;
         Some(Ipv4Addr::from(raw.to_be_bytes()))
+    }
+}
+
+/// 从 `SOCKADDR_INET` 读回 IPv6 地址。
+fn ipv6_from_sockaddr(address: &SOCKADDR_INET) -> Option<Ipv6Addr> {
+    // 读取联合体字段是不安全的：这里读的都是内核填写的地址。
+    unsafe {
+        if address.si_family != AF_INET6 {
+            return None;
+        }
+        let octets = address.Ipv6.sin6_addr.u.Byte;
+        Some(Ipv6Addr::from(octets))
     }
 }
 

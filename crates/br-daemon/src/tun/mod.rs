@@ -1,20 +1,22 @@
 //! TUN 透明代理服务：把设备上的 IP 包转换成代理流量。
 //!
-//! 支持 IPv4 的 TCP 与 UDP；IPv6 报文会被丢弃并记录日志。
+//! IPv4 / IPv6 双栈的 TCP 与 UDP；UDP 53 端口的 DNS 查询由内置
+//! DNS 内核（[`br_core::dns`]）劫持应答，解析失败时回退直连转发。
 
 pub mod device;
 pub mod network;
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use br_core::dns::DnsResolver;
 use br_core::error::{Error, Result};
 use br_core::outbound::{self, BoxStream};
 use br_core::protocol::address::Address;
 use br_core::router::{Action, Target};
-use br_core::tun::packet::{tcp_flags, IpPacket, TcpSegment};
+use br_core::tun::packet::{tcp_flags, IpPacket, IpProtocol, TcpSegment};
 use br_core::tun::tcp::TcpFlow;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -26,10 +28,8 @@ use device::TunDevice;
 /// TCP 流的标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TcpKey {
-    source: [u8; 4],
-    source_port: u16,
-    destination: [u8; 4],
-    destination_port: u16,
+    source: SocketAddr,
+    destination: SocketAddr,
 }
 
 /// 一个 TCP 流的运行时状态。
@@ -45,10 +45,8 @@ struct TcpEntry {
 /// UDP 流的标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct UdpKey {
-    source: [u8; 4],
-    source_port: u16,
-    destination: [u8; 4],
-    destination_port: u16,
+    source: SocketAddr,
+    destination: SocketAddr,
 }
 
 /// 一个 UDP 流的运行时状态。
@@ -73,6 +71,10 @@ pub struct TunService {
     udp: HashMap<UdpKey, UdpEntry>,
     /// 适配器的网络配置（地址与路由），用于定期刷新回环规避路由。
     network: Option<Arc<tokio::sync::Mutex<network::Guard>>>,
+    /// 共享 DNS 解析器（带缓存）；`dns` 配置变化时重建。
+    dns: Arc<DnsResolver>,
+    /// 构建当前 `dns` 解析器时使用的上游快照。
+    dns_servers: Vec<String>,
 }
 
 /// 启动 TUN 服务：设备线程负责收发 IP 包，异步任务负责协议处理。
@@ -121,6 +123,8 @@ pub fn spawn(
         tcp: HashMap::new(),
         udp: HashMap::new(),
         network,
+        dns: Arc::new(DnsResolver::new(Vec::new())),
+        dns_servers: Vec::new(),
     };
     tokio::spawn(async move {
         let mut service = service;
@@ -204,13 +208,10 @@ impl TunService {
     /// 处理 TCP 段。
     async fn handle_tcp(&mut self, packet: &IpPacket) -> Result<()> {
         let segment = TcpSegment::parse(&packet.payload)?;
-        let source: [u8; 4] = packet.source[..4].try_into().unwrap_or([0; 4]);
-        let destination: [u8; 4] = packet.destination[..4].try_into().unwrap_or([0; 4]);
+        let (source_ip, destination_ip) = br_core::tun::flow_addrs(packet);
         let key = TcpKey {
-            source,
-            source_port: segment.source_port,
-            destination,
-            destination_port: segment.destination_port,
+            source: SocketAddr::new(source_ip, segment.source_port),
+            destination: SocketAddr::new(destination_ip, segment.destination_port),
         };
 
         // 已存在的流：把数据交给上游。
@@ -246,15 +247,28 @@ impl TunService {
         if segment.flags & tcp_flags::SYN == 0 || segment.flags & tcp_flags::ACK != 0 {
             return Ok(());
         }
-        let target = SocketAddr::from((Ipv4Addr::from(destination), segment.destination_port));
-        let (reader, writer) = self.connect_tcp(target).await?;
-        let mut flow = TcpFlow::new(
-            source,
-            segment.source_port,
-            destination,
-            segment.destination_port,
-            random_sequence(),
-        );
+        let (reader, writer) = self.connect_tcp(key.source, key.destination).await?;
+        let mut flow = if packet.protocol == IpProtocol::V6 {
+            TcpFlow::new_v6(
+                packet.source,
+                segment.source_port,
+                packet.destination,
+                segment.destination_port,
+                random_sequence(),
+            )
+        } else {
+            let mut source = [0u8; 4];
+            source.copy_from_slice(&packet.source[..4]);
+            let mut destination = [0u8; 4];
+            destination.copy_from_slice(&packet.destination[..4]);
+            TcpFlow::new(
+                source,
+                segment.source_port,
+                destination,
+                segment.destination_port,
+                random_sequence(),
+            )
+        };
         let outcome = flow.handle(&segment)?;
         for reply in outcome.replies {
             let _ = self.outgoing.send(reply);
@@ -272,17 +286,19 @@ impl TunService {
         Ok(())
     }
 
-    /// 建立到上游的 TCP 连接（走代理或直连）。
+    /// 建立到上游的 TCP 连接（走代理或直连），在 Windows 下反查本地进程名以支持 `process:` 规则。
     async fn connect_tcp(
         &self,
+        source: SocketAddr,
         target: SocketAddr,
     ) -> Result<(tokio::io::ReadHalf<BoxStream>, tokio::io::WriteHalf<BoxStream>)> {
+        let process = lookup_tun_process(source, target).await;
         let runtime = self.state.runtime();
         let action = runtime.router.route(&Target {
             host: None,
             ip: Some(target.ip()),
             port: target.port(),
-            process: None,
+            process: process.as_deref(),
         });
         let node = runtime
             .config
@@ -350,23 +366,15 @@ impl TunService {
         });
     }
 
-    /// 处理 UDP 报文。
+    /// 处理 UDP 报文（IPv4 / IPv6 通用）。
     async fn handle_udp(&mut self, packet: &IpPacket) -> Result<()> {
-        let (key, payload) = br_core::tun::parse_udp_flow(packet)?;
-        let (source, destination) = (key.source.ip(), key.destination.ip());
-        let (source, destination) = match (source, destination) {
-            (IpAddr::V4(source), IpAddr::V4(destination)) => (source, destination),
-            _ => return Ok(()),
-        };
+        let (flow_key, payload) = br_core::tun::parse_udp_flow(packet)?;
         let key = UdpKey {
-            source: source.octets(),
-            source_port: key.source.port(),
-            destination: destination.octets(),
-            destination_port: key.destination.port(),
+            source: flow_key.source,
+            destination: flow_key.destination,
         };
         if !self.udp.contains_key(&key) {
-            let target = SocketAddr::from((destination, key.destination_port));
-            let sender = self.spawn_udp_flow(key, target, source).await?;
+            let sender = self.spawn_udp_flow(key).await?;
             self.udp.insert(
                 key,
                 UdpEntry {
@@ -382,68 +390,72 @@ impl TunService {
         Ok(())
     }
 
+    /// 返回共享的 DNS 解析器；`dns` 配置变化时用新上游重建（热生效）。
+    fn shared_dns_resolver(&mut self) -> Arc<DnsResolver> {
+        let servers = self.state.runtime().config.dns_servers.clone();
+        if servers != self.dns_servers {
+            self.dns_servers = servers.clone();
+            self.dns = Arc::new(DnsResolver::new(servers));
+        }
+        Arc::clone(&self.dns)
+    }
+
     /// 启动一个 UDP 会话任务：收发都在任务内完成。
     ///
-    /// 路由规则与入站保持一致；目标端口为 53 的 DNS 报文强制直连，
-    /// 否则系统解析器在代理模式下无法完成域名解析。
-    async fn spawn_udp_flow(
-        &self,
-        key: UdpKey,
-        target: SocketAddr,
-        source: Ipv4Addr,
-    ) -> Result<mpsc::UnboundedSender<Vec<u8>>> {
-        let runtime = self.state.runtime();
-        let action = if target.port() == 53 {
-            Action::Direct
+    /// 路由规则与入站保持一致；目标端口为 53 的 DNS 查询由内置 DNS 内核
+    /// （`br_core::dns`）按配置的上游解析后本地应答，无法识别的报文或
+    /// 解析失败时回退直连转发到客户端原本查询的服务器。
+    async fn spawn_udp_flow(&mut self, key: UdpKey) -> Result<mpsc::UnboundedSender<Vec<u8>>> {
+        let target = key.destination;
+        let is_dns = target.port() == br_core::dns::DNS_PORT;
+
+        let mut upstream = if is_dns {
+            let resolver = self.shared_dns_resolver();
+            let fallback = bind_udp_any(target).await?;
+            UdpUpstream::Dns {
+                resolver,
+                fallback,
+                pending: None,
+            }
         } else {
-            runtime.router.route(&Target {
+            let runtime = self.state.runtime();
+            let action = runtime.router.route(&Target {
                 host: None,
                 ip: Some(target.ip()),
                 port: target.port(),
                 process: None,
-            })
-        };
-        let node = runtime
-            .config
-            .nodes
-            .iter()
-            .find(|node| Some(node.name.as_str()) == runtime.config.selected.as_deref())
-            .cloned();
-        drop(runtime);
-
-        let mut upstream = match action {
-            Action::Block => return Err(Error::protocol("tun udp target blocked")),
-            Action::Direct => {
-                let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
-                    .await
-                    .map_err(|error| Error::Io(error).context("tun udp direct bind"))?;
-                socket
-                    .connect(target)
-                    .await
-                    .map_err(|error| Error::Io(error).context("tun udp direct connect"))?;
-                UdpUpstream::Direct(socket)
-            }
-            Action::Proxy => {
-                let node =
-                    node.ok_or_else(|| Error::not_found("no node selected for tun proxy"))?;
-                let address = Address::Ip(target.ip());
-                let stream = outbound::connect_udp(
-                    &node,
-                    &address,
-                    target.port(),
-                    Duration::from_secs(15),
-                )
-                .await?;
-                UdpUpstream::Proxy(stream)
+            });
+            let node = runtime
+                .config
+                .nodes
+                .iter()
+                .find(|node| Some(node.name.as_str()) == runtime.config.selected.as_deref())
+                .cloned();
+            drop(runtime);
+            match action {
+                Action::Block => return Err(Error::protocol("tun udp target blocked")),
+                Action::Direct => {
+                    let socket = bind_udp_any(target).await?;
+                    UdpUpstream::Direct(socket)
+                }
+                Action::Proxy => {
+                    let node = node
+                        .ok_or_else(|| Error::not_found("no node selected for tun proxy"))?;
+                    let address = Address::Ip(target.ip());
+                    let stream = outbound::connect_udp(
+                        &node,
+                        &address,
+                        target.port(),
+                        Duration::from_secs(15),
+                    )
+                    .await?;
+                    UdpUpstream::Proxy(stream)
+                }
             }
         };
 
         let (payload_tx, mut payload_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let outgoing = self.outgoing.clone();
-        let destination_octets = match target.ip() {
-            IpAddr::V4(address) => address.octets(),
-            IpAddr::V6(_) => [0; 4],
-        };
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -455,16 +467,7 @@ impl TunService {
                     }
                     reply = upstream.recv() => {
                         let Ok(Some(reply)) = reply else { break };
-                        let datagram = br_core::tun::packet::UdpDatagram::build(
-                            target.port(),
-                            key.source_port,
-                            &reply,
-                        );
-                        let packet = br_core::tun::packet::build_ipv4_udp(
-                            destination_octets,
-                            source.octets(),
-                            &datagram,
-                        );
+                        let packet = build_udp_reply(&key, &reply);
                         if outgoing.send(packet).is_err() {
                             break;
                         }
@@ -476,10 +479,61 @@ impl TunService {
     }
 }
 
-/// TUN 里的 UDP 上游通道：代理（VLESS UDP 隧道）或直连 UDP 套接字。
+/// 按目标地址族绑定一个 UDP 套接字并连接到目标。
+async fn bind_udp_any(target: SocketAddr) -> Result<tokio::net::UdpSocket> {
+    let bind = if target.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = tokio::net::UdpSocket::bind(bind)
+        .await
+        .map_err(|error| Error::Io(error).context("tun udp direct bind"))?;
+    socket
+        .connect(target)
+        .await
+        .map_err(|error| Error::Io(error).context("tun udp direct connect"))?;
+    Ok(socket)
+}
+
+/// 把上游回包封装成发给客户端的 IP/UDP 包（按流自身的地址族选 v4 / v6）。
+///
+/// 回包的源地址是客户端查询的目标（例如 DNS 服务器），目的地址是客户端。
+fn build_udp_reply(key: &UdpKey, reply: &[u8]) -> Vec<u8> {
+    let datagram = br_core::tun::packet::UdpDatagram::build(
+        key.destination.port(),
+        key.source.port(),
+        reply,
+    );
+    match (key.source.ip(), key.destination.ip()) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => br_core::tun::packet::build_ipv4_udp(
+            destination.octets(),
+            source.octets(),
+            &datagram,
+        ),
+        (IpAddr::V6(source), IpAddr::V6(destination)) => br_core::tun::packet::build_ipv6_udp(
+            destination.octets(),
+            source.octets(),
+            &datagram,
+        ),
+        // 混合地址族的流不应存在；返回空包由发送侧忽略。
+        _ => Vec::new(),
+    }
+}
+
+/// TUN 里的 UDP 上游通道：代理（VLESS UDP 隧道）、直连 UDP 套接字，
+/// 或 DNS 劫持（本地用 [`br_core::dns::DnsResolver`] 应答）。
 enum UdpUpstream {
     Proxy(outbound::UdpStream),
     Direct(tokio::net::UdpSocket),
+    /// DNS 劫持：可识别的 A / AAAA 查询由内核解析应答；其余报文或解析
+    /// 失败时经 `fallback` 直连转发到客户端原本查询的服务器。
+    Dns {
+        resolver: Arc<DnsResolver>,
+        fallback: tokio::net::UdpSocket,
+        /// 已构造待取走的应答报文。
+        pending: Option<Vec<u8>>,
+    },
 }
 
 impl UdpUpstream {
@@ -491,6 +545,37 @@ impl UdpUpstream {
                 .await
                 .map(|_| ())
                 .map_err(|error| Error::Io(error).context("tun udp direct send")),
+            UdpUpstream::Dns {
+                resolver,
+                fallback,
+                pending,
+            } => {
+                match br_core::dns::parse_query(payload) {
+                    Some(query) => {
+                        let want_ipv6 = query.qtype == br_core::dns::QTYPE_AAAA;
+                        match resolver.resolve(&query.domain).await {
+                            Ok(records) => {
+                                let matched: Vec<std::net::IpAddr> = records
+                                    .into_iter()
+                                    .filter(|record| record.is_ipv6() == want_ipv6)
+                                    .collect();
+                                if matched.is_empty() {
+                                    // 记录类型不匹配（如只有 AAAA 却问 A）：回退直连。
+                                    fallback_send(fallback, payload).await
+                                } else {
+                                    *pending = Some(br_core::dns::build_response(&query, &matched));
+                                    Ok(())
+                                }
+                            }
+                            Err(_) => {
+                                // 解析失败：回退直连转发，保持旧版行为。
+                                fallback_send(fallback, payload).await
+                            }
+                        }
+                    }
+                    None => fallback_send(fallback, payload).await,
+                }
+            }
         }
     }
 
@@ -506,8 +591,57 @@ impl UdpUpstream {
                 buffer.truncate(read);
                 Ok(Some(buffer))
             }
+            UdpUpstream::Dns {
+                fallback,
+                pending,
+                ..
+            } => {
+                if let Some(reply) = pending.take() {
+                    return Ok(Some(reply));
+                }
+                let mut buffer = vec![0u8; 65_536];
+                let read = fallback
+                    .recv(&mut buffer)
+                    .await
+                    .map_err(|error| Error::Io(error).context("tun udp dns fallback recv"))?;
+                buffer.truncate(read);
+                Ok(Some(buffer))
+            }
         }
     }
+}
+
+/// DNS 劫持的直连回退：把原始查询转发到目标服务器。
+async fn fallback_send(fallback: &tokio::net::UdpSocket, payload: &[u8]) -> Result<()> {
+    fallback
+        .send(payload)
+        .await
+        .map(|_| ())
+        .map_err(|error| Error::Io(error).context("tun udp dns fallback send"))
+}
+
+#[cfg(windows)]
+async fn lookup_tun_process(source: SocketAddr, target: SocketAddr) -> Option<String> {
+    let (SocketAddr::V4(src_v4), SocketAddr::V4(dst_v4)) = (source, target) else {
+        return None;
+    };
+    let src_ip = *src_v4.ip();
+    let src_port = src_v4.port();
+    let dst_ip = *dst_v4.ip();
+    let dst_port = dst_v4.port();
+    tokio::task::spawn_blocking(move || {
+        crate::win::process_name_for_outbound_flow(src_ip, src_port, dst_ip, dst_port)
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(windows))]
+async fn lookup_tun_process(_source: SocketAddr, _target: SocketAddr) -> Option<String> {
+    None
 }
 
 /// 生成一个随机的初始序号。
@@ -681,6 +815,8 @@ mod tests {
             tcp: HashMap::new(),
             udp: HashMap::new(),
             network: None,
+            dns: Arc::new(DnsResolver::new(Vec::new())),
+            dns_servers: Vec::new(),
         };
 
         let client_ip = [10, 0, 0, 2];

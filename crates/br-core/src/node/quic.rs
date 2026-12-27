@@ -30,6 +30,8 @@ pub struct QuicConfig {
     pub sni: Option<String>,
     /// 是否跳过证书校验
     pub allow_insecure: bool,
+    /// 端口跳跃列表/范围（仅 Hysteria2：`mport=20000-30000,40000`）
+    pub ports: Option<String>,
 }
 
 /// 解析 `hy2://` 链接。
@@ -66,6 +68,7 @@ pub fn parse_hysteria2(uri: &str) -> Result<NodeConfig> {
     let up_mbps = get("up_mbps").map(|text| parse_mbps(&text)).transpose()?;
     let down_mbps = get("down_mbps").map(|text| parse_mbps(&text)).transpose()?;
     let allow_insecure = matches!(get("insecure").as_deref(), Some("1") | Some("true"));
+    let ports = get("mport").or_else(|| get("ports"));
 
     let name = match parts.fragment_text()? {
         Some(text) if !text.is_empty() => text,
@@ -86,6 +89,7 @@ pub fn parse_hysteria2(uri: &str) -> Result<NodeConfig> {
             alpn: Vec::new(),
             sni,
             allow_insecure,
+            ports,
         }),
         transport: super::params::Transport::Tcp,
         security: Security::None,
@@ -152,6 +156,7 @@ pub fn parse_tuic(uri: &str) -> Result<NodeConfig> {
             alpn,
             sni: get("sni").or_else(|| get("peer")),
             allow_insecure,
+            ports: None,
         }),
         transport: super::params::Transport::Tcp,
         security: Security::None,

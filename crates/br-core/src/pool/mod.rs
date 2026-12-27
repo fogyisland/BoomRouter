@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod relay_agent;
 pub mod api;
+pub mod relay_tls;
 
 pub use agent::{AgentState, AgentStats, PoolAgent, PoolAgentConfig, PoolBackend, PoolEvent};
 pub use api::{
