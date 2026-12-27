@@ -181,7 +181,18 @@
   - 修复：新增 `Config::effective_rules()`——把例外条目折算成「永远直连」的规则并排到**最前面**
     （与 PAC 脚本「例外条目最先输出」一致），再喂给 Router；
     `state.rs` 的 7 处 `Router::new` 全部改用它。
-  - 实测（修复后）：同样的配置下 HTTP `CONNECT example.com:80` 返回 **200 Connection Established**。
+  - 实测（修复后，A/B 对照，脚本 `check-bypass-kernel-ab.js`）：
+    目标用**本机局域网地址**（不能用 127.0.0.1——内核路由对回环「一律直连」，测不出差别）：
+    | 配置 | SOCKS5 | HTTP |
+    | --- | --- | --- |
+    | `bypass ip:<本机IP>/32` | ✔ 成功（直连） | ✔ 200 Connection Established |
+    | 不写 bypass | ✘ REP=1 | ✘ 502 Bad Gateway |
+    → 例外确实生效，且只对列出的目标生效。
+  - **踩坑（测试脚本自身，两个都踩了）**：
+    ① SOCKS5 的方法协商 greeting **必须在 connect 事件里立刻发**，写到 data 回调里会与
+       daemon 互相等待 → 死等 → 表现为「超时」，误判成「例外没生效」；
+    ② 目标不能用 `127.0.0.1`：`router.rs` 的 `is_loopback` 判定让回环地址**一律直连**，
+       会把「例外生效」和「回环直连」混在一起，测不出真假。
 - **新增两个永久回归测试**：
   - `config::tests::every_config_field_survives_a_save_and_reload`——29 个字段逐个设成非默认值 →
     `to_text()` → `parse()` → 逐字段比对（任何字段在保存时丢失就会红）。
