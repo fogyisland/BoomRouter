@@ -1,7 +1,7 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 15:10（部署就绪轮：npm 流程 + 一键 install.sh，Up/ 已同步）
+> 最后更新：2026-12-27 15:40（桌面端关闭行为轮：X = 稳定最小化到托盘，Up/ 已同步）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -65,6 +65,31 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-27 · 桌面端关闭行为轮：X = 稳定最小化到托盘（已完成，提交 `f780fe1`，Up/ 已同步）
+
+- `Up/` 更新时间：**2026/12/27 15:33:45，51 文件 / 141.5 MB**。
+- 背景：用户反馈「点击 X 应缩小到状态栏」。核查发现两个客户端**早已实现**关闭拦截，但失败分支有坑：
+  1. **br-desktop（egui）**：`intercept_close()` 无条件 `CancelClose + Visible(false)`；若托盘线程启动失败
+     （`add_tray_icon` 报错即 return），窗口会消失且**没有托盘图标可恢复** → 只能任务管理器杀进程；
+     且没有气泡提示，托盘图标被系统折叠在溢出区时用户会以为「直接退出了」。
+  2. **WPF**：托盘初始化只 catch `InvalidOperationException / Win32Exception`（其他异常会直接崩启动），
+     失败后 `_tray = null` → `OnWindowClosing` **直接退出**，且失败原因只写 `Debug.WriteLine`（用户看不到）。
+- 修复：
+  - **br-desktop**：`tray.rs` 新增 `TRAY_READY: AtomicBool`（`add_tray_icon` 成功后置 true、消息循环退出置 false）
+    与 `is_ready()` / `show_balloon()`（`FindWindowW` 定位托盘窗口 + `Shell_NotifyIconW(NIM_MODIFY, NIF_INFO)`；
+    `set_tip` 泛化为 `set_wide`）；`app.rs` 的 `intercept_close` 改为：**托盘就绪 → 隐藏 + 首次弹气泡**；
+    **托盘不可用 → 最小化到任务栏 + 界面提示（绝不隐藏成隐形进程）**。
+  - **WPF**：`InitializeTray` 改为 catch 全部异常并记录 `_trayError`；`OnWindowClosing` 关闭时**重试一次**初始化，
+    仍不可用则**最小化到任务栏 + 一次性 MessageBox 说明**（不再直接退出）；新增窗口内「退出 BoomingRouter」
+    按钮（`OnExitClick` → `ExitAsync`），保证托盘不可用时也能正常退出。
+  - **打包加固**：`package.ps1` 在清空 `Up/` **之前**检测是否有进程从 `Up\` 运行（曾因用户正在运行
+    `Up\Windows\br-daemon.exe` 导致清空到一半失败、留下残缺 `Up/`），占用则报可读错误并中止，不再清一半才炸。
+- 踩坑：`FindWindowW` 在 windows 0.61 返回 `Result<HWND>`（不是裸 HWND）；WPF 的 `MessageBox` 在
+  `UseWindowsForms=true` + 隐式 using 下与 `System.Windows.Forms.MessageBox` 歧义，必须写全
+  `System.Windows.MessageBox`。
+- 门禁：clippy 0 error（br-desktop 定向 + 全 workspace）、全量测试通过、`dotnet publish` 成功、
+  WPF zip 一致性门禁通过；三套哈希核验 22 / 31 / 8 全绿。
 
 ### 2026-12-27 · 部署就绪轮：npm 流程 + 一键安装（已完成，提交 `991f5df`，Up/ 已同步）
 
