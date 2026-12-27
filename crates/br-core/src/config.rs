@@ -269,6 +269,33 @@ impl Default for Config {
 }
 
 impl Config {
+    /// 生效规则 = 例外条目（永远直连，优先级最高）+ 用户规则。
+    ///
+    /// 例外名单（`bypass`）此前只在 PAC / GEO 脚本与全局模式的 Windows
+    /// `ProxyOverride` 里生效，**内核路由路径（SOCKS5 / HTTP 入站 / TUN）完全无视它**——
+    /// 用户配了例外却照样走代理。这里把例外折算成「直连」规则并放到最前面，
+    /// 与 PAC 脚本「例外条目最先输出」的优先级保持一致。
+    pub fn effective_rules(&self) -> Vec<Rule> {
+        let mut rules: Vec<Rule> = Vec::with_capacity(self.bypass.len() + self.rules.len());
+        for entry in &self.bypass {
+            let matcher = if let Some(cidr) = entry.strip_prefix("ip:") {
+                crate::router::Matcher::parse(&format!("ip:{cidr}")).ok()
+            } else {
+                crate::router::Matcher::parse(&format!("domain:{entry}")).ok()
+            };
+            match matcher {
+                Some(matcher) => rules.push(Rule::new(matcher, Action::Direct)),
+                None => {
+                    // 归一化阶段已经拦过非法条目，这里只是防御性跳过。
+                    crate::debug!("skip invalid bypass entry {entry:?}");
+                }
+            }
+        }
+        rules.extend(self.rules.iter().cloned());
+        rules
+    }
+
+
     /// 从文件加载；文件不存在时返回默认配置。
     pub fn load_or_default(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
@@ -1395,6 +1422,148 @@ mod tests {
         assert!(normalize_bypass("two words").is_err());
         assert!(normalize_bypass("localhost").is_err());
         assert!(normalize_bypass("ip:999.1.1.1/8").is_err());
+    }
+
+    /// 全字段往返：任何一个字段在 to_text() 里漏写，这个测试就会红。
+    /// 例外名单（bypass）必须在内核路由里生效，且优先级高于同名用户规则。
+    #[test]
+    fn bypass_entries_become_direct_rules_with_top_priority() {
+        let config = Config {
+            rules: vec![Rule::parse("domain:example.com proxy").unwrap()],
+            bypass: vec!["example.com".to_string(), "ip:10.0.0.0/8".to_string()],
+            default_action: Action::Proxy,
+            ..Config::default()
+        };
+        let effective = config.effective_rules();
+        // 例外两条排在最前，用户规则在后。
+        assert_eq!(effective.len(), 3);
+        assert_eq!(effective[0].action, Action::Direct);
+        assert_eq!(effective[1].action, Action::Direct);
+        assert_eq!(effective[2].action, Action::Proxy);
+
+        let router = crate::router::Router::new(effective, Action::Proxy);
+        // 例外域名直连（即便存在同名的 proxy 规则）。
+        let exact = crate::router::Target {
+            host: Some("example.com"),
+            ip: None,
+            port: 443,
+            process: None,
+        };
+        assert_eq!(router.route(&exact), Action::Direct);
+        // 子域名按后缀匹配同样直连。
+        let sub = crate::router::Target {
+            host: Some("a.example.com"),
+            ip: None,
+            port: 443,
+            process: None,
+        };
+        assert_eq!(router.route(&sub), Action::Direct);
+        // 例外网段直连。
+        let in_net = crate::router::Target {
+            host: None,
+            ip: Some("10.1.2.3".parse().unwrap()),
+            port: 443,
+            process: None,
+        };
+        assert_eq!(router.route(&in_net), Action::Direct);
+        // 不在例外里的照常走默认动作。
+        let other = crate::router::Target {
+            host: Some("other.com"),
+            ip: None,
+            port: 443,
+            process: None,
+        };
+        assert_eq!(router.route(&other), Action::Proxy);
+    }
+
+    #[test]
+    fn every_config_field_survives_a_save_and_reload() {
+        let node = NodeConfig::parse_uri(&format!(
+            "vless://01020304-0506-0708-090a-0b0c0d0e0f10@example.com:443?security=reality&sni=a.com&pbk={}&sid=01&type=tcp#n1",
+            sample_pbk()
+        ))
+        .unwrap();
+        let config = Config {
+            listen: "127.0.0.1:20808".to_string(),
+            api: "127.0.0.1:20909".to_string(),
+            selected: Some("n1".to_string()),
+            subscription: Some("https://example.com/sub?token=abc".to_string()),
+            subscriptions: vec!["https://example.com/sub?token=abc".to_string()],
+            nodes: vec![node.clone()],
+            rules: vec![Rule::parse("domain:example.cn direct").unwrap()],
+            bypass: vec!["bank.example.cn".to_string(), "ip:192.168.0.0/16".to_string()],
+            tun_bypass: vec!["10.0.0.0/8".to_string(), "203.0.113.7/32".to_string()],
+            default_action: Action::Direct,
+            api_token: Some("tok-123".to_string()),
+            db_enabled: true,
+            db_path: Some("custom.db".to_string()),
+            history_days: 30,
+            strategy: Strategy::Auto,
+            probe_target: "example.com:443".to_string(),
+            probe_interval: 120,
+            probe_timeout: 9,
+            sub_interval: 3600,
+            tray: true,
+            tun: true,
+            tun_adapter: "MyTunnel".to_string(),
+            dns_servers: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+            ipv6: true,
+            pool_enabled: true,
+            pool_url: Some("https://pool.example.com".to_string()),
+            pool_token: Some("pool-token".to_string()),
+            pool_name: Some("my-box".to_string()),
+            pool_agent_id: Some("agent-1".to_string()),
+        };
+
+        let text = config.to_text();
+        let parsed = Config::parse(&text).expect("reparse");
+
+        assert_eq!(parsed.listen, config.listen, "listen");
+        assert_eq!(parsed.api, config.api, "api");
+        assert_eq!(parsed.selected, config.selected, "selected");
+        assert_eq!(parsed.subscription, config.subscription, "subscription");
+        assert_eq!(parsed.subscriptions, config.subscriptions, "subscriptions");
+        assert_eq!(parsed.nodes, config.nodes, "nodes");
+        assert_eq!(parsed.rules, config.rules, "rules");
+        assert_eq!(parsed.bypass, config.bypass, "bypass");
+        assert_eq!(parsed.tun_bypass, config.tun_bypass, "tun_bypass");
+        assert_eq!(parsed.default_action, config.default_action, "default_action");
+        assert_eq!(parsed.api_token, config.api_token, "api_token");
+        assert_eq!(parsed.db_enabled, config.db_enabled, "db_enabled");
+        assert_eq!(parsed.db_path, config.db_path, "db_path");
+        assert_eq!(parsed.history_days, config.history_days, "history_days");
+        assert_eq!(parsed.strategy, config.strategy, "strategy");
+        assert_eq!(parsed.probe_target, config.probe_target, "probe_target");
+        assert_eq!(parsed.probe_interval, config.probe_interval, "probe_interval");
+        assert_eq!(parsed.probe_timeout, config.probe_timeout, "probe_timeout");
+        assert_eq!(parsed.sub_interval, config.sub_interval, "sub_interval");
+        assert_eq!(parsed.tray, config.tray, "tray");
+        assert_eq!(parsed.tun, config.tun, "tun");
+        assert_eq!(parsed.tun_adapter, config.tun_adapter, "tun_adapter");
+        assert_eq!(parsed.dns_servers, config.dns_servers, "dns_servers");
+        assert_eq!(parsed.ipv6, config.ipv6, "ipv6");
+        assert_eq!(parsed.pool_enabled, config.pool_enabled, "pool_enabled");
+        assert_eq!(parsed.pool_url, config.pool_url, "pool_url");
+        assert_eq!(parsed.pool_token, config.pool_token, "pool_token");
+        assert_eq!(parsed.pool_name, config.pool_name, "pool_name");
+        assert_eq!(parsed.pool_agent_id, config.pool_agent_id, "pool_agent_id");
+    }
+
+    /// `db off` 语义上就是「不要数据库」，此时自定义路径不再有意义（会一并丢弃）。
+    #[test]
+    fn db_off_disables_the_database() {
+        let mut config = Config {
+            db_enabled: true,
+            db_path: Some("custom.db".to_string()),
+            ..Config::default()
+        };
+        assert!(config.to_text().contains("db custom.db"));
+        config.db_enabled = false;
+        let text = config.to_text();
+        assert!(text.contains("db off"));
+        let parsed = Config::parse(&text).unwrap();
+        assert!(!parsed.db_enabled);
+        assert!(parsed.db_path.is_none());
     }
 
     #[test]

@@ -438,6 +438,18 @@ bash scripts/check-router.sh armv7-unknown-linux-musleabihf
 需要强制某个 IP 直连时，用「例外规则」加 `ip:<CIDR>`（例如 `ip:203.0.113.7/32`）——
 例外优先级高于中国表判定。
 
+> **例外名单在各条路径上的生效情况**（同一份 `bypass` 配置）：
+>
+> | 路径 | 例外里的域名 | 例外里的 `ip:<CIDR>` |
+> | --- | --- | --- |
+> | 系统代理 · 全局模式 | ✅（Windows `ProxyOverride`） | ✅（降级成通配写法） |
+> | 系统代理 · 规则 / 非国内模式 | ✅（PAC 脚本） | ✅（PAC `isInNet`） |
+> | SOCKS5 / HTTP 入站 | ✅（内核路由） | ✅（内核路由） |
+> | TUN 透明代理 | ❌ **拿不到域名**（包里只有 IP） | ✅（内核路由） |
+>
+> TUN 模式下若要让「某个域名」直连，需要用 `tun_bypass`（按网段在路由层绕开），
+> 或等 fake-ip 机制落地（见下）。
+
 > **三种模式下的例外生效路径不同**（同一份 `bypass` 配置）：
 >
 > | 模式 | 例外里写 `ip:<CIDR>` 时怎么落地 |
@@ -478,6 +490,45 @@ bash scripts/check-router.sh armv7-unknown-linux-musleabihf
 - 或用目标维度近似：`rule ip:<网段> proxy` / `rule domain:<域名> proxy`，其余保持直连
 - 想要「按进程把流量**排除**出 TUN」目前做不到：TUN 是网卡级接管，没有进程级排除；
   要实现需要 Windows WFP / ETW 级别的「进程 ↔ 连接」关联。
+
+## 与主流内核的能力对标（Xray / sing-box / mihomo）
+
+> 三家**都不用 PAC 做分流**：Xray 官方文档没有 PAC，sing-box / mihomo 的入站列表里也没有 PAC；
+> 社区里 Xray 的标准答复是「**不是 xray 使用 PAC，而是 PAC 返回 xray 的代理地址**」。
+> 它们靠 **TUN / 透明代理 + 内核路由规则 + DNS 劫持** 做流式分流，PAC 只是浏览器侧的降级方案。
+> 我们已经有 TUN、`tun_bypass`、进程匹配这些硬骨头，**方向是对的**；但内核路由侧还缺几块地基。
+
+### 我们已经做到的
+
+| 能力 | 我们的实现 | 对标 |
+| --- | --- | --- |
+| TUN 透明代理 + 绕过网段 | `tun_bypass`（Windows `CreateIpForwardEntry2` / Linux netlink table 2022，增量更新） | mihomo `route-exclude-address`、sing-box `route_exclude_address`（这两家 **Linux only**；**Xray 没有**）——我们 Windows 也支持，比 Xray 还多 |
+| 代理服务器自身地址自动绕过 | `bypass_targets()` 自动带上节点地址 | Xray `autoOutboundsInterface`、sing-box `auto_detect_interface` |
+| 按进程分流 | Windows `GetExtendedTcpTable` / `GetExtendedUdpTable` | 三家都有（我们只支持 Windows + 文件名） |
+| 例外名单 | `bypass` 在**四条路径**上都生效（PAC 脚本、GEO 脚本、全局模式 `ProxyOverride`、内核路由） | — |
+| 内核路由 | `rule domain/full/keyword/ip/port/process/geoip:cn` | — |
+
+### 还缺的地基（按「收益 × 难度」排序）
+
+| # | 能力 | 现状 | 他们怎么做 | 难度 |
+| --- | --- | --- | --- | --- |
+| 1 | **TUN 下拿到域名** | TUN 路径只有 IP（`host: None`）→ **域名类规则在 TUN 下永不生效** | Xray `sniffing`+`routeOnly`；mihomo `sniffer.override-destination`；sing-box `action:"sniff"` / **fake-ip** | 中 |
+| 2 | **fake-ip** | 无 → TUN 下无域名 + DNS 污染无解 | mihomo `enhanced-mode: fake-ip`；sing-box `type:"fakeip"` + `reverse_mapping`；Xray `fakedns` | 中 |
+| 3 | **DNS 与路由耦合** | DNS 模块只做编解码 + UDP 上游，**不按域名选路、不走代理** | Xray `dns.tag`→`inboundTag`、`+local`、`expectedIPs` 反污染；sing-box `dns.rules`+`action:"route"`+`match_response`；mihomo `nameserver-policy`+`respect-rules`+`fallback-filter` | 中 |
+| 4 | **加密 DNS** | 仅明文 UDP，默认 `223.5.5.5` / `119.29.29.29` | 三家都支持 DoH / DoT / DoQ | 中 |
+| 5 | **域名规则集（geosite 等价）** | 无（`regexp:` / `geosite:` 解析期直接拒绝） | Xray `geosite.dat`；sing-box `sing-geosite`；mihomo `rule-providers` | 中 |
+| 6 | **GeoIP 数据升级** | 4,109 条、**仅 IPv4**、手工提交、无更新机制 | Xray CN 5,397 条（v4+v6）；mihomo CN 7,513 条（v4+v6），且支持 `geo-auto-update` | 中 |
+| 7 | **规则组合（AND/OR/NOT）** | 一条规则 = 一个维度，线性扫描 | Xray 同规则多字段 AND；sing-box `type:"logical"`；mihomo `AND`/`OR`/`NOT`/`SUB-RULE` | 中 |
+| 8 | **规则集 → TUN 路由表联动** | `tun_bypass` 只能手写 CIDR | mihomo `route-exclude-address-set`、sing-box `route_exclude_address_set` | 低中 |
+| 9 | **策略组 / 负载均衡 / 故障切换** | 只有 直连 / 代理 / 拦截 三态 | Xray `balancers`；sing-box `selector`/`urltest`/`fallback`；mihomo `select`/`url-test`/`fallback`/`load-balance` | 中 |
+
+### 顺带说明两点
+
+- **SOCKS / HTTP 入站拿到的是域名而不是 IP** → `ip:` / `geoip:cn` 类规则对「域名目标」不生效（只有 IP 字面量目标才生效）。
+  三家的解法一致：**要么显式解析后再判定**（Xray `domainStrategy: IPIfNonMatch`、sing-box `action:"resolve"` + `route_only`），
+  **要么在入站嗅探**（把连接目标改写成域名）。sing-box 的「默认不解析、需要时显式解析」模型最干净。
+- **PAC 的表达能力上限是技术固有限制**（`port:` / `process:` / IPv6 CIDR / `geoip:` 都无法表达），
+  **不建议继续往 PAC 里加能力** —— 这些应该做进内核路由。
 
 ## 已知限制
 

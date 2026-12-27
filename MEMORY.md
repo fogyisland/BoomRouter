@@ -137,6 +137,72 @@
 - 单测新增：`pac::tests` 3 个（DIRECT 声明 / 不解析 IP 字面量 / 无未声明标识符）、
   `geo::tests` 2 个（扁平表 / net-mask 成对）；既有 5 个断言旧脚本文本的用例改成按性质断言。
 
+### 2026-12-27 · 对标 Xray / sing-box / mihomo 的调研结论（供后续排期）
+
+- 调研结论（子代理完成，结论带官方来源 URL，已写进 README「与主流内核的能力对标」章节）：
+  - **三家都不用 PAC 分流**：Xray 官方文档无 PAC（社区采纳答案：「不是 xray 使用 PAC，
+    而是 PAC 返回 xray 的代理地址」）；sing-box / mihomo 的入站列表里也没有 PAC。
+    → **我们的 PAC 定位应该是「WinINET / 浏览器兼容入口」，主战场是 TUN + 内核路由**。
+  - PAC 的表达能力上限（port/process/IPv6 CIDR/geoip）是技术固有限制，**不要往 PAC 里加能力**。
+  - 数据量级对比（CN）：Xray `geoip-lite.dat` **5,397 条**（v4 4,092 + v6 1,305）；
+    mihomo `geoip-lite.dat` **7,513 条**（v4 5,497 + v6 2,016）；sing-box `geoip-cn.db` 216 KB；
+    我们 **4,109 条纯 IPv4**（来源 `gaoyifan/china-operator-ip` = 运营商 IP，**不含云厂商/CDN 的中国段**）。
+  - **Xray 没有 per-rule 的 `no-resolve`**（只有全局 `domainStrategy`：AsIs / IPIfNonMatch / IPOnDemand）；
+    **mihomo 有 per-rule `no-resolve`**（但不能撤销更早规则已发生的解析）；
+    **sing-box 默认就是 no-resolve**，用 `action:"resolve"` 显式开启（还能 `route_only` 解耦
+    「判定用的 IP」与「实际连接的域名」）—— **sing-box 的模型最干净，值得作为我们后续的设计参考**。
+  - `geoip:private`：Xray 的 private 类别共 35 条（v4 18 + v6 17），比我们的 `netguard`
+    和 GEO PAC 里手抄的 `isPrivateIp` 覆盖面大（缺 100.64/10、198.18/15、224/4 等）。
+  - **绕过网段**：mihomo `tun.route-exclude-address`、sing-box `route_exclude_address` **都只支持 Linux**
+    （需 nftables）；**Xray 完全没有**。我们 `tun_bypass` **Windows 也支持**，这块比 Xray 强。
+  - DNS 污染规避手段对比：DoH/DoT/DoQ、fake-ip、ECS、`expectedIPs`/`unexpectedIPs`、
+    `fallback-filter`、`nameserver-policy`、`dns.tag`→`inboundTag`、`respect-rules` ——
+    **我们目前只有「明文 UDP 上游 + 53 端口劫持」**，其余全缺。
+  - 下一轮最该做的两件（对应我们的痛点）：
+    ① **TUN 下拿到域名**（嗅探 SNI/HTTP Host，或 fake-ip 映射表）——
+       直接解决「TUN 下域名类规则不生效」+「DNS 污染」两个问题；
+    ② **内核路由按需解析**（Xray `IPIfNonMatch` / sing-box `action:"resolve"`）——
+       解决「SOCKS/HTTP 入站只有域名 → `ip:`/`geoip:cn` 规则不生效」。
+    两者可合并做：路由层加一个「按需解析 + 缓存」的中间层。
+  - 完整报告要点见 README 新增章节；官方链接见该章节表格。
+### 2026-12-27 · 全仓审计轮：例外名单在内核路由完全失效（已修，Up/ 已同步）
+
+- 起因：用户要求「扫描下还有什么坑留下的，顺便对齐下其他 github 上的」。
+  审计方法：① 用 Node 模拟 PAC 内置函数跑真实 daemon 产出的脚本；② 写**配置项全字段往返测试**；
+  ③ 对每条「例外生效路径」做端到端实测（起真 daemon + 真客户端握手）。
+- **Bug E（本轮最大）：例外名单（`bypass`）在内核路由路径**完全失效**。
+  - 根因：`Router::new(config.rules.clone(), ...)` 里**只有 rules、没有 bypass**；
+    `br_core::router` 整个模块**没有 bypass 概念**。例外只在 PAC 脚本、GEO 脚本、
+    全局模式的 Windows `ProxyOverride` 三处生效 → **SOCKS5 / HTTP 入站 / TUN 全都无视它**。
+  - 危害：用户在「例外规则」里配了一堆目标，在 curl / 脚本 / 游戏 / TUN 场景下**静默走代理**；
+    这是「用户以为配了、其实没配」的典型坑。
+  - 实测（修复前）：配置 `default proxy` + `bypass example.com` 且**不配任何节点**，
+    HTTP `CONNECT example.com:80` 返回 **502 Bad Gateway**（= 走了代理但无节点）→ 例外没生效。
+  - 修复：新增 `Config::effective_rules()`——把例外条目折算成「永远直连」的规则并排到**最前面**
+    （与 PAC 脚本「例外条目最先输出」一致），再喂给 Router；
+    `state.rs` 的 7 处 `Router::new` 全部改用它。
+  - 实测（修复后）：同样的配置下 HTTP `CONNECT example.com:80` 返回 **200 Connection Established**。
+- **新增两个永久回归测试**：
+  - `config::tests::every_config_field_survives_a_save_and_reload`——29 个字段逐个设成非默认值 →
+    `to_text()` → `parse()` → 逐字段比对（任何字段在保存时丢失就会红）。
+    写这个测试时发现 `db_path` 在 `db off` 时会丢——**但那是正确语义**（`db off` = 不要数据库），
+    于是把断言改成「启用时必须保住路径」，并另加 `db_off_disables_the_database`。
+  - `config::tests::bypass_entries_become_direct_rules_with_top_priority`——
+    例外在内核路由生效且优先级高于同名用户规则。
+- **数据去重**：`br-daemon/src/geo/china-ipv4.txt` 与 `br-core/src/geoip/china-ipv4.txt`
+  是同一份 4109 条数据的两个副本（sha256 相同）→ 改成 geo.rs 直接引用 `br_core::geoip::CHINA_IPV4_LIST`，
+  删除副本。避免「内核 geoip:cn 规则」与「GEO PAC 脚本」两套表漂移。
+- **审计结论（已知边界，不是 bug）**：
+  - TUN 模式**拿不到域名**（包里只有 IP）→ 例外里的域名条目在 TUN 下不生效（`ip:` 条目生效）；
+    要让某域名在 TUN 下直连得用 `tun_bypass`（路由层）或等 fake-ip。
+  - 中国域名后缀表只有 **79 条**（GEO PAC 脚本内联），靠 4109 条中国 IP 段表兜底。
+  - 中国 IP 表来源是 `gaoyifan/china-operator-ip`（**运营商 IP**，不含云厂商/CDN 的中国段）
+    → 部分国内云服务的 IP 会被判成国外。
+  - 例外名单在**全局模式**下只能表达字节对齐前缀（WinINET 限制），见上一条记录。
+- 复测脚本（都在 `D:\Temp\opencode\`）：
+  `check-bypass-kernel-path.js`（例外在内核路径是否生效）、`check-bypass-in-all-modes.js`（三种模式）、
+  `test-pac-ip-literal.js` / `test-geo-ip-table.js`（PAC 脚本行为）、`audit-config-roundtrip.js`（配置往返）。
+
 ### 2026-12-27 · 例外名单含国外 IP 的场景（已补第 4 个 bug，Up/ 已同步）
 
 - 用户提醒：「**我们绕过的名单很可能也是国外的**」→ 提醒我按「三种模式 × 例外类型」逐条验证，

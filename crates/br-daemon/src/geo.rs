@@ -9,7 +9,10 @@
 use std::collections::BTreeMap;
 
 /// 内嵌中国 IPv4 CIDR 表（聚合格式）。
-const CHINA_IPV4_LIST: &str = include_str!("geo/china-ipv4.txt");
+///
+/// 与内核路由的 `geoip:cn` 判定**共用同一份数据**（br-core/src/geoip/china-ipv4.txt），
+/// 避免「规则判定」与「PAC 脚本判定」两套表漂移。
+const CHINA_IPV4_LIST: &str = br_core::geoip::CHINA_IPV4_LIST;
 
 /// GEO 模式直连的常见中国域名后缀（裸域名，生成脚本时补点号边界）。
 const CHINA_DOMAIN_SUFFIXES: [&str; 79] = [
