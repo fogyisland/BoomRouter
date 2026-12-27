@@ -38,6 +38,7 @@ public sealed class DaemonManager : IDisposable
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "BoomingRouter");
         ConfigPath = Path.Combine(DataDirectory, "br.conf");
+        EnvPath = Path.Combine(DataDirectory, ".env");
         LogPath = Path.Combine(DataDirectory, "daemon.log");
     }
 
@@ -52,6 +53,19 @@ public sealed class DaemonManager : IDisposable
 
     /// <summary>当前配置文件路径。</summary>
     public string ConfigPath { get; }
+
+    /// <summary>端口配置文件路径（.env，优先级高于 br.conf）。</summary>
+    public string EnvPath { get; }
+
+    /// <summary>.env 模板内容（首次运行时写入，供用户改端口）。</summary>
+    private const string EnvTemplate = @"# BoomingRouter 端口配置（与 br.conf 同目录；本文件优先级高于 br.conf）
+# 改这里即可让守护进程与桌面端一起换端口（改完需重启客户端）。
+# BR_API=127.0.0.1:19091        # 控制接口完整地址
+# BR_API_PORT=19091             # 只改控制接口端口（host 沿用 br.conf）
+# BR_LISTEN=127.0.0.1:10810     # 代理入站完整地址
+# BR_LISTEN_PORT=10810          # 只改代理入站端口
+# BR_API_TOKEN=                  # 控制接口令牌（覆盖 br.conf 的 api_token）
+";
 
     /// <summary>守护进程日志文件路径。</summary>
     public string LogPath { get; }
@@ -71,6 +85,7 @@ public sealed class DaemonManager : IDisposable
         try
         {
             Directory.CreateDirectory(DataDirectory);
+            EnsureEnvFile();
             if (File.Exists(ConfigPath))
             {
                 return true;
@@ -123,8 +138,97 @@ public sealed class DaemonManager : IDisposable
         return null;
     }
 
-    /// <summary>控制接口地址（配置 `api` 指令，缺省 127.0.0.1:9090）。</summary>
-    public string ApiAddress => ReadConfigValue("api") ?? "127.0.0.1:9090";
+    /// <summary>控制接口地址（.env 优先，其次配置 `api` 指令，缺省 127.0.0.1:9090）。</summary>
+    public string ApiAddress
+    {
+        get
+        {
+            var fromEnv = ReadEnvValue("BR_API");
+            if (!string.IsNullOrWhiteSpace(fromEnv))
+            {
+                return fromEnv.Trim();
+            }
+            var baseAddress = ReadConfigValue("api") ?? "127.0.0.1:9090";
+            var port = ReadEnvValue("BR_API_PORT");
+            if (!string.IsNullOrWhiteSpace(port))
+            {
+                var index = baseAddress.LastIndexOf(':');
+                if (index > 0)
+                {
+                    return baseAddress[..index] + ":" + port.Trim();
+                }
+            }
+            return baseAddress;
+        }
+    }
+
+    /// <summary>确保 .env 存在（端口的唯一来源；写入带注释的模板）。</summary>
+    private void EnsureEnvFile()
+    {
+        try
+        {
+            if (File.Exists(EnvPath))
+            {
+                return;
+            }
+            var samplePath = Path.Combine(AppDirectory, "br.env.sample");
+            if (File.Exists(samplePath))
+            {
+                File.Copy(samplePath, EnvPath);
+                return;
+            }
+            File.WriteAllText(EnvPath, EnvTemplate, new UTF8Encoding(false));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            AppendLog($"准备 .env 失败：{error.Message}");
+        }
+    }
+
+    /// <summary>读取 .env 中的键值（缺失返回 null）。</summary>
+    public string? ReadEnvValue(string key)
+    {
+        try
+        {
+            if (!File.Exists(EnvPath))
+            {
+                return null;
+            }
+            foreach (var rawLine in File.ReadLines(EnvPath))
+            {
+                var line = rawLine.Trim();
+                if (line.Length == 0 || line.StartsWith('#'))
+                {
+                    continue;
+                }
+                if (line.StartsWith("export ", StringComparison.Ordinal))
+                {
+                    line = line.Substring("export ".Length).Trim();
+                }
+                var index = line.IndexOf('=');
+                if (index <= 0)
+                {
+                    continue;
+                }
+                if (!line[..index].Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var value = line[(index + 1)..].Trim();
+                if (value.Length >= 2 &&
+                    ((value[0] == '"' && value[^1] == '"') || (value[0] == '\'' && value[^1] == '\'')))
+                {
+                    value = value[1..^1].Trim();
+                }
+                return value.Length == 0 ? null : value;
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            AppendLog($"读取 .env 失败：{error.Message}");
+        }
+        return null;
+    }
 
     /// <summary>本地代理监听地址（配置 `listen` 指令，缺省 127.0.0.1:10808）。</summary>
     public string ListenAddress => ReadConfigValue("listen") ?? "127.0.0.1:10808";
@@ -132,6 +236,11 @@ public sealed class DaemonManager : IDisposable
     /// <summary>从配置文件读取 `api_token`（没有则返回空串）。</summary>
     public string ReadToken()
     {
+        var fromEnv = ReadEnvValue("BR_API_TOKEN");
+        if (!string.IsNullOrWhiteSpace(fromEnv))
+        {
+            return fromEnv.Trim();
+        }
         try
         {
             if (!File.Exists(ConfigPath))

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use br_core::config::{Config, NodeConfig, Strategy};
 use br_core::db::{self, Db};
+use br_core::dotenv::{self, EnvOverrides};
 use br_core::error::{Error, Result};
 use br_core::http_client;
 use br_core::router::Router;
@@ -106,6 +107,8 @@ pub struct AppState {
     pool_snapshot: Mutex<PoolSnapshot>,
     /// 当前生效配置来自哪个 profile（空字符串表示默认配置）。
     current_profile: Mutex<String>,
+    /// `.env` 带来的端口覆盖（保存配置时用它还原 br.conf 原值）。
+    env: RwLock<EnvOverrides>,
     /// 程序代理启动器：pid → 被启动进程。
     pub launcher: crate::launcher::LauncherRegistry,
 }
@@ -113,7 +116,13 @@ pub struct AppState {
 impl AppState {
     /// 加载初始配置；文件不存在时使用默认配置（首次运行）。
     pub fn new(config_path: PathBuf) -> Result<Arc<Self>> {
-        let config = Config::load_or_default(&config_path)?;
+        let mut config = Config::load_or_default(&config_path)?;
+        // `.env` 里的端口覆盖优先于 br.conf（守护进程与前端共用同一份来源）。
+        let env = EnvOverrides::from_env(&dotenv::load(&dotenv::env_path(&config_path)), &config);
+        env.apply(&mut config);
+        if !env.is_empty() {
+            br_core::info!("env overrides applied: {}", env.describe().join(", "));
+        }
         let router = Router::new(config.rules.clone(), config.default_action);
         let db_handle = open_database(&config, &config_path);
         // 配置文件首部的 `# profile:` 注释（须在 config_path 被移动前读取）。
@@ -140,8 +149,27 @@ impl AppState {
             pool: Arc::new(tokio::sync::Mutex::new(PoolSupervisor::new())),
             pool_snapshot: Mutex::new(PoolSnapshot::default()),
             current_profile: Mutex::new(current_profile),
+            env: RwLock::new(env),
             launcher: crate::launcher::LauncherRegistry::default(),
         }))
+    }
+
+    /// 保存配置到 `br.conf`：端口类字段由 `.env` 管理，先还原原值再写回，
+    /// 避免把 `.env` 的端口固化进配置文件。
+    fn save_config(&self, config: &Config) -> Result<()> {
+        let mut to_save = config.clone();
+        if let Ok(guard) = self.env.read() {
+            guard.restore(&mut to_save);
+        }
+        to_save.save(&self.config_path)
+    }
+
+    /// 当前 `.env` 带来的端口覆盖（供设置接口提示用）。
+    pub fn env_overrides(&self) -> EnvOverrides {
+        match self.env.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     /// 当前生效配置来自哪个 profile（空字符串表示默认配置）。
@@ -219,7 +247,13 @@ impl AppState {
 
     /// 从磁盘重新加载配置并替换运行期快照。失败时保留旧配置。
     pub fn reload(&self) -> Result<ReloadInfo> {
-        let config = Config::load_or_default(&self.config_path)?;
+        let mut config = Config::load_or_default(&self.config_path)?;
+        // `.env` 同样参与重载：改 .env 后 reload 即可生效（监听端口变化仍需重启进程）。
+        let env = EnvOverrides::from_env(&dotenv::load(&dotenv::env_path(&self.config_path)), &config);
+        env.apply(&mut config);
+        if let Ok(mut guard) = self.env.write() {
+            *guard = env;
+        }
         let router = Router::new(config.rules.clone(), config.default_action);
         let mut guard = match self.runtime.write() {
             Ok(guard) => guard,
@@ -254,7 +288,7 @@ impl AppState {
         }
         config.selected = Some(name.to_string());
         config.validate()?;
-        config.save(&self.config_path)?;
+        self.save_config(&config)?;
         let generation = self.next_generation();
         let router = Router::new(config.rules.clone(), config.default_action);
         *guard = Arc::new(Runtime {
@@ -274,7 +308,7 @@ impl AppState {
         let mut config = guard.config.clone();
         config.strategy = strategy;
         config.validate()?;
-        config.save(&self.config_path)?;
+        self.save_config(&config)?;
         let generation = self.next_generation();
         let router = Router::new(config.rules.clone(), config.default_action);
         *guard = Arc::new(Runtime {
@@ -300,7 +334,7 @@ impl AppState {
         let mut config = guard.config.clone();
         mutator(&mut config);
         config.validate()?;
-        config.save(&self.config_path)?;
+        self.save_config(&config)?;
         let generation = self.next_generation();
         let router = Router::new(config.rules.clone(), config.default_action);
         *guard = Arc::new(Runtime {
@@ -838,7 +872,7 @@ impl AppState {
         let count = nodes.len();
         config.nodes = nodes;
         config.validate()?;
-        config.save(&self.config_path)?;
+        self.save_config(&config)?;
         let generation = self.next_generation();
         let router = Router::new(config.rules.clone(), config.default_action);
         let info = ReloadInfo {
@@ -874,7 +908,7 @@ impl AppState {
             );
         }
         config.validate()?;
-        config.save(&self.config_path)?;
+        self.save_config(&config)?;
         let generation = self.next_generation();
         let router = Router::new(config.rules.clone(), config.default_action);
         let info = ReloadInfo {

@@ -27,8 +27,15 @@ mod tray;
 
 fn main() -> Result<(), String> {
     let config_path = daemon::ensure_config_path()?;
-    let config = Config::load(&config_path)
+    daemon::ensure_env_file(&config_path);
+    let mut config = Config::load(&config_path)
         .map_err(|error| format!("读取配置 {}: {error}", config_path.display()))?;
+    // `.env` 里的端口覆盖（与守护进程同一份来源：%APPDATA%\BoomingRouter\.env）。
+    let env = br_core::dotenv::EnvOverrides::from_env(
+        &br_core::dotenv::load(&br_core::dotenv::env_path(&config_path)),
+        &config,
+    );
+    env.apply(&mut config);
 
     let client = api::DaemonClient::new(config.api.clone(), config.api_token.clone());
     // 托盘右键菜单「打开网页面板」用的地址，端口来自 br.conf 的 api 配置。

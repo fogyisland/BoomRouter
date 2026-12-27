@@ -306,6 +306,25 @@ impl fmt::Display for Rule {
     }
 }
 
+/// 目标是否为本机回环地址。
+fn is_loopback(host: Option<&str>, ip: Option<IpAddr>) -> bool {
+    if let Some(address) = ip {
+        if address.is_loopback() {
+            return true;
+        }
+    }
+    let Some(name) = host else {
+        return false;
+    };
+    if name == "localhost" || name == "localhost.localdomain" {
+        return true;
+    }
+    match name.parse::<IpAddr>() {
+        Ok(address) => address.is_loopback(),
+        Err(_) => false,
+    }
+}
+
 /// 一次分流查询的目标描述。
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
@@ -342,8 +361,14 @@ impl Router {
     }
 
     /// 按顺序匹配，返回第一个命中的动作，否则返回默认动作。
+    ///
+    /// 回环地址（127.0.0.0/8 / ::1 / localhost）一律直连：把本机回环目标送进远端节点
+    /// 必然失败（浏览器访问本机控制接口时若被规则导进代理，会形成自环）。
     pub fn route(&self, target: &Target<'_>) -> Action {
         let host = target.host.map(|value| value.trim_end_matches('.').to_ascii_lowercase());
+        if is_loopback(host.as_deref(), target.ip) {
+            return Action::Direct;
+        }
         for rule in &self.rules {
             let hit = match &rule.matcher {
                 Matcher::DomainFull(_) | Matcher::DomainSuffix(_) | Matcher::DomainKeyword(_) => {
@@ -561,6 +586,32 @@ mod tests {
         assert!(keyword.matches_domain("www.google.com"));
         assert!(keyword.matches_domain("googleapis.com"));
         assert!(!keyword.matches_domain("example.com"));
+    }
+
+    #[test]
+    fn loopback_targets_always_go_direct() {
+        let router = Router::new(vec![], Action::Proxy);
+        let literal = Target {
+            host: Some("127.0.0.1"),
+            ip: None,
+            port: 19091,
+            process: None,
+        };
+        assert_eq!(router.route(&literal), Action::Direct);
+        let named = Target {
+            host: Some("localhost"),
+            ip: None,
+            port: 19091,
+            process: None,
+        };
+        assert_eq!(router.route(&named), Action::Direct);
+        let remote = Target {
+            host: Some("www.example.com"),
+            ip: None,
+            port: 443,
+            process: None,
+        };
+        assert_eq!(router.route(&remote), Action::Proxy);
     }
 
     #[test]

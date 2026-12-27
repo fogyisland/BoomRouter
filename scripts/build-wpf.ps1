@@ -102,6 +102,15 @@ if (Test-Path $sample) {
     Invoke-WithRetry { Copy-Item $sample -Destination (Join-Path $appDir 'br.conf.sample') -Force }
 }
 
+# 端口配置模板（.env）：客户端与 Relay 的端口单一来源，首次运行时复制成 .env。
+$envSample = Join-Path $root 'br.env.sample'
+if (-not (Test-Path $envSample)) {
+    $envSample = Join-Path $root 'Up\Windows\br.env.sample'
+}
+if (Test-Path $envSample) {
+    Invoke-WithRetry { Copy-Item $envSample -Destination (Join-Path $appDir 'br.env.sample') -Force }
+}
+
 # 生成压缩包
 $zip = Join-Path $dist 'BoomingRouter-Windows.zip'
 if (Test-Path $zip) {

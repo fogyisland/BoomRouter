@@ -51,6 +51,18 @@ done
 say() { printf '[install] %s\n' "$*"; }
 die() { printf '[install] ✘ %s\n' "$*" >&2; exit 1; }
 
+# 读取部署包里的 .env（端口与令牌的单一来源；文件不存在时全部留空）。
+ENV_FILE="$SRC/.env"
+env_value() {
+  local key="$1" line value
+  [ -f "$ENV_FILE" ] || return 0
+  line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$ENV_FILE" | tail -n 1 || true)"
+  [ -n "$line" ] || return 0
+  value="${line#*=}"
+  value="$(printf '%s' "$value" | sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)$/\1/' -e "s/^'\(.*\)$/\1/")"
+  printf '%s' "$value"
+}
+
 gen_token() {
   if command -v openssl >/dev/null 2>&1; then
     openssl rand -hex 24
@@ -172,6 +184,16 @@ say "已铺设 $DEST/{br-relay,br-console}"
 # ---------- 3. 配置（已有则沿用，--force 才重生成） ----------
 RELAY_CONF="$DEST/br-relay/br-relay.conf"
 CONSOLE_CONF="$DEST/br-console/config.json"
+# .env 里的端口与密钥优先（缺失才用默认值 / 随机生成）。
+RELAY_LISTEN_ADDR="$(env_value BR_RELAY_LISTEN)"
+[ -n "$RELAY_LISTEN_ADDR" ] || RELAY_LISTEN_ADDR="127.0.0.1:${RELAY_PORT}"
+RELAY_TUNNEL_ADDR="$(env_value BR_RELAY_TUNNEL)"
+[ -n "$RELAY_TUNNEL_ADDR" ] || RELAY_TUNNEL_ADDR="0.0.0.0:${TUNNEL_PORT}"
+RELAY_CONTROL_PORT="${RELAY_LISTEN_ADDR##*:}"
+ENV_AGENT_TOKEN="$(env_value BR_RELAY_AGENT_TOKEN)"
+ENV_API_TOKEN="$(env_value BR_RELAY_API_TOKEN)"
+ENV_TICKET_KEY="$(env_value BR_RELAY_TICKET_KEY)"
+ENV_RELAY_DB="$(env_value BR_RELAY_DB)"
 REUSE=0
 if [ -f "$RELAY_CONF" ] && [ -f "$CONSOLE_CONF" ] && [ "$FORCE" -eq 0 ]; then
   REUSE=1
@@ -192,19 +214,20 @@ if [ "$REUSE" -eq 1 ]; then
   [ -n "$CONSOLE_PORT" ] || CONSOLE_PORT=8089
   say "沿用现有配置（令牌不变）；如需重置请加 --force"
 else
-  AGENT_TOKEN="$(gen_token)"
-  API_TOKEN="$(gen_token)"
-  TICKET_KEY="$(gen_token)"
+  AGENT_TOKEN="${ENV_AGENT_TOKEN:-$(gen_token)}"
+  API_TOKEN="${ENV_API_TOKEN:-$(gen_token)}"
+  TICKET_KEY="${ENV_TICKET_KEY:-$(gen_token)}"
+  RELAY_DB_PATH="${ENV_RELAY_DB:-$RELAY_DB}"
   [ -n "$ADMIN_PASSWORD" ] || ADMIN_PASSWORD="$(gen_password)"
 
   cat >"$RELAY_CONF" <<EOF
 # 由 install.sh 生成（$(date '+%F %T')）
-listen 127.0.0.1:${RELAY_PORT}
-tunnel 0.0.0.0:${TUNNEL_PORT}
+listen ${RELAY_LISTEN_ADDR}
+tunnel ${RELAY_TUNNEL_ADDR}
 agent_token ${AGENT_TOKEN}
 api_token ${API_TOKEN}
 ticket_key ${TICKET_KEY}
-db ${RELAY_DB}
+db ${RELAY_DB_PATH}
 heartbeat_timeout 120
 max_conns_per_agent 64
 EOF
@@ -225,7 +248,7 @@ const config = {
   db_path: "./data/console.db",
 };
 fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n");
-' "$CONSOLE_CONF" "http://127.0.0.1:${RELAY_PORT}" "$AGENT_TOKEN" "$API_TOKEN" \
+' "$CONSOLE_CONF" "http://${RELAY_LISTEN_ADDR}" "$AGENT_TOKEN" "$API_TOKEN" \
     "$ADMIN_USER" "$ADMIN_PASSWORD" "$CONSOLE_PORT"
 
   say "已生成 br-relay.conf 与 console/config.json（令牌随机）"
@@ -279,10 +302,10 @@ EOF
   say "已启动 br-relay / br-console"
 
   if command -v curl >/dev/null 2>&1; then
-    wait_http "http://127.0.0.1:${RELAY_PORT}/health" 200 "br-relay 控制面" br-relay || true
+    wait_http "http://127.0.0.1:${RELAY_CONTROL_PORT}/health" 200 "br-relay 控制面" br-relay || true
     wait_http "http://127.0.0.1:${CONSOLE_PORT}/" 200 "Web 控制台" br-console || true
   else
-    say "未安装 curl，跳过健康检查（可手动 curl http://127.0.0.1:${RELAY_PORT}/health）"
+    say "未安装 curl，跳过健康检查（可手动 curl http://127.0.0.1:${RELAY_CONTROL_PORT}/health）"
   fi
 else
   say "--no-systemd：未安装/启动服务。手动启动："
@@ -295,8 +318,11 @@ echo
 echo "==================== 部署完成 ===================="
 echo "部署目录      : $DEST"
 echo "控制台监听    : 127.0.0.1:${CONSOLE_PORT}（仅本机，供宝塔反代）"
-echo "控制面监听    : 127.0.0.1:${RELAY_PORT}（仅本机）"
-echo "数据面监听    : 0.0.0.0:${TUNNEL_PORT}（必须公网放行）"
+echo "控制面监听    : ${RELAY_LISTEN_ADDR}（仅本机）"
+echo "数据面监听    : ${RELAY_TUNNEL_ADDR}（必须公网放行）"
+if [ -f "$ENV_FILE" ]; then
+  echo "端口来源      : .env（$ENV_FILE）"
+fi
 echo
 echo "管理员账号    : ${ADMIN_USER}"
 if [ "$REUSE" -eq 1 ]; then
@@ -311,7 +337,7 @@ echo
 echo "剩余 3 步（宝塔面板）："
 echo "  1) 网站 → 添加站点（纯静态，域名填你的）→ 站点设置 → 反向代理："
 echo "       代理目录 /        → http://127.0.0.1:${CONSOLE_PORT}"
-echo "       代理目录 /health  → http://127.0.0.1:${RELAY_PORT}   （可选）"
+echo "       代理目录 /health  → http://127.0.0.1:${RELAY_CONTROL_PORT}   （可选）"
 echo "     然后在「配置文件」里确认反代段含 proxy_set_header X-Forwarded-Proto \$scheme;"
 echo "  2) 站点设置 → SSL → Let's Encrypt 一键申请，并打开「强制 HTTPS」"
 echo "  3) 安全 → 系统防火墙 放行 ${TUNNEL_PORT}/tcp（云厂商安全组也要放行）"

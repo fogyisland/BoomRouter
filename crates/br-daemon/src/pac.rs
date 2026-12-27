@@ -31,6 +31,14 @@ pub fn generate(rules: &[Rule], bypass: &[String], default_action: Action, proxy
     script.push_str("// Rules come from br.conf 'rule' directives; 'bypass' entries always go DIRECT. port:/process:/IPv6 CIDR rules are skipped (PAC limitations).\n");
     script.push_str("function FindProxyForURL(url, host) {\n");
     script.push_str("  host = String(host).toLowerCase();\n");
+    // 本地地址一律直连（回环 + 私网）：浏览器访问本机控制接口（127.0.0.1:19091）的请求
+    // 若被导进代理，代理会按规则把它送到远端节点，节点访问不到本机 → 面板与「地区评估」
+    // 拿不到正确结果。与 geo 脚本的 isPrivateIp、全局模式的 ProxyOverride 保持一致。
+    script.push_str("  if (isPlainHostName(host) || host === \"localhost\" || host === \"::1\") return DIRECT;\n");
+    script.push_str("  if (isInNet(dnsResolve(host), \"127.0.0.0\", \"255.0.0.0\")) return DIRECT;\n");
+    script.push_str("  if (isInNet(dnsResolve(host), \"10.0.0.0\", \"255.0.0.0\")) return DIRECT;\n");
+    script.push_str("  if (isInNet(dnsResolve(host), \"172.16.0.0\", \"255.240.0.0\")) return DIRECT;\n");
+    script.push_str("  if (isInNet(dnsResolve(host), \"192.168.0.0\", \"255.255.0.0\")) return DIRECT;\n");
     // 例外条目最先输出：用户明确要求不走代理的目标压过一切规则。
     // `ip:` 条目解析失败时静默跳过（配置端 normalize_bypass 已拦截，防御性处理）。
     for entry in bypass {
@@ -201,7 +209,12 @@ mod tests {
         // 跳过的规则不能产生 return。
         let body = script
             .lines()
-            .filter(|line| line.trim_start().starts_with("if ("))
+            // 本地地址直连是固定前缀（不算规则产生的 if）。
+            .filter(|line| {
+                line.trim_start().starts_with("if (")
+                    && !line.contains("isPlainHostName")
+                    && !line.contains("dnsResolve(host)")
+            })
             .count();
         assert_eq!(body, 0);
     }
@@ -212,10 +225,28 @@ mod tests {
             generate(&[], &[], Action::Direct, "127.0.0.1:10810"),
             "// BoomingRouter PAC script (auto-generated, do not edit)\n\
              // Rules come from br.conf 'rule' directives; 'bypass' entries always go DIRECT. port:/process:/IPv6 CIDR rules are skipped (PAC limitations).\n\
-             function FindProxyForURL(url, host) {\n  host = String(host).toLowerCase();\n  return DIRECT;\n}\n"
+             function FindProxyForURL(url, host) {\n  host = String(host).toLowerCase();\n  \
+             if (isPlainHostName(host) || host === \"localhost\" || host === \"::1\") return DIRECT;\n  \
+             if (isInNet(dnsResolve(host), \"127.0.0.0\", \"255.0.0.0\")) return DIRECT;\n  \
+             if (isInNet(dnsResolve(host), \"10.0.0.0\", \"255.0.0.0\")) return DIRECT;\n  \
+             if (isInNet(dnsResolve(host), \"172.16.0.0\", \"255.240.0.0\")) return DIRECT;\n  \
+             if (isInNet(dnsResolve(host), \"192.168.0.0\", \"255.255.0.0\")) return DIRECT;\n  \
+             return DIRECT;\n}\n"
         );
         let blocked = generate(&[], &[], Action::Block, "127.0.0.1:10810");
         assert!(blocked.contains("return \"PROXY 127.0.0.1:9\";"));
+    }
+
+    #[test]
+    fn local_addresses_bypass_the_proxy() {
+        let script = generate(&[], &[], Action::Proxy, "127.0.0.1:10810");
+        assert!(script.contains("host === \"localhost\""));
+        assert!(script.contains("isInNet(dnsResolve(host), \"127.0.0.0\", \"255.0.0.0\")"));
+        assert!(script.contains("isInNet(dnsResolve(host), \"192.168.0.0\", \"255.255.0.0\")"));
+        // 本地直连判定必须排在用户规则之前，避免被规则改写。
+        let local_pos = script.find("127.0.0.0").unwrap();
+        let rule_pos = script.find("return \"PROXY").unwrap();
+        assert!(local_pos < rule_pos);
     }
 
     #[test]

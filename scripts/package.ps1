@@ -166,6 +166,12 @@ probe_timeout 8
         (New-Object System.Text.UTF8Encoding($false)))
 }
 
+# 端口配置模板（.env）：客户端与 Relay 的端口单一来源（改这里即可整体换端口）。
+$envSample = Join-Path $root 'br.env.sample'
+if (Test-Path $envSample) {
+    Copy-Item $envSample -Destination (Join-Path $windowsUp 'br.env.sample') -Force
+}
+
 # 公网服务器整包：br-relay（多架构）+ Web 控制台 + 总部署指南，自包含可直接上传。
 # 取代原先散放的 Up/relay 与 Up/console 两个目录。
 $relayDeploy = Join-Path $root 'deploy\relay'

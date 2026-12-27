@@ -59,13 +59,8 @@ async fn run() -> Result<()> {
         }
     }
 
-    let text = std::fs::read_to_string(&config_path).map_err(|error| {
-        Error::Io(std::io::Error::new(
-            error.kind(),
-            format!("read relay config {}: {error}", config_path.display()),
-        ))
-    })?;
-    let config = Config::parse(&text)?;
+    // 配置文件 + 同目录 .env 覆盖（端口等参数以 .env 为准）。
+    let config = Config::load_with_env(&config_path)?;
 
     log::init(LogConfig {
         to_stderr: true,

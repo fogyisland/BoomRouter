@@ -77,6 +77,29 @@ pub fn ensure_config_path() -> Result<PathBuf, String> {
     Err("无法初始化 br.conf（程序目录不可写且无法确定 %APPDATA% 目录）".to_string())
 }
 
+/// `.env` 模板：端口的唯一来源（与 br.conf 同目录，优先级高于 br.conf）。
+pub const ENV_TEMPLATE: &str = r#"# BoomingRouter 端口配置（与 br.conf 同目录；本文件优先级高于 br.conf）
+# 改这里即可让守护进程与桌面端一起换端口（改完需重启客户端）。
+# BR_API=127.0.0.1:19091        # 控制接口完整地址
+# BR_API_PORT=19091             # 只改控制接口端口（host 沿用 br.conf）
+# BR_LISTEN=127.0.0.1:10810     # 代理入站完整地址
+# BR_LISTEN_PORT=10810          # 只改代理入站端口
+# BR_API_TOKEN=                  # 控制接口令牌（覆盖 br.conf 的 api_token）
+"#;
+
+/// 确保 `.env` 存在（写入带注释的模板；用户改端口后守护进程与前端一起生效）。
+pub fn ensure_env_file(config_path: &std::path::Path) -> Option<PathBuf> {
+    let env_path = br_core::dotenv::env_path(config_path);
+    if env_path.exists() {
+        return Some(env_path);
+    }
+    let dir = env_path.parent()?;
+    if std::fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    std::fs::write(&env_path, ENV_TEMPLATE).ok().map(|_| env_path)
+}
+
 /// 定位 `br-daemon.exe`（优先与当前可执行文件同目录）。
 pub fn find_daemon_binary() -> PathBuf {
     let name = if cfg!(windows) {

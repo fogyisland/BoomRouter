@@ -112,6 +112,13 @@ pub fn set_field(state: &AppState, key: &str, value: &str) -> Result<SetOutcome>
         if value.is_empty() {
             return Err(Error::config(format!("{key} must not be empty")));
         }
+        // 端口由 `.env` 管理时，改 br.conf 不生效，直接提示去改 `.env`。
+        let env = state.env_overrides();
+        if (key == "api" && env.api.is_some()) || (key == "listen" && env.listen.is_some()) {
+            return Err(Error::config(format!(
+                "{key} 端口由 .env 管理，请修改 .env 后重启"
+            )));
+        }
         // 只写盘：不替换运行期快照（监听地址无法热改）。
         let mut config = Config::load(&state.config_path)?;
         match key.as_str() {

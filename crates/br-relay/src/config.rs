@@ -13,9 +13,17 @@
 //! max_conns_per_agent 64
 //! ```
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use br_core::error::{Error, Result};
+
+/// 取 `.env` 中的键值（去空白；空值视为未设置）。
+fn env_value(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    env.get(key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
 
 /// 中继配置。
 #[derive(Debug, Clone)]
@@ -111,6 +119,60 @@ impl Config {
         }
         config.validate()?;
         Ok(config)
+    }
+
+    /// 读取配置文件并应用 `.env` 覆盖（`.env` 与配置文件同目录，优先级更高）。
+    ///
+    /// 支持的键：
+    /// - `BR_RELAY_LISTEN` / `BR_RELAY_LISTEN_PORT`：控制面监听（后者只改端口）
+    /// - `BR_RELAY_TUNNEL` / `BR_RELAY_TUNNEL_PORT`：数据面监听（后者只改端口）
+    /// - `BR_RELAY_AGENT_TOKEN` / `BR_RELAY_API_TOKEN` / `BR_RELAY_TICKET_KEY` / `BR_RELAY_DB`
+    ///
+    /// 数据面地址会随注册/心跳/票据响应下发给前端，改端口后前端自动跟随。
+    pub fn load_with_env(config_path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(config_path).map_err(|error| {
+            Error::Io(std::io::Error::new(
+                error.kind(),
+                format!("read relay config {}: {error}", config_path.display()),
+            ))
+        })?;
+        let mut config = Self::parse(&text)?;
+        config.apply_env(&br_core::dotenv::load(&br_core::dotenv::env_path(config_path)));
+        Ok(config)
+    }
+
+    /// 应用 `.env` 覆盖：完整地址优先，其次只给端口时沿用原 host。
+    pub fn apply_env(&mut self, env: &BTreeMap<String, String>) {
+        if let Some(value) = env_value(env, "BR_RELAY_LISTEN") {
+            self.listen = value;
+        } else if let Some(port) = env_value(env, "BR_RELAY_LISTEN_PORT") {
+            if let Some(address) = br_core::dotenv::replace_port(&self.listen, &port) {
+                self.listen = address;
+            }
+        }
+        if let Some(value) = env_value(env, "BR_RELAY_TUNNEL") {
+            self.tunnel = value;
+        } else if let Some(port) = env_value(env, "BR_RELAY_TUNNEL_PORT") {
+            if let Some(address) = br_core::dotenv::replace_port(&self.tunnel, &port) {
+                self.tunnel = address;
+            }
+        }
+        if let Some(value) = env_value(env, "BR_RELAY_AGENT_TOKEN") {
+            self.agent_token = value;
+        }
+        if let Some(value) = env_value(env, "BR_RELAY_API_TOKEN") {
+            self.api_token = value;
+        }
+        if let Some(value) = env_value(env, "BR_RELAY_TICKET_KEY") {
+            self.ticket_key = value;
+        }
+        if let Some(value) = env_value(env, "BR_RELAY_DB") {
+            self.db_path = if value.is_empty() || value.eq_ignore_ascii_case("off") {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
+        }
     }
 
     /// 校验必填项。

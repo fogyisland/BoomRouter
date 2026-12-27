@@ -319,6 +319,41 @@ br-cli [--config <path>] <command> [args]
 | POST | `/shortcut` | 创建桌面快捷方式 |
 | POST | `/shutdown` | 优雅退出守护进程 |
 
+## 端口配置（.env）
+
+端口的**单一来源**是 `.env`（与 `br.conf` / `br-relay.conf` 同目录），优先级高于配置文件：
+
+| 位置 | 文件 | 作用 |
+| --- | --- | --- |
+| 客户端 | `%APPDATA%\BoomingRouter\.env` | 守护进程按 `BR_API` 监听，桌面端按同一个值连接 |
+| 云端 Relay | `/opt/br-relay/.env` | br-relay 的 `BR_RELAY_LISTEN` / `BR_RELAY_TUNNEL` |
+
+支持的键（大小写不敏感，`BR_API_PORT` 这类只给端口时 host 沿用配置文件）：
+
+```ini
+# 客户端侧
+BR_API=127.0.0.1:19091        # 控制接口完整地址（守护进程监听 + 桌面端连接）
+BR_API_PORT=19091             # 只改端口
+BR_LISTEN=127.0.0.1:10810     # 代理入站地址（系统代理 / PAC 指向它）
+BR_LISTEN_PORT=10810
+BR_API_TOKEN=                  # 控制接口令牌（覆盖 br.conf）
+
+# 云端 Relay 侧
+BR_RELAY_LISTEN=127.0.0.1:9090   # 控制面（设备端注册 / 心跳）
+BR_RELAY_LISTEN_PORT=9090
+BR_RELAY_TUNNEL=0.0.0.0:9443     # 数据面（agent 反向隧道）
+BR_RELAY_TUNNEL_PORT=9443
+BR_RELAY_AGENT_TOKEN=             # 三个密钥：留空则由 install.sh 随机生成
+BR_RELAY_API_TOKEN=
+BR_RELAY_TICKET_KEY=
+BR_RELAY_DB=/var/lib/br-relay/relay.db
+```
+
+- 改完需**重启对应进程**（端口是监听参数，不能热改）；`reload` 接口不会改变已绑定的端口。
+- br-relay 的数据面地址会随注册 / 心跳 / 票据响应下发给前端，**改端口后前端自动跟随**，客户端无需改配置；
+  服务器上只有控制台的 `relay_url` 需要与之对齐（`install.sh` 会自动按 `.env` 生成）。
+- 模板见 `br.env.sample`（客户端首次运行时自动复制为 `.env`）。
+
 ## Android 与路由器版本构建
 
 ```powershell
