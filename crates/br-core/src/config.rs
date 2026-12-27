@@ -190,6 +190,8 @@ pub struct Config {
     pub bypass: Vec<String>,
     /// TUN 绕过网段（CIDR）：这些目标的流量用主机路由直接走物理网卡，不进 TUN 设备。
     pub tun_bypass: Vec<String>,
+    /// 是否启用 TUN 的 fake-ip（DNS 劫持时答假 IP，出站用域名连接）。
+    pub fakeip: bool,
     /// 未命中任何规则时的动作
     pub default_action: Action,
     /// 控制接口访问令牌（为空表示不校验，仅接受回环连接）
@@ -244,6 +246,7 @@ impl Default for Config {
             rules: Vec::new(),
             bypass: Vec::new(),
             tun_bypass: Vec::new(),
+            fakeip: false,
             default_action: Action::Proxy,
             api_token: None,
             db_enabled: true,
@@ -493,6 +496,12 @@ impl Config {
                         config.bypass.push(entry);
                     }
                 }
+                "fakeip" => {
+                    config.fakeip = matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "on" | "true" | "1" | "yes"
+                    );
+                }
                 "tun_bypass" => {
                     // TUN 绕过网段：先校验 CIDR 再原样保存，由守护进程解析成路由条目。
                     let entry = value.trim();
@@ -694,6 +703,9 @@ impl Config {
         }
         for entry in &self.tun_bypass {
             out.push_str(&format!("tun_bypass {entry}\n"));
+        }
+        if self.fakeip {
+            out.push_str("fakeip on\n");
         }
         out
     }
@@ -1493,6 +1505,7 @@ mod tests {
             rules: vec![Rule::parse("domain:example.cn direct").unwrap()],
             bypass: vec!["bank.example.cn".to_string(), "ip:192.168.0.0/16".to_string()],
             tun_bypass: vec!["10.0.0.0/8".to_string(), "203.0.113.7/32".to_string()],
+            fakeip: true,
             default_action: Action::Direct,
             api_token: Some("tok-123".to_string()),
             db_enabled: true,
@@ -1527,6 +1540,7 @@ mod tests {
         assert_eq!(parsed.rules, config.rules, "rules");
         assert_eq!(parsed.bypass, config.bypass, "bypass");
         assert_eq!(parsed.tun_bypass, config.tun_bypass, "tun_bypass");
+        assert_eq!(parsed.fakeip, config.fakeip, "fakeip");
         assert_eq!(parsed.default_action, config.default_action, "default_action");
         assert_eq!(parsed.api_token, config.api_token, "api_token");
         assert_eq!(parsed.db_enabled, config.db_enabled, "db_enabled");

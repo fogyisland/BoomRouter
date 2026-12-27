@@ -259,6 +259,15 @@ rule process:chrome.exe direct
   - `domain:example.com` / `.example.com`（等价写法）
   - `ip:192.168.0.0/16`（IPv4 CIDR）
   - 桌面端「例外规则」页与 `POST /proxy-bypass/set?items=...` 改的是同一份配置。
+- `fakeip on`：**仅在启用 TUN 透明代理时生效**的 fake-ip 模式（默认 `off`）。
+  开启后 TUN 劫持 DNS 时不再返回真实 IP，而是返回保留段 `198.18.0.0/15` 里的**假 IP**，
+  并记录「域名 ↔ 假 IP」映射；客户端连到假 IP 时：
+  - 路由按**域名**匹配 → `domain:` 规则与例外名单里的域名在 TUN 下也能生效；
+  - 出站用**域名**连接 → 由节点在境外解析，**本地 DNS 污染不再影响连接目标**；
+  - 顺带省掉一次真实 DNS 查询。
+  代价：客户端拿到的是假 IP（个别做反向 DNS 的程序会失败）；用 DoH / 自定义 DNS 的应用
+  不经过劫持，拿不到假 IP，仍走原来的 IP 路径。
+
 - `tun_bypass <CIDR>`：**仅在启用 TUN 透明代理时生效**的绕过网段。
   这些目标的流量用主机 / 网段路由直接走物理网卡，**根本不进 TUN 设备**
   （Windows 走 `CreateIpForwardEntry2`，Linux 走 rtnetlink 策略路由表 2022）。

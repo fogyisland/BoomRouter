@@ -8,10 +8,11 @@ pub mod network;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use br_core::dns::DnsResolver;
+use br_core::fakeip::FakeIpPool;
 use br_core::error::{Error, Result};
 use br_core::outbound::{self, BoxStream};
 use br_core::protocol::address::Address;
@@ -73,6 +74,8 @@ pub struct TunService {
     network: Option<Arc<tokio::sync::Mutex<network::Guard>>>,
     /// 共享 DNS 解析器（带缓存）；与路由层的「按需解析」共用同一份实例。
     dns: Arc<DnsResolver>,
+    /// Fake-IP 池（启用 `fakeip on` 时存在）：域名 ↔ 假 IP 的双向映射。
+    fakeip: Option<Arc<Mutex<FakeIpPool>>>,
 }
 
 /// 启动 TUN 服务：设备线程负责收发 IP 包，异步任务负责协议处理。
@@ -114,6 +117,12 @@ pub fn spawn(
         })
         .map_err(|error| Error::internal(format!("spawn tun device thread failed: {error}")))?;
 
+    // fake-ip 池：启用 `fakeip on` 时创建（域名 ↔ 假 IP 的双向映射）。
+    let fakeip = {
+        let enabled = state.runtime().config.fakeip;
+        enabled.then(|| Arc::new(Mutex::new(FakeIpPool::with_defaults())))
+    };
+
     let service = TunService {
         state,
         incoming: incoming_rx,
@@ -122,6 +131,7 @@ pub fn spawn(
         udp: HashMap::new(),
         network,
         dns: Arc::new(DnsResolver::new(Vec::new())),
+        fakeip,
     };
     tokio::spawn(async move {
         let mut service = service;
@@ -287,16 +297,32 @@ impl TunService {
         Ok(())
     }
 
+    /// 查出假 IP 对应的域名（fake-ip 启用且该地址在池内时）。
+    fn fakeip_domain(&self, ip: std::net::IpAddr) -> Option<String> {
+        let pool = self.fakeip.as_ref()?;
+        let address = match ip {
+            std::net::IpAddr::V4(address) => address,
+            std::net::IpAddr::V6(_) => return None,
+        };
+        let guard = match pool.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.lookup(address).map(|value| value.to_string())
+    }
+
     /// 建立到上游的 TCP 连接（走代理或直连），在 Windows 下反查本地进程名以支持 `process:` 规则。
     async fn connect_tcp(
         &self,
         source: SocketAddr,
         target: SocketAddr,
     ) -> Result<(tokio::io::ReadHalf<BoxStream>, tokio::io::WriteHalf<BoxStream>)> {
+        // fake-ip：目标是假地址时还原成域名 —— 路由能按域名匹配，出站也用域名（节点境外解析）。
+        let domain = self.fakeip_domain(target.ip());
         let process = lookup_tun_process(source, target).await;
         let runtime = self.state.runtime();
         let action = runtime.router.route(&Target {
-            host: None,
+            host: domain.as_deref(),
             ip: Some(target.ip()),
             port: target.port(),
             process: process.as_deref(),
@@ -311,15 +337,24 @@ impl TunService {
         match action {
             Action::Block => Err(Error::protocol("tun target blocked")),
             Action::Direct => {
-                let stream = tokio::net::TcpStream::connect(target)
-                    .await
-                    .map_err(|error| Error::Io(error).context("tun direct connect"))?;
+                let stream = match &domain {
+                    Some(domain) => tokio::net::TcpStream::connect((domain.as_str(), target.port()))
+                        .await
+                        .map_err(|error| Error::Io(error).context("tun direct connect"))?,
+                    None => tokio::net::TcpStream::connect(target)
+                        .await
+                        .map_err(|error| Error::Io(error).context("tun direct connect"))?,
+                };
                 let boxed: BoxStream = Box::new(stream);
                 let (reader, writer) = tokio::io::split(boxed);
                 Ok((reader, writer))
             }            Action::Proxy => {
                 let node = node.ok_or_else(|| Error::not_found("no node selected for tun proxy"))?;
-                let address = Address::Ip(target.ip());
+                // 假地址换成真实域名：由节点在境外解析，避开本地污染。
+                let address = match &domain {
+                    Some(domain) => Address::Domain(domain.clone()),
+                    None => Address::Ip(target.ip()),
+                };
                 let stream = outbound::connect(&node, &address, target.port(), Duration::from_secs(15))
                     .await?;
                 let (reader, writer) = tokio::io::split(stream);
@@ -414,14 +449,17 @@ impl TunService {
                 resolver,
                 fallback,
                 pending: None,
+                fakeip: self.fakeip.clone(),
             }
         } else {
+            // fake-ip：目标是假地址时还原成域名（路由按域名匹配，出站也用域名）。
+            let domain = self.fakeip_domain(target.ip());
             let runtime = self.state.runtime();
             // UDP 也反查进程名：TUN 捕获的源端点即应用 socket 本地端点，
             // 这样 `process:` 规则在 TUN + UDP（游戏 / QUIC）下同样生效。
             let process = lookup_tun_udp_process(key.source).await;
             let action = runtime.router.route(&Target {
-                host: None,
+                host: domain.as_deref(),
                 ip: Some(target.ip()),
                 port: target.port(),
                 process: process.as_deref(),
@@ -442,7 +480,10 @@ impl TunService {
                 Action::Proxy => {
                     let node = node
                         .ok_or_else(|| Error::not_found("no node selected for tun proxy"))?;
-                    let address = Address::Ip(target.ip());
+                    let address = match &domain {
+                        Some(domain) => Address::Domain(domain.clone()),
+                        None => Address::Ip(target.ip()),
+                    };
                     let stream = outbound::connect_udp(
                         &node,
                         &address,
@@ -534,6 +575,8 @@ enum UdpUpstream {
         fallback: tokio::net::UdpSocket,
         /// 已构造待取走的应答报文。
         pending: Option<Vec<u8>>,
+        /// Fake-IP 池（启用时存在）：A 查询直接答假 IP。
+        fakeip: Option<Arc<Mutex<FakeIpPool>>>,
     },
 }
 
@@ -550,9 +593,30 @@ impl UdpUpstream {
                 resolver,
                 fallback,
                 pending,
+                fakeip,
             } => {
                 match br_core::dns::parse_query(payload) {
                     Some(query) => {
+                        // fake-ip：A 查询直接答假 IP，**不做真实解析**
+                        // （省一次上游查询，也不受本地 DNS 污染影响）。
+                        if query.qtype == br_core::dns::QTYPE_A {
+                            if let Some(pool) = fakeip {
+                                let address = {
+                                    let mut guard = match pool.lock() {
+                                        Ok(guard) => guard,
+                                        Err(poisoned) => poisoned.into_inner(),
+                                    };
+                                    guard.allocate(&query.domain)
+                                };
+                                if !address.is_unspecified() {
+                                    *pending = Some(br_core::dns::build_response(
+                                        &query,
+                                        &[std::net::IpAddr::V4(address)],
+                                    ));
+                                    return Ok(());
+                                }
+                            }
+                        }
                         let want_ipv6 = query.qtype == br_core::dns::QTYPE_AAAA;
                         match resolver.resolve(&query.domain).await {
                             Ok(records) => {
@@ -850,6 +914,40 @@ mod tests {
         }
     }
 
+    /// fake-ip：假地址能还原成域名，普通地址没有映射。
+    #[test]
+    fn fakeip_maps_fake_addresses_back_to_domains() {
+        let pool = Arc::new(Mutex::new(FakeIpPool::with_defaults()));
+        let address = {
+            let mut guard = match pool.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.allocate("www.example.com")
+        };
+        let (_incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (outgoing_tx, _outgoing_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let service = TunService {
+            state: direct_state(),
+            incoming: incoming_rx,
+            outgoing: outgoing_tx,
+            tcp: HashMap::new(),
+            udp: HashMap::new(),
+            network: None,
+            dns: Arc::new(DnsResolver::new(Vec::new())),
+            fakeip: Some(pool),
+        };
+        assert_eq!(
+            service.fakeip_domain(IpAddr::V4(address)),
+            Some("www.example.com".to_string())
+        );
+        // 非假地址没有映射。
+        assert_eq!(
+            service.fakeip_domain(IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4))),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn tun_tcp_flow_reaches_the_upstream_and_comes_back() {
         let echo = spawn_echo().await;
@@ -864,6 +962,7 @@ mod tests {
             udp: HashMap::new(),
             network: None,
             dns: Arc::new(DnsResolver::new(Vec::new())),
+            fakeip: None,
         };
 
         let client_ip = [10, 0, 0, 2];

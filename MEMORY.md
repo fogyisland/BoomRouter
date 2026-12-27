@@ -165,6 +165,28 @@
        解决「SOCKS/HTTP 入站只有域名 → `ip:`/`geoip:cn` 规则不生效」。
     两者可合并做：路由层加一个「按需解析 + 缓存」的中间层。
   - 完整报告要点见 README 新增章节；官方链接见该章节表格。
+### 2026-12-27 · B 轮：TUN fake-ip（已实现，Up/ 已同步）
+
+- 目标：让 TUN 模式下也能**按域名分流**（原本只有 IP → `domain:` 规则永远不生效），
+  并顺带绕开本地 DNS 污染。
+- 做法（对齐 Xray `fakedns` / mihomo `fake-ip` / sing-box `fakeip`）：
+  TUN 劫持 DNS 时**不返回真实 IP**，而是返回保留段 `198.18.0.0/15` 里的**假 IP**并记录映射；
+  客户端连到假 IP 时 → 查出域名 → ① 路由按域名匹配 ② 出站用域名（节点境外解析）。
+  **完全不解析真实域名**，因此既省一次上游查询，也不受本地污染影响。
+- 实现：
+  - `br-core/src/fakeip.rs`（新模块）：`FakeIpPool` —— 域名哈希决定起始槽位、冲突向后探测、
+    满时覆盖回收；同一域名始终得到同一个假 IP。
+  - `br-core/src/config.rs`：新配置项 `fakeip on|off`（默认 off，与主流项目一致）。
+  - `crates/br-daemon/src/tun/mod.rs`：
+    - `TunService.fakeip: Option<Arc<Mutex<FakeIpPool>>>`（按配置创建）；
+    - `fakeip_domain(ip)`：假地址 → 域名；
+    - DNS 劫持：A 查询直接答假 IP（**不走真实解析**），AAAA 查询仍按原逻辑直连转发；
+    - TCP / UDP 建连：目标 IP 是假地址时用**域名**路由 + 用**域名**出站。
+- 单测：`fakeip::tests` 5 个（稳定映射 / 大小写与尾点归一 / 未知地址 / 不越界 / 满时回收）、
+  `tun::tests::fakeip_maps_fake_addresses_back_to_domains`、
+  `config::tests::every_config_field_survives_a_save_and_reload` 已覆盖 `fakeip` 字段。
+- 踩坑：clippy `never_loop` —— 槽位探测循环里我直接 `return`，语义也错了
+  （本意是找**空槽位**，写成了直接覆盖）；已改为「先找空槽，全满才覆盖起始槽」。
 ### 2026-12-27 · A 轮：路由层「按需解析」（已修，Up/ 已同步）
 
 - 目标：补上「入站只有域名 → `ip:` / `geoip:cn` 规则匹配不上」的维度错配。
