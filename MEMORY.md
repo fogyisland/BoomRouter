@@ -86,6 +86,16 @@
   | 生效时机 | 写注册表即时 | 需重启守护进程；与其他 VPN 抢默认路由 |
   | 共用部分 | **节点选择 / 分流规则 / bypass / 出站完全相同**（同一 router + outbound），区别只在「流量怎么进到代理」 |
 - Web 面板（`daemon/src/ui.js`）原本就没有 TUN 开关，保持不变。
+- 文档与提示：README 新增「**系统代理 vs TUN 透明代理**」章节（差异对照 + 分流维度生效矩阵 +
+  「只让某个应用走代理」的可行写法）；节点页 TUN 开关提示改为「需管理员权限 + wintun.dll；
+  **进程规则仅 Windows TCP 生效**」。
+- **分流维度生效边界（代码依据，别记错）**：
+  | 维度 | 系统代理 / SOCKS 入站 | TUN |
+  | --- | --- | --- |
+  | domain / full / keyword / ip / geoip / port | ✅ | ✅ |
+  | `process:<exe>`（按**进程名**，非完整路径） | ✅ Windows+TCP（`inbound.rs:340`） | ✅ Windows+TCP（`tun/mod.rs` `lookup_tun_process` → `process_name_for_outbound_flow`）；❌ UDP（`tun/mod.rs:426` process=None）、❌ Linux |
+  | URL 路径（`/api/`） | ❌ 无该维度 | ❌ 同左 |
+  → 「按进程把流量排除出 TUN」做不到：TUN 是网卡级接管；需 WFP/ETW 级进程-连接关联。
 
 ### 2026-12-27 · 单进程托管轮：一个 Node 进程拉起全部服务（已完成，提交 `d2afa49`）
 

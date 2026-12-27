@@ -668,7 +668,7 @@ impl DesktopApp {
                 let _ = self.command_tx.send(UiCommand::StartDaemon);
             }
             ui.weak(
-                RichText::new("需管理员权限 + wintun.dll；与系统代理共用节点与分流规则")
+                RichText::new("需管理员权限 + wintun.dll；进程规则仅 Windows TCP 生效")
                     .small()
                     .color(palette.text_weak),
             );

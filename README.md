@@ -251,7 +251,7 @@ rule process:chrome.exe direct
   - `keyword:google`
   - `ip:10.0.0.0/8`
   - `port:443` / `port:8000-9000`
-  - `process:chrome.exe`（按客户端进程分流，仅 Windows）
+  - `process:chrome.exe`（按客户端进程分流，仅 Windows + TCP；TUN 下 UDP 与 Linux 取不到进程名）
   - `geoip:cn`（内置中国 IPv4 地址段直连判定，IPv6 目标不命中）
   - `regexp:` / `geosite:` 及其他 `geoip:` 国家暂不支持，解析时报错
 
@@ -388,6 +388,38 @@ bash scripts/check-router.sh armv7-unknown-linux-musleabihf
   做 SHA-256 一致性门禁，不一致直接失败，杜绝「GUI 套件里的守护进程比 `Up\Windows` 旧一版」。
   没有 `dotnet` 时不会打包可能过期的 zip（仅在一致性校验通过时才收进 `Up/`）。
 - `Up\Windows\BOOMRouter.conf.sample` 优先取仓库根的 `BOOMRouter.conf.sample`（单一来源），缺失时才用脚本内置模板。
+
+## 系统代理 vs TUN 透明代理
+
+两者**共用同一套**节点选择、分流规则、例外与出站实现（同一个 `router` + `outbound`），
+区别只在「流量怎么进到代理」：
+
+| 维度 | 系统代理（默认） | TUN 透明代理 |
+| --- | --- | --- |
+| 引流方式 | 注册表 `ProxyEnable` / `ProxyServer` | 虚拟网卡（Wintun / `/dev/net/tun`）+ 默认路由 + 劫持 UDP:53 DNS |
+| 覆盖范围 | 只有「读系统代理」的程序（浏览器 / WinINET 应用） | 全部 IP 层流量（游戏 / 命令行 / 更新器 / UWP 等不认系统代理的程序） |
+| UDP / QUIC | 不接管（QUIC 会绕过） | 接管（IPv4 / IPv6 双栈 TCP+UDP） |
+| 权限 | 普通用户即可 | 需管理员 / root（Windows 还需 `wintun.dll`） |
+| 生效时机 | 写注册表即时生效 | 需重启守护进程 |
+| 冲突面 | 系统代理全局唯一，与其它代理软件互斥 | 与其它 VPN / 虚拟网卡抢默认路由 |
+
+**按进程 / 按路径分流的生效边界**：
+
+| 分流维度 | 系统代理 / SOCKS 入站 | TUN 透明代理 |
+| --- | --- | --- |
+| 域名 `domain:` / `full:` / `keyword:` | ✅ | ✅ |
+| 网段 `ip:CIDR` / `geoip:cn` | ✅ | ✅ |
+| 端口 `port:` | ✅ | ✅ |
+| **进程 `process:<exe>`** | ✅ Windows + TCP | ✅ Windows + TCP；**UDP 不生效**（`tun/mod.rs` 的 UDP 分支不填进程名），**Linux 不生效** |
+| 可执行文件完整路径 | ❌ 只匹配进程文件名（`rule process:steam.exe proxy`） | ❌ 同左 |
+| URL 路径（如 `/api/`） | ❌ 无路径匹配维度 | ❌ 同左 |
+
+因此「只让某个应用走代理、其余直连」的可落地写法：
+
+- `default direct` + `rule process:<exe> proxy`（Windows + TCP 有效；该应用若走 UDP / QUIC 会落到直连）
+- 或用目标维度近似：`rule ip:<网段> proxy` / `rule domain:<域名> proxy`，其余保持直连
+- 想要「按进程把流量**排除**出 TUN」目前做不到：TUN 是网卡级接管，没有进程级排除；
+  要实现需要 Windows WFP / ETW 级别的「进程 ↔ 连接」关联。
 
 ## 已知限制
 
