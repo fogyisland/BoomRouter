@@ -76,8 +76,11 @@ function loadConfig() {
     // 公网部署经 nginx TLS 终结后置 true：http 请求 308 跳转 https、会话 Cookie 加 Secure。
     force_https: Boolean(process.env.BR_CONSOLE_FORCE_HTTPS || parsed.force_https),
     db_path: path.resolve(ROOT, String(parsed.db_path || './data/console.db')),
-    host: String(process.env.BR_CONSOLE_HOST || parsed.host || '127.0.0.1'),    port: Number(
+    host: String(process.env.BR_CONSOLE_HOST || parsed.host || '127.0.0.1'),
+    // 端口优先级：BR_CONSOLE_PORT > PORT（宝塔 Node 项目常用）> config.json > package.json config.port > 8089。
+    port: Number(
       process.env.BR_CONSOLE_PORT ||
+      process.env.PORT ||
       parsed.port ||
       process.env.npm_package_config_port ||
       8089,

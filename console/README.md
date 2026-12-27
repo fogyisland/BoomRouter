@@ -1,17 +1,24 @@
 # BoomingRouter 节点池 Web 控制台
 
-部署在云端、面向浏览器的节点池注册与管理页面。**零 npm 依赖**，只需 Node.js >= 18。
+部署在云端、面向浏览器的节点池注册与管理页面。**零 npm 依赖**（`npm install` 不需要联网装包），
+但持久化用 Node 内置 `node:sqlite`：**需要 Node.js >= 22.5**（>= 23.4 免 flag；
+22.5 ~ 23.3 由 `scripts/start.js` 自动带 `--experimental-sqlite` 重启）。
 
 ```
 浏览器 ──HTTP──> console(server.js, :8089) ──HTTP──> br-relay 控制面(:9090)
 ```
 
-- `agent_token` 只保存在 console 服务端，浏览器永远不接触令牌；
-- 可选 `console_password`：页面访问需输口令（`x-console-password` 头，恒定时间比较）；
+- `agent_token` / `api_token` 只保存在 console 服务端，浏览器永远不接触令牌；
+- 设备接入与票据签发（`/agents/*`、`/relay/*`）由 console 充当网关：校验设备 Token 与订阅状态后
+  转发给 br-relay，因此 **console 不可用时设备无法注册**；
 - br-relay 数据面（`tunnel :9443`）与本控制台无关，浏览器只走控制面；
-- 默认端口 `8089` 定义在 `package.json`（`npm start` 或 `node server.js` 均生效），
-  可被 `config.json` 或环境变量 `BR_CONSOLE_PORT` 覆盖；
-- 生产环境建议 nginx 反代统一入口，见 `deploy/relay-server/nginx.sample.conf`。
+- `console_password` **已废弃**（仅在 `admin_password` 为空时作为初始管理员密码的回退）；
+  真正的门禁是账号体系（`admin_username` / `admin_password` + 会话 Cookie）；
+- 默认端口 `8089` 定义在 `package.json`（`npm start` / `node scripts/start.js` 生效），覆盖优先级：
+  `BR_CONSOLE_PORT` > `PORT`（宝塔 Node 项目常用）> `config.json` 的 `port` > `package.json` 的
+  `config.port` > `8089`；
+- 生产环境建议 nginx 反代统一入口，见 `deploy/relay-server/nginx.sample.conf`；
+  `force_https=true` 时反代**必须**转发 `X-Forwarded-Proto`，否则 GET 会 308 循环、POST 返回 400。
 
 ## 功能
 

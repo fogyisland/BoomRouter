@@ -4,7 +4,7 @@
 （Node.js，零 npm 依赖）。上传整个目录即可完成部署，无需其他文件。
 
 ```
-设备端(agent, WiFi) ──注册/心跳──> br-relay :9090 <──控制台/浏览器 :8088
+设备端(agent, WiFi) ──注册/心跳──> br-relay :9090 <──控制台/浏览器 :8089
         └── 数据面：其他设备凭票据经 br-relay :9443 直达 agent 出口 ──┘
 ```
 
@@ -19,7 +19,34 @@
 | `br-relay.conf.sample` | 中继配置样例（生成正式 `br-relay.conf`） |
 | `br-relay.service` | br-relay 的 systemd 单元 |
 | `nginx.sample.conf` | nginx 统一入口样例（TLS 终止，控制台 + 控制面 API） |
-| `console/` | Web 控制台（`package.json` 定义默认端口 8089 + `server.js` + `public/` + 配置样例 + systemd 单元） |
+| `console/` | Web 控制台（零 npm 依赖；`npm install` → `npm run build` → `npm start`，需 Node.js >= 22.5；含 `scripts/start.js` 启动包装器、`public/`、配置样例与 systemd 单元） |
+
+## 一键部署（推荐，Ubuntu / Debian）
+
+上传整个目录后执行一条命令即可：识别架构、找/装 Node、生成随机令牌与两份配置、安装并启动
+systemd 服务、自检。**跑完只剩宝塔面板 3 步**（建站点 + 反向代理、申请 SSL、放行 9443）。
+
+```bash
+sudo bash install.sh                              # 默认装到 /opt/boomingrouter
+sudo bash install.sh --dir /www/wwwroot/br        # 指定部署目录
+sudo bash install.sh --admin-password '强密码'     # 指定管理员初始密码（默认随机生成并打印）
+sudo bash install.sh --node /path/to/node         # 指定 Node（需 >= 22.5）
+sudo bash install.sh --no-install-node            # 找不到合适 Node 时不自动安装
+sudo bash install.sh --force                      # 覆盖已有配置并重新生成令牌（旧令牌失效）
+```
+
+- 需要 **Node.js >= 22.5**（console 用内置 `node:sqlite`；>= 23.4 免 flag，22.5 ~ 23.3 由
+  `console/scripts/start.js` 自动带 `--experimental-sqlite`）。脚本找不到合适 Node 时会用
+  NodeSource 装 Node 24（`--no-install-node` 可关闭）。
+- `agent_token` / `api_token` / `ticket_key` 与管理员密码**全部随机生成**并打印在结尾；
+  已有配置默认**沿用**（不覆盖），要重置才加 `--force`（旧令牌失效，设备端需同步换 `pool_token`）。
+- 生成的配置默认 `force_https: false`（便于先本机验证）；配好 SSL 与反代后按结尾提示改成 `true`
+  （反代必须转发 `X-Forwarded-Proto`，否则 GET 会 308 循环、POST 返回 400）。
+- 手动逐步部署见下方「部署步骤」。
+
+宝塔面板用户注意：**不要 `apt install nginx`**（宝塔自带 nginx），反代在「站点设置 → 反向代理」里配；
+console 与 br-relay 由脚本用 systemd 托管，无需再在宝塔建 Node 项目（想用也可以：项目目录
+`/opt/boomingrouter/br-console`、启动文件 `scripts/start.js`、端口 `8089`、进程数 `1`）。
 
 ## 部署步骤（Linux VPS，1 核 512M 起步）
 

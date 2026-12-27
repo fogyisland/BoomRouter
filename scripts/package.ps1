@@ -186,11 +186,14 @@ foreach ($platform in $relayPlatforms) {
     }
 }
 
-# Web 控制台（含配置样例与 systemd 单元；config.json 不打包）。
+# Web 控制台（含配置样例与 systemd 单元）。
+# 不打包：config.json（含令牌）、data/（本地运行库，可能含真实用户数据）、node_modules/。
 if (Test-Path $consoleDir) {
     Copy-Item (Join-Path $consoleDir '*') -Destination (Join-Path $relayServerUp 'console') -Recurse -Force
-    $consoleConfig = Join-Path $relayServerUp 'console\config.json'
-    if (Test-Path $consoleConfig) { Remove-Item $consoleConfig -Force }
+    foreach ($excluded in @('config.json', 'data', 'node_modules')) {
+        $excludedPath = Join-Path $relayServerUp "console\$excluded"
+        if (Test-Path $excludedPath) { Remove-Item $excludedPath -Recurse -Force }
+    }
 }
 
 # 总部署指南与 nginx 统一入口样例。
@@ -201,6 +204,11 @@ if (Test-Path $relayServerDoc) {
 $nginxSample = Join-Path $root 'deploy\relay-server\nginx.sample.conf'
 if (Test-Path $nginxSample) {
     Copy-Item $nginxSample -Destination (Join-Path $relayServerUp 'nginx.sample.conf') -Force
+}
+# 一键部署脚本（sudo bash install.sh）：自动识别架构 / 找 Node / 生成随机令牌 / 装 systemd / 自检。
+$installScript = Join-Path $root 'deploy\relay-server\install.sh'
+if (Test-Path $installScript) {
+    Copy-Item $installScript -Destination (Join-Path $relayServerUp 'install.sh') -Force
 }
 Write-Host '[package] bundled RelayServer (br-relay + web console deployment kit)'
 
@@ -315,6 +323,21 @@ elseif (Test-Path $wpfZip) {
 }
 else {
     Write-Warning '[package] dotnet not found and dist\wpf\BoomingRouter-Windows.zip missing: WPF client not bundled'
+}
+
+# 兜底：部署到 Linux 的文本文件必须是 LF（Windows 检出/编辑可能引入 CRLF，
+# 会让 bash / systemd / nginx 解析异常）。仓库已用 .gitattributes 锁定，这里再归一化一次。
+function Convert-ToLf {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $text = [System.IO.File]::ReadAllText($Path)
+    if ($text.IndexOf("`r`n") -lt 0) { return }
+    [System.IO.File]::WriteAllText($Path, ($text -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+foreach ($dir in @($relayServerUp, $linuxUp)) {
+    if (-not (Test-Path $dir)) { continue }
+    Get-ChildItem $dir -Recurse -File -Include *.sh, *.service, *.conf, *.sample |
+        ForEach-Object { Convert-ToLf -Path $_.FullName }
 }
 
 $files = Get-ChildItem $upDir -File -Recurse

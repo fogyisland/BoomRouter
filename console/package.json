@@ -2,12 +2,14 @@
   "name": "boomingrouter-pool-console",
   "version": "0.1.0",
   "private": true,
-  "description": "BoomingRouter 节点池 Web 控制台（零 npm 依赖，node server.js 或 npm start）",
+  "description": "BoomingRouter 节点池 Web 控制台（零 npm 依赖；npm install → npm run build → npm start）",
   "engines": {
-    "node": ">=18"
+    "node": ">=22.5"
   },
   "scripts": {
-    "start": "node server.js",
+    "postinstall": "node scripts/preflight.js --soft",
+    "build": "node scripts/preflight.js",
+    "start": "node scripts/start.js",
     "backup": "node backup.js"
   },
   "config": {
