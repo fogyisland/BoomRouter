@@ -8,5 +8,16 @@
   "admin_password": "请替换为强管理员密码",
   "auto_approve_tokens": false,
   "force_https": true,
-  "db_path": "./data/console.db"
+  "db_path": "./data/console.db",
+  "smtp": {
+    "host": "smtp.example.com",
+    "port": 465,
+    "user": "notify@example.com",
+    "pass": "SMTP 登录密码",
+    "from": "notify@example.com",
+    "allow_plain": false
+  },
+  "backup": {
+    "remote": ""
+  }
 }

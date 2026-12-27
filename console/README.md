@@ -64,6 +64,8 @@
 | `console_password` | `BR_CONSOLE_PASSWORD` | 空 | 页面访问口令（公网部署必填） |
 | `host` | `BR_CONSOLE_HOST` | `0.0.0.0` | 监听地址 |
 | `port` | `BR_CONSOLE_PORT` | `8089`（来自 package.json） | 监听端口 |
+| `smtp` | 无 | 缺省停用 | 邮件外发（host/port/user/pass/from/allow_plain），见「关键通知邮件外发」 |
+| `backup.remote` | 无 | 空 | rclone 远端目标（如 `b2:bucket/console`），备份后自动上传 |
 
 ## API（console 自身）
 
@@ -98,16 +100,37 @@
 
 ### 站内通知
 
-- 通知表 `notifications` 按用户落库；前端顶部铃铛 30 秒轮询拉取，支持单条 / 全部已读。
+- 通知表 `notifications` 按用户落库；前端顶部铃铛 30 秒轮询拉取，支持游标分页（默认 30 条，
+  「加载更早的通知」按 `before_id` 续拉）与单条 / 全部已读。
 - 自动触发：Token 审批通过 / 拒绝 / 吊销 / 过期 / 延期恢复、充值到账 / 驳回、提现打款 / 驳回、
   月结入账与超量扣费汇总、工单回复、余额调整；用户提交充值 / 提现 / 工单会提醒全体管理员。
 - 管理员可在「平台设置 → 站内通知广播」向单个用户或全体活跃用户发送通知（类型：通知/成功/警告/严重）。
+
+### 关键通知邮件外发（可选 SMTP）
+
+- 用户在工作台「通知邮箱」绑定邮箱（需当前密码确认，防会话劫持后静默改道；清空保存即解绑）。
+- 绑定后，关键通知（审批结果、结算/提现/充值/调账、工单回复、管理员定向消息、管理员待办）
+  在站内落库的同时异步发送纯文本邮件；发送失败仅记录告警，不影响业务。广播不发邮件。
+- SMTP 零依赖实现（`console/mailer.js`）：端口 465 直连 TLS，其余端口走 STARTTLS 升级；
+  无 STARTTLS 且未显式 `smtp.allow_plain=true` 时拒绝明文发送。串行队列发送，单封超时 15s。
+- 配置（可选）：`smtp.host` 缺省或为空时仅站内通知，不影响启动：
+
+  ```json
+  "smtp": { "host": "smtp.example.com", "port": 465, "user": "...", "pass": "...", "from": "notify@example.com", "allow_plain": false }
+  ```
 
 ### 登录会话管理
 
 - 会话记录登录 IP、User-Agent 与最近活跃时间（活跃时间 ≥60s 节流写库）。
 - 用户工作台「登录会话管理」：查看活跃会话、下线单个会话、一键下线其他会话。
 - 修改密码后自动下线其他全部会话（保留当前会话）；管理员停用用户时立即清除其全部会话。
+- 管理员后台「用户登录会话」：跨用户查看全部会话（用户 / 设备 / IP / 最近活跃 / 过期时间），
+  可强制下线任意会话（当前登录会话受保护，不可在本页下线；操作记入审计 `admin_revoke_session`）。
+
+### 广播触达统计
+
+- 全站广播扇出时为每行写入同一 `broadcast_id`；管理员后台「广播触达」列出每次广播的
+  触达人数与已读数 / 触达率，可下钻查看用户级送达与已读明细（最近 100 次广播 / 明细 500 行）。
 
 ### 数据备份（backup.js）
 
@@ -115,7 +138,15 @@
   `config.json` 一并留档；按 `--keep` 保留最近 N 份（默认 14），过期自动清理。
 - 手动执行：`npm run backup` 或 `node backup.js [--config path] [--dir path] [--keep 14]`；
   默认输出到 `data/backups/`。
+- 恢复演练（强烈建议纳入定时任务）：`node backup.js --verify` 把最新快照复制到临时目录
+  （等价真实恢复动作），随后执行 `PRAGMA integrity_check`、必需表与管理员账号存在性断言、
+  各表行数摘要输出，结束后清理临时目录；校验失败以非零码退出（定时任务可告警）。
+  也可 `--snapshot path/to/console-*.db` 指定演练对象。
+- 远端备份（可选）：`node backup.js --remote b2:my-bucket/console` 用 rclone 把快照与
+  config 副本上传到远端（对象存储 / SFTP 等，需本机 `rclone config` 完成）；
+  也可在 config.json 配置 `"backup": { "remote": "..." }` 自动生效。任一文件上传失败
+  都会退出非零，本地快照保留。
 - 定时任务：
-  - Linux crontab：`17 3 * * * cd /opt/br-console && node backup.js >> backup.log 2>&1`
-  - Windows 计划任务：`schtasks /Create /TN "BRConsoleBackup" /SC DAILY /ST 03:17 /TR "node C:\br-console\backup.js"`
+  - Linux crontab：`17 3 * * * cd /opt/br-console && node backup.js --verify >> backup.log 2>&1`
+  - Windows 计划任务：`schtasks /Create /TN "BRConsoleBackup" /SC DAILY /ST 03:17 /TR "node C:\br-console\backup.js --verify"`
 - 恢复：停服后用快照覆盖 `db_path` 指向的数据库文件（删除同名 `-wal`/`-shm`），再启动 server.js。

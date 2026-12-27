@@ -358,6 +358,7 @@
             <button type="button" class="sm ghost" id="notif-readall">全部已读</button>
           </div>
           <div class="notif-list" id="notif-list"></div>
+          <button type="button" class="sm ghost hidden" id="notif-more" style="width:100%;border-top:1px solid rgba(148,163,184,0.12)">加载更早的通知</button>
         </div>
       </div>
       <span class="sub" id="user-badge">访客模式</span>
@@ -747,6 +748,23 @@
         <div class="msg" id="u-sess-msg"></div>
       </div>
     </div>
+
+    <div class="card">
+      <div class="card-head"><h2>通知邮箱</h2></div>
+      <form id="u-email-form" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
+        <div class="field" style="flex:1;min-width:220px">
+          <label>通知邮箱（审批 / 结算 / 提现 / 工单回复等关键通知同步邮件）</label>
+          <input id="u-email-input" type="email" placeholder="留空表示仅站内通知" autocomplete="email">
+        </div>
+        <div class="field" style="width:200px">
+          <label>当前密码（确认身份）</label>
+          <input id="u-email-pwd" type="password" autocomplete="current-password" required>
+        </div>
+        <button type="submit">保存邮箱</button>
+      </form>
+      <div class="msg" id="u-email-msg"></div>
+      <div class="sub" style="margin-top:8px">绑定后，关键通知会在站内提醒的同时发送邮件；清空邮箱并保存即可取消邮件外发。</div>
+    </div>
   </section>
 
   <!-- 管理员后台（参考企业级左侧分组侧边栏 + 统一页头布局） -->
@@ -765,6 +783,8 @@
 
         <div class="sb-group">服务与系统</div>
         <button type="button" class="sb-item" data-atab="support"><span>客服工单</span><span class="sb-badge hidden" id="sb-sup-badge">0</span></button>
+        <button type="button" class="sb-item" data-atab="sessions"><span>用户登录会话</span></button>
+        <button type="button" class="sb-item" data-atab="broadcasts"><span>广播触达</span></button>
         <button type="button" class="sb-item" data-atab="settings"><span>平台设置</span></button>
         <button type="button" class="sb-item" data-atab="relay"><span>中继节点与审计</span></button>
       </aside>
@@ -1010,6 +1030,41 @@
         </div>
       </div>
     </div>
+
+    <div class="atab-pane hidden" id="atab-sessions">
+      <div class="card">
+        <div class="card-head"><h2>全部登录会话（最近活跃 200 条）</h2></div>
+        <div class="sub" style="margin-bottom:10px">强制下线会立即删除该会话，用户下次请求需重新登录；当前登录会话受保护，不可在本页面下线。</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>用户</th><th>设备 / UA</th><th>IP</th><th>最近活跃</th><th>过期时间</th><th>操作</th></tr></thead>
+            <tbody id="a-sessions-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="atab-pane hidden" id="atab-broadcasts">
+      <div class="card">
+        <div class="card-head"><h2>广播触达统计（最近 100 次）</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>时间</th><th>标题</th><th>类型</th><th>触达 / 已读</th><th>触达率</th><th>操作</th></tr></thead>
+            <tbody id="a-broadcasts-body"></tbody>
+          </table>
+        </div>
+        <div class="msg" id="a-bc-msg"></div>
+      </div>
+      <div class="card hidden" id="a-bc-detail-card" style="margin-top:18px">
+        <div class="card-head"><h2 id="a-bc-detail-title">触达明细</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>用户</th><th>状态</th><th>送达时间</th><th>已读时间</th></tr></thead>
+            <tbody id="a-bc-detail-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
       </div>
     </div>
   </section>
@@ -1099,6 +1154,7 @@ async function bootstrap() {
     $('notif-btn').classList.remove('hidden');
     $('nav-admin-btn').classList.toggle('hidden', currentUser.role !== 'admin');
     showMode(currentUser.role === 'admin' ? 'admin' : 'user');
+    fillEmailForm();
     refreshNotifications();
   } catch {
     currentUser = null;
@@ -1119,6 +1175,8 @@ async function bootstrap() {
 async function refreshUser() {
   const me = await api('/api/me');
   const setRes = await api('/api/my/settlements');
+  currentUser = me.user;
+  fillEmailForm();
   $('u-balance').textContent = yuan(me.user.balance_cents);
   $('u-settled').textContent = `累计结算 ${yuan(me.settled_total_cents)}`;
   if (me.subscription) {
@@ -1249,7 +1307,7 @@ function shortenUa(userAgent) {
 }
 
 async function refreshAdmin() {
-  const [ov, inv, usr, tok, pl, st, ord, sup, cfg, aud, top] = await Promise.all([
+  const [ov, inv, usr, tok, pl, st, ord, sup, cfg, aud, top, sessAll, bcs] = await Promise.all([
     api('/api/admin/overview'),
     api('/api/admin/invites'),
     api('/api/admin/users'),
@@ -1261,6 +1319,8 @@ async function refreshAdmin() {
     api('/api/admin/settings'),
     api('/api/admin/audits'),
     api('/api/admin/topups'),
+    api('/api/admin/sessions'),
+    api('/api/admin/broadcasts'),
   ]);
   const agents = ov.relay.agents || [];
   $('a-rev').textContent = `${yuan(ov.kpis.gross_revenue_cents)} / ${yuan(ov.kpis.platform_profit_cents)}`;
@@ -1434,7 +1494,70 @@ async function refreshAdmin() {
   setBadge('sb-top-badge', ov.kpis.pending_topups);
   setBadge('sb-tok-badge', ov.kpis.pending_tokens);
   setBadge('sb-sup-badge', ov.kpis.open_support);
+
+  // 用户登录会话：全部用户的会话（设备摘要 / IP / 最近活跃），当前会话禁止本页下线。
+  const nowSec = Math.floor(Date.now() / 1000);
+  $('a-sessions-body').innerHTML = sessAll.sessions.map((s) => {
+    const isCurrent = s.token === sessAll.current;
+    const expired = s.expires_at > 0 && s.expires_at <= nowSec;
+    const seen = new Date((s.last_seen_at || s.created_at) * 1000).toLocaleString();
+    return `<tr>
+      <td><b>${esc(s.username)}</b> <code>#${s.user_id}</code></td>
+      <td class="sub">${esc(shortenUa(s.user_agent))}</td>
+      <td><code>${esc(s.ip || '未知 IP')}</code></td>
+      <td class="sub">${esc(seen)}</td>
+      <td>${expired ? '<span class="badge b-bad">已过期</span>' : new Date(s.expires_at * 1000).toLocaleString()}</td>
+      <td>${isCurrent ? '<span class="sub">当前会话</span>' : `<button type="button" class="sm bad" onclick="adminRevokeSession('${esc(s.token)}')">强制下线</button>`}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="6" class="sub">暂无登录会话</td></tr>';
+
+  // 广播触达：每次广播的触达总数与已读率，下钻用户级明细。
+  $('a-broadcasts-body').innerHTML = bcs.broadcasts.map((b) => {
+    const pct = b.total > 0 ? Math.round((b.read_count / b.total) * 100) : 0;
+    return `<tr>
+      <td class="sub">${new Date(b.created_at * 1000).toLocaleString()}</td>
+      <td>${esc(b.title)}</td>
+      <td><span class="badge b-ok">${esc(b.type)}</span></td>
+      <td>${b.total} / ${b.read_count}</td>
+      <td><b>${pct}%</b></td>
+      <td><button type="button" class="sm ghost" onclick="broadcastDetail('${esc(b.broadcast_id)}')">触达明细</button></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="6" class="sub">暂无广播记录（平台设置页可发送全站广播）</td></tr>';
 }
+
+// 强制下线任意用户会话；成功后刷新列表。
+window.adminRevokeSession = async (token) => {
+  if (!confirm('强制下线该会话？该用户下次请求将需要重新登录。')) return;
+  try {
+    const r = await api('/api/admin/sessions/revoke', { method: 'POST', body: JSON.stringify({ token }) });
+    toast(`已下线 ${r.username} 的登录会话`);
+    await refreshAdmin();
+  } catch (err) { toast(err.message, 'err'); }
+};
+
+// 广播触达明细：按 broadcast_id 下钻用户级已读状态。
+window.broadcastDetail = async (broadcastId) => {
+  try {
+    const r = await api(`/api/admin/broadcasts?broadcast_id=${encodeURIComponent(broadcastId)}`);
+    const rows = r.detail || [];
+    const title = rows[0] ? rows[0].title : broadcastId;
+    $('a-bc-detail-title').textContent = `触达明细：${title}（${rows.length} 人）`;
+    $('a-bc-detail-body').innerHTML = rows.map((d) => `
+      <tr>
+        <td><b>${esc(d.username)}</b> <code>#${d.user_id}</code></td>
+        <td>${d.read_at ? '<span class="badge b-ok">已读</span>' : '<span class="badge b-warn">未读</span>'}</td>
+        <td class="sub">${new Date(d.created_at * 1000).toLocaleString()}</td>
+        <td class="sub">${d.read_at ? new Date(d.read_at * 1000).toLocaleString() : '—'}</td>
+      </tr>
+    `).join('') || '<tr><td colspan="4" class="sub">无触达记录</td></tr>';
+    $('a-bc-detail-card').classList.remove('hidden');
+    $('a-bc-detail-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    $('a-bc-msg').className = 'msg';
+  } catch (err) {
+    $('a-bc-msg').className = 'msg err';
+    $('a-bc-msg').textContent = err.message;
+  }
+};
 
 function toast(message, type = 'ok') {
   const wrap = $('toast-wrap');
@@ -1446,14 +1569,21 @@ function toast(message, type = 'ok') {
   setTimeout(() => item.remove(), 3200);
 }
 
-// ---- 站内通知：铃铛角标 + 下拉面板（30 秒轮询拉取） ----
+// ---- 站内通知：铃铛角标 + 下拉面板（30 秒轮询拉取；游标分页 + 单条已读） ----
 let notifOpen = false;
+let notifItems = [];
+let notifHasMore = false;
+// 用户点过「加载更早」后置 true：轮询只刷角标，不重置正在浏览的长列表。
+let notifPaged = false;
 
-function renderNotifList(items) {
-  $('notif-list').innerHTML = items.map((n) => `
+const NOTIF_PAGE_SIZE = 30;
+
+function renderNotifList() {
+  $('notif-list').innerHTML = notifItems.map((n) => `
     <div class="notif-item ${n.read_at ? '' : 'unread'}">
       <div style="display:flex;align-items:center">
         <span class="n-dot n-${esc(n.type)}"></span><b>${esc(n.title)}</b>
+        ${n.read_at ? '' : `<button type="button" class="sm ghost" style="margin-left:auto;flex-shrink:0" onclick="markNotifRead(${n.id})">标为已读</button>`}
       </div>
       ${n.body ? `<div class="sub" style="margin:4px 0 0 16px">${esc(n.body)}</div>` : ''}
       <div class="notif-time" style="margin-left:16px">${new Date(n.created_at * 1000).toLocaleString()}</div>
@@ -1461,29 +1591,71 @@ function renderNotifList(items) {
   `).join('') || '<div class="notif-item sub">暂无通知</div>';
 }
 
+function updateNotifBadge(unread) {
+  const badge = $('notif-badge');
+  badge.textContent = String(unread);
+  badge.classList.toggle('hidden', !(unread > 0));
+}
+
+/** 拉取第一页并渲染；面板关闭时也由轮询调用（只维护角标）。 */
 async function refreshNotifications() {
   if (!currentUser) return;
   try {
-    const data = await api('/api/my/notifications');
-    const badge = $('notif-badge');
-    badge.textContent = String(data.unread);
-    badge.classList.toggle('hidden', !(data.unread > 0));
-    if (notifOpen) renderNotifList(data.notifications);
+    const data = await api(`/api/my/notifications?limit=${NOTIF_PAGE_SIZE}`);
+    updateNotifBadge(data.unread);
+    notifHasMore = Boolean(data.has_more);
+    $('notif-more').classList.toggle('hidden', !notifHasMore);
+    // 打开面板且用户未翻过页时才重绘列表；翻过页的长列表保持原样不被轮询打断。
+    if (notifOpen && !notifPaged) {
+      notifItems = data.notifications;
+      renderNotifList();
+    }
   } catch {
     // 数据暂时不可达时静默跳过，等待下一轮轮询。
   }
 }
 
+// 加载更早的通知：以当前列表最后一条的 id 为游标。
+$('notif-more').onclick = async () => {
+  const last = notifItems[notifItems.length - 1];
+  if (!last) return;
+  try {
+    const data = await api(`/api/my/notifications?limit=${NOTIF_PAGE_SIZE}&before_id=${last.id}`);
+    notifItems = notifItems.concat(data.notifications);
+    notifHasMore = Boolean(data.has_more);
+    notifPaged = true;
+    $('notif-more').classList.toggle('hidden', !notifHasMore);
+    renderNotifList();
+  } catch (err) { toast(err.message, 'err'); }
+};
+
+// 单条已读：乐观更新本地列表，再同步角标。
+window.markNotifRead = async (id) => {
+  try {
+    await api('/api/my/notifications/read', { method: 'POST', body: JSON.stringify({ ids: [id] }) });
+    const target = notifItems.find((n) => n.id === id);
+    if (target && !target.read_at) target.read_at = Math.floor(Date.now() / 1000);
+    renderNotifList();
+    const data = await api(`/api/my/notifications?limit=1`);
+    updateNotifBadge(data.unread);
+  } catch (err) { toast(err.message, 'err'); }
+};
+
 $('notif-btn').onclick = () => {
   notifOpen = !notifOpen;
   $('notif-panel').classList.toggle('hidden', !notifOpen);
-  if (notifOpen) refreshNotifications();
+  if (notifOpen) {
+    notifPaged = false;
+    refreshNotifications();
+  }
 };
 
 $('notif-readall').onclick = async () => {
   try {
     await api('/api/my/notifications/read', { method: 'POST', body: JSON.stringify({ all: true }) });
-    refreshNotifications();
+    notifItems = notifItems.map((n) => ({ ...n, read_at: n.read_at || Math.floor(Date.now() / 1000) }));
+    renderNotifList();
+    updateNotifBadge(0);
   } catch (err) { toast(err.message, 'err'); }
 };
 
@@ -1578,6 +1750,8 @@ const ADMIN_META = {
   tokens: ['设备 Token 审核', '审批贡献者申请的独立设备接入令牌（br_ag_...），支持单台吊销。'],
   support: ['客服工单', '处理用户与贡献者提交的售后工单并回复结单。'],
   settings: ['平台设置', '配置用户工作台公告、最低提现门槛、默认分成比例与注册开关。'],
+  sessions: ['用户登录会话', '查看全部用户的登录会话（设备 / IP / 最近活跃），并可强制下线任意会话。'],
+  broadcasts: ['广播触达', '查看每次全站广播的触达与已读情况，可下钻到用户级明细。'],
   relay: ['中继节点与审计', '实时查看 br-relay 在线隧道连接状态与全站安全操作审计日志。'],
 };
 
@@ -1770,6 +1944,30 @@ $('u-support-form').onsubmit = async (e) => {
 };
 
 // ---- 账号与安全：修改密码（其他会话自动下线）与登录会话管理 ----
+
+// 通知邮箱：登录/刷新工作台时回填当前绑定值。
+function fillEmailForm() {
+  $('u-email-input').value = currentUser && currentUser.email ? currentUser.email : '';
+}
+
+$('u-email-form').onsubmit = async (e) => {
+  e.preventDefault();
+  $('u-email-msg').className = 'msg';
+  try {
+    const r = await api('/api/my/email', {
+      method: 'POST',
+      body: JSON.stringify({ email: $('u-email-input').value.trim(), password: $('u-email-pwd').value }),
+    });
+    $('u-email-msg').className = 'msg ok';
+    $('u-email-msg').textContent = r.email ? `通知邮箱已绑定：${r.email}` : '已清除通知邮箱，关键通知仅站内发送';
+    $('u-email-pwd').value = '';
+    if (currentUser) currentUser.email = r.email || '';
+  } catch (err) {
+    $('u-email-msg').className = 'msg err';
+    $('u-email-msg').textContent = err.message;
+  }
+};
+
 $('u-pwd-form').onsubmit = async (e) => {
   e.preventDefault();
   $('u-pwd-msg').className = 'msg';

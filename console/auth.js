@@ -99,7 +99,7 @@ function authenticateSession(db, request) {
   const now = nowSecs();
   const row = db
     .prepare(
-      `SELECT u.id, u.username, u.role, u.status, u.balance_cents, u.created_at, s.expires_at, s.last_seen_at
+      `SELECT u.id, u.username, u.role, u.status, u.balance_cents, u.email, u.created_at, s.expires_at, s.last_seen_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token = ?`
@@ -120,6 +120,7 @@ function authenticateSession(db, request) {
     role: row.role,
     status: row.status,
     balance_cents: row.balance_cents,
+    email: row.email || '',
     created_at: row.created_at,
     token,
   };

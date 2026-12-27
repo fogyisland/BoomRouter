@@ -27,6 +27,8 @@ function openDatabase(dbPath) {
       status TEXT NOT NULL DEFAULT 'active',
       balance_cents INTEGER NOT NULL DEFAULT 0,
       invite_code_used TEXT DEFAULT '',
+      -- 通知邮箱：关键通知（审批/结算/提现/工单回复）的邮件外发地址；空 = 仅站内通知。
+      email TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL
     );
 
@@ -206,6 +208,8 @@ function openDatabase(dbPath) {
       title TEXT NOT NULL,
       body TEXT NOT NULL DEFAULT '',
       read_at INTEGER NOT NULL DEFAULT 0,
+      -- 全站广播触达追踪：同一次广播的所有行共享一个 broadcast_id（非广播为空串）。
+      broadcast_id TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
@@ -221,6 +225,12 @@ function openDatabase(dbPath) {
   ensureColumns(db, 'sessions', [
     ['last_seen_at', "INTEGER NOT NULL DEFAULT 0"],
     ['user_agent', "TEXT NOT NULL DEFAULT ''"],
+  ]);
+  ensureColumns(db, 'users', [
+    ['email', "TEXT NOT NULL DEFAULT ''"],
+  ]);
+  ensureColumns(db, 'notifications', [
+    ['broadcast_id', "TEXT NOT NULL DEFAULT ''"],
   ]);
 
   seedDefaultPlans(db);

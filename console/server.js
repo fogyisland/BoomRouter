@@ -28,7 +28,8 @@ const {
   authenticateSession,
   ensureBootstrapAdmin,
 } = require('./auth');
-const { notifyUser, notifyAdmins, notifyBroadcast, NOTIFY_TYPES } = require('./notify');
+const { notifyUser, notifyAdmins, notifyBroadcast, NOTIFY_TYPES, configureMailer } = require('./notify');
+const { createMailer } = require('./mailer');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -81,6 +82,8 @@ function loadConfig() {
       process.env.npm_package_config_port ||
       8089,
     ),
+    // SMTP 邮件外发（可选）：缺省/缺 host 时停用，仅站内通知。
+    smtp: parsed.smtp && typeof parsed.smtp === 'object' ? { ...parsed.smtp } : null,
   };
 
   if (!/^https?:\/\/.+/.test(config.relay_url)) {
@@ -97,6 +100,18 @@ function loadConfig() {
 const config = loadConfig();
 const db = openDatabase(config.db_path);
 ensureBootstrapAdmin(db, config);
+
+// SMTP 邮件外发：配置了 smtp.host 才启用；配置非法时降级为仅站内通知（不阻断启动）。
+if (config.smtp && config.smtp.host) {
+  try {
+    configureMailer(createMailer(config.smtp));
+    console.log(`[console] SMTP 邮件外发已启用: ${config.smtp.host}:${config.smtp.port || 465}`);
+  } catch (error) {
+    console.warn(`[console] SMTP 配置无效，邮件外发停用: ${error.message}`);
+  }
+} else {
+  console.log('[console] 未配置 SMTP，关键通知仅站内发送');
+}
 
 const INDEX_HTML = (() => {
   try {
@@ -226,6 +241,7 @@ function sweepExpired() {
         'warning',
         '设备 Token 已过期',
         `设备 ${row.name}（${row.agent_id}）的接入令牌已到期，设备已下线。请联系管理员延期或重新申请。`,
+        { email: true },
       );
       kickAgent(row.agent_id, 0, '');
     }
@@ -372,7 +388,7 @@ async function fetchClientTraffic() {
   return new Map((data.clients || []).map((c) => [c.client_id, Number(c.bytes_total) || 0]));
 }
 
-async function routeApi(request, response, pathname) {
+async function routeApi(request, response, pathname, query) {
   const method = request.method;
   const ip = clientIp(request);
 
@@ -470,7 +486,7 @@ async function routeApi(request, response, pathname) {
       clearFailures(ip);
       const session = createSession(db, userId, ip, userAgentOf(request));
       writeAudit(db, userId, 'register', `invite=${inviteCode}`, ip);
-      notifyAdmins(db, 'info', '新用户注册', `用户 ${username} 已通过邀请令牌完成注册。`);
+      notifyAdmins(db, 'info', '新用户注册', `用户 ${username} 已通过邀请令牌完成注册。`, { email: true });
       return sendJson(
         response,
         200,
@@ -531,6 +547,7 @@ async function routeApi(request, response, pathname) {
         username: user.username,
         role: user.role,
         balance_cents: user.balance_cents,
+        email: user.email || '',
         created_at: user.created_at,
       },
       subscription,
@@ -751,7 +768,7 @@ async function routeApi(request, response, pathname) {
       throw error;
     }
     writeAudit(db, user.id, 'request_payout', `cents=${amountCents},channel=${channel}`, ip);
-    notifyAdmins(db, 'warning', '新提现申请待审核', `用户 ${user.username} 申请提现 ¥${(amountCents / 100).toFixed(2)}（${channel}），请及时审核打款。`);
+    notifyAdmins(db, 'warning', '新提现申请待审核', `用户 ${user.username} 申请提现 ¥${(amountCents / 100).toFixed(2)}（${channel}），请及时审核打款。`, { email: true });
     return sendJson(response, 200, { ok: true });
   }
 
@@ -780,7 +797,7 @@ async function routeApi(request, response, pathname) {
       "INSERT INTO topup_requests (user_id, amount_cents, channel, reference, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)"
     ).run(user.id, amountCents, channel, reference, now, now);
     writeAudit(db, user.id, 'request_topup', `cents=${amountCents},channel=${channel},ref=${reference}`, ip);
-    notifyAdmins(db, 'info', '新充值工单待审核', `用户 ${user.username} 提交充值 ¥${(amountCents / 100).toFixed(2)}（${channel}，凭证 ${reference}），请核对到账。`);
+    notifyAdmins(db, 'info', '新充值工单待审核', `用户 ${user.username} 提交充值 ¥${(amountCents / 100).toFixed(2)}（${channel}，凭证 ${reference}），请核对到账。`, { email: true });
     return sendJson(response, 200, { ok: true });
   }
 
@@ -833,17 +850,49 @@ async function routeApi(request, response, pathname) {
     return sendJson(response, 200, { ok: true, removed: result.changes });
   }
 
-  // ---- 站内通知：拉取与已读 ----
+  // ---- 站内通知：拉取（游标分页）与已读 ----
   if (method === 'GET' && pathname === '/api/my/notifications') {
     const user = requireUser(request, response);
     if (!user) return;
-    const notifications = db
-      .prepare('SELECT id, type, title, body, read_at, created_at FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 50')
-      .all(user.id);
+    // 分页参数：limit（默认 30，上限 100）、before_id（游标，返回 id 更小的更早通知）。
+    const limit = Math.max(1, Math.min(100, Math.floor(Number(query.get('limit')) || 30)));
+    const beforeId = Math.max(0, Math.floor(Number(query.get('before_id')) || 0));
+    const rows = beforeId > 0
+      ? db
+          .prepare('SELECT id, type, title, body, read_at, created_at FROM notifications WHERE user_id = ? AND id < ? ORDER BY id DESC LIMIT ?')
+          .all(user.id, beforeId, limit + 1)
+      : db
+          .prepare('SELECT id, type, title, body, read_at, created_at FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT ?')
+          .all(user.id, limit + 1);
+    // 多取 1 条判断是否还有下一页，返回前截掉。
+    const hasMore = rows.length > limit;
+    const notifications = hasMore ? rows.slice(0, limit) : rows;
     const unread = db
       .prepare('SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND read_at = 0')
       .get(user.id).cnt;
-    return sendJson(response, 200, { notifications, unread });
+    return sendJson(response, 200, { notifications, unread, has_more: hasMore });
+  }
+
+  // 绑定/更新通知邮箱：需密码确认（防止会话被劫持后静默改走邮件通道）；空 email = 解绑。
+  if (method === 'POST' && pathname === '/api/my/email') {
+    const user = requireUser(request, response);
+    if (!user) return;
+    const body = await readJsonBody(request);
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (email && !/^[^\s@]{1,64}@[^\s@]{1,255}\.[^\s@]{2,}$/.test(email)) {
+      return sendJson(response, 400, { error: '邮箱格式不正确' });
+    }
+    if (email.length > 254) {
+      return sendJson(response, 400, { error: '邮箱过长' });
+    }
+    const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(user.id);
+    if (!row || !verifyPassword(password, row.password_hash)) {
+      return sendJson(response, 403, { error: '密码错误，无法更新通知邮箱' });
+    }
+    db.prepare('UPDATE users SET email = ? WHERE id = ?').run(email, user.id);
+    writeAudit(db, user.id, 'update_email', `email=${email || '(cleared)'}`, ip);
+    return sendJson(response, 200, { ok: true, email });
   }
 
   if (method === 'POST' && pathname === '/api/my/notifications/read') {
@@ -884,7 +933,7 @@ async function routeApi(request, response, pathname) {
       "INSERT INTO support_tickets (user_id, subject, message, status, created_at, updated_at) VALUES (?, ?, ?, 'open', ?, ?)"
     ).run(user.id, subject, message, now, now);
     writeAudit(db, user.id, 'create_support_ticket', subject, ip);
-    notifyAdmins(db, 'warning', '收到新客服工单', `用户 ${user.username} 提交工单「${subject}」，请及时回复。`);
+    notifyAdmins(db, 'warning', '收到新客服工单', `用户 ${user.username} 提交工单「${subject}」，请及时回复。`, { email: true });
     return sendJson(response, 200, { ok: true });
   }
 
@@ -1039,6 +1088,7 @@ async function routeApi(request, response, pathname) {
       'success',
       '设备 Token 审核通过',
       `设备 ${row.name}（${row.agent_id}）已激活${expiresAt ? `，有效期至 ${new Date(expiresAt * 1000).toLocaleDateString()}` : '，长期有效'}。请在客户端填入令牌完成接入。`,
+      { email: true },
     );
     writeAudit(db, admin.id, 'approve_token', `agent_id=${row.agent_id},valid_days=${validDays}`, ip);
     return sendJson(response, 200, { ok: true });
@@ -1065,6 +1115,7 @@ async function routeApi(request, response, pathname) {
       wasPending
         ? `设备 ${row.name}（${row.agent_id}）的接入申请未通过审批${note ? `：${note}` : ''}。`
         : `设备 ${row.name}（${row.agent_id}）已被管理员下线，如需继续使用请重新申请。`,
+      { email: true },
     );
     writeAudit(db, admin.id, 'revoke_token', `agent_id=${row.agent_id},pending=${wasPending}`, ip);
     return sendJson(response, 200, { ok: true });
@@ -1106,6 +1157,7 @@ async function routeApi(request, response, pathname) {
         'success',
         '设备 Token 已延期并恢复激活',
         `设备 ${row.name}（${row.agent_id}）的有效期已调整，设备可重新接入。`,
+        { email: true },
       );
     } else {
       db.prepare('UPDATE agent_tokens SET valid_days = ?, expires_at = ? WHERE id = ?').run(validDays, expiresAt, id);
@@ -1316,7 +1368,7 @@ async function routeApi(request, response, pathname) {
       const overageCents = overageByUser.get(userId) || 0;
       const parts = [`账期 ${period} 月结入账 ¥${(agg.net / 100).toFixed(2)}（${agg.count} 台设备）`];
       if (overageCents > 0) parts.push(`超量扣费 ¥${(overageCents / 100).toFixed(2)}`);
-      notifyUser(db, userId, 'success', '月度结算已完成', `${parts.join('，')}。收益已计入可提现余额。`);
+      notifyUser(db, userId, 'success', '月度结算已完成', `${parts.join('，')}。收益已计入可提现余额。`, { email: true });
     }
     writeAudit(db, admin.id, 'run_settlement', `period=${period},mode=${settlementMode},created=${created},overage_billed=${overageBilled},overage_skipped=${overageSkipped.length}`, ip);
     return sendJson(response, 200, {
@@ -1366,6 +1418,7 @@ async function routeApi(request, response, pathname) {
       action === 'paid'
         ? `¥${(req.amount_cents / 100).toFixed(2)} 已通过 ${req.channel} 打款${note ? `：${note}` : ''}。`
         : `提现 ¥${(req.amount_cents / 100).toFixed(2)} 未通过审核，金额已退回可提现余额${note ? `：${note}` : ''}。`,
+      { email: true },
     );
     return sendJson(response, 200, { ok: true });
   }
@@ -1424,6 +1477,7 @@ async function routeApi(request, response, pathname) {
       action === 'approved'
         ? `充值 ¥${(req.amount_cents / 100).toFixed(2)}（${req.channel}）已确认到账，余额已更新。`
         : `充值凭证 ${req.reference} 未能确认到账${note ? `：${note}` : ''}。如有疑问请提交工单。`,
+      { email: true },
     );
     return sendJson(response, 200, { ok: true });
   }
@@ -1461,6 +1515,7 @@ async function routeApi(request, response, pathname) {
       deltaCents > 0 ? 'success' : 'warning',
       '账户余额已调整',
       `管理员${deltaCents > 0 ? '入账' : '扣减'} ¥${Math.abs(deltaCents / 100).toFixed(2)}（原因：${reason}），当前余额 ¥${(nextBalance / 100).toFixed(2)}。`,
+      { email: true },
     );
     return sendJson(response, 200, { ok: true, balance_cents: nextBalance });
   }
@@ -1539,7 +1594,7 @@ async function routeApi(request, response, pathname) {
       .run(reply, status, nowSecs(), id);
     const ticket = db.prepare('SELECT user_id, subject FROM support_tickets WHERE id = ?').get(id);
     if (ticket) {
-      notifyUser(db, ticket.user_id, 'info', '工单已回复', `您的工单「${ticket.subject}」有新回复，请前往工作台查看。`);
+      notifyUser(db, ticket.user_id, 'info', '工单已回复', `您的工单「${ticket.subject}」有新回复，请前往工作台查看。`, { email: true });
     }
     writeAudit(db, admin.id, 'reply_support', `id=${id},status=${status}`, ip);
     return sendJson(response, 200, { ok: true });
@@ -1616,11 +1671,69 @@ async function routeApi(request, response, pathname) {
       const userId = Number(body.user_id);
       const target = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
       if (!target) return sendJson(response, 404, { error: '目标用户不存在' });
-      notifyUser(db, userId, type, title, text);
+      notifyUser(db, userId, type, title, text, { email: true });
       sent = 1;
     }
     writeAudit(db, admin.id, 'send_notification', `type=${type},sent=${sent},title=${title}`, ip);
     return sendJson(response, 200, { ok: true, sent });
+  }
+
+  // ---- 管理员：任意用户登录会话管理（查看 + 强制下线） ----
+  if (method === 'GET' && pathname === '/api/admin/sessions') {
+    const admin = requireAdmin(request, response);
+    if (!admin) return;
+    const sessions = db
+      .prepare(
+        `SELECT s.token, s.user_id, u.username, s.ip, s.user_agent, s.last_seen_at, s.created_at, s.expires_at
+         FROM sessions s JOIN users u ON u.id = s.user_id
+         ORDER BY s.last_seen_at DESC, s.created_at DESC LIMIT 200`
+      )
+      .all();
+    return sendJson(response, 200, { sessions, current: admin.token });
+  }
+
+  if (method === 'POST' && pathname === '/api/admin/sessions/revoke') {
+    const admin = requireAdmin(request, response);
+    if (!admin) return;
+    const body = await readJsonBody(request);
+    const token = String(body.token || '').trim();
+    if (!token) return sendJson(response, 400, { error: '缺少会话 token' });
+    if (token === admin.token) {
+      return sendJson(response, 400, { error: '不能下线当前登录会话（请使用退出登录）' });
+    }
+    const row = db
+      .prepare('SELECT s.token, u.username FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?')
+      .get(token);
+    if (!row) return sendJson(response, 404, { error: '会话不存在或已过期' });
+    const result = db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    writeAudit(db, admin.id, 'admin_revoke_session', `username=${row.username},removed=${result.changes}`, ip);
+    return sendJson(response, 200, { ok: true, removed: result.changes, username: row.username });
+  }
+
+  // ---- 管理员：全站广播触达统计（聚合列表；带 broadcast_id 时返回用户级明细） ----
+  if (method === 'GET' && pathname === '/api/admin/broadcasts') {
+    const admin = requireAdmin(request, response);
+    if (!admin) return;
+    const broadcastId = String(query.get('broadcast_id') || '').trim();
+    if (broadcastId) {
+      const detail = db
+        .prepare(
+          `SELECT n.id, n.title, n.type, n.read_at, n.created_at, n.user_id, u.username
+           FROM notifications n JOIN users u ON u.id = n.user_id
+           WHERE n.broadcast_id = ? ORDER BY n.created_at DESC, n.id DESC LIMIT 500`
+        )
+        .all(broadcastId);
+      return sendJson(response, 200, { broadcast_id: broadcastId, detail });
+    }
+    const broadcasts = db
+      .prepare(
+        `SELECT broadcast_id, MAX(title) AS title, MAX(type) AS type, MAX(created_at) AS created_at,
+                COUNT(*) AS total, SUM(CASE WHEN read_at > 0 THEN 1 ELSE 0 END) AS read_count
+         FROM notifications WHERE broadcast_id != '' GROUP BY broadcast_id
+         ORDER BY created_at DESC LIMIT 100`
+      )
+      .all();
+    return sendJson(response, 200, { broadcasts });
   }
 
   // ---- 兼容旧版 /api/agents /api/register /api/ticket（限管理员调用） ----
@@ -1809,7 +1922,7 @@ const server = http.createServer(async (request, response) => {
       return sendJson(response, 403, { error: 'cross-site request rejected' });
     }
     if (pathname.startsWith('/api/')) {
-      await routeApi(request, response, pathname);
+      await routeApi(request, response, pathname, url.searchParams);
       return;
     }
     if (pathname.startsWith('/agents/') || pathname.startsWith('/relay/')) {
