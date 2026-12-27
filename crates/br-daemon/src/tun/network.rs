@@ -421,11 +421,15 @@ mod linux {
                 })
                 .copied()
                 .collect();
-            for stale in &self.bypass {
-                if wanted.contains(stale) {
-                    continue;
-                }
-                self.delete_bypass_route(*stale);
+            // 先收集失效路由再逐条删除：Rust 借用规则禁止在遍历 self.bypass 时调用 &mut self 方法。
+            let stale_routes: Vec<IpAddr> = self
+                .bypass
+                .iter()
+                .filter(|stale| !wanted.contains(stale))
+                .copied()
+                .collect();
+            for stale in stale_routes {
+                self.delete_bypass_route(stale);
             }
             for fresh in &wanted {
                 if self.bypass.contains(fresh) {
@@ -496,8 +500,9 @@ mod linux {
                     "delete tun default v6 route",
                 );
             }
-            for address in &self.bypass {
-                self.delete_bypass_route(*address);
+            // 掏空本地路由表后逐条删除（teardown 结束后不应残留任何绕过路由记录）。
+            for address in std::mem::take(&mut self.bypass) {
+                self.delete_bypass_route(address);
             }
             best_effort(
                 self.netlink.delete_address(
