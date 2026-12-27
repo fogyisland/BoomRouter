@@ -1,14 +1,15 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 11:50（A~D 四轮 + 全平台产物重建同步完成并提交）
+> 最后更新：2026-12-27 13:25（补漏轮：四端产物新鲜度 + 打包脚本缺口全部修复并提交）
 
 ## 下一步（候选，待用户定顺序）
 
 - 用户此前选定 A~D 全做 + E 提交：**已全部完成**（A 设备端感知闭环、B 通知增强、
   C 备份增强、D 管理员补强，均提交并同步 Up/）。
-- **产物陈旧坑已排雷**：A 轮 Rust 改动曾未进入 Linux 路由器 / Android 产物（12-26 构建），
-  2026-12-27 已重建三架构 musl + 三 ABI so + APK 并重新同步（见硬规则「产物重建顺序」）。
+- **产物新鲜度已全量排雷**（2026-12-27 补漏轮）：Linux 路由器 / Android APK 陈旧、
+  WPF 桌面整包双陈旧且从未入包、样例配置双来源漂移——全部修复并加了门禁
+  （见「最近完成的轮次 · 补漏轮」与硬规则「产物重建顺序 / WPF 自动重建」）。
 - 候选方向（未排期）：br-relay 侧令牌校验下沉（当前纯 console 查库）、
   邮件外发模板美化 / HTML 邮件、广播触达导出、会话异常登录提醒（新 IP/UA 通知）。
 - 未决：无。
@@ -17,21 +18,33 @@
 
 - **所有构建/测试/打包必须带 `-Direct`**：git 全局代理 `http://127.0.0.1:10810` 已失效，直连 crates.io 正常。
 - 打包同步：`.\scripts\package.ps1 -Direct`（脚本自带质量门禁：clippy → test → release build → 同步 `Up/`）。
-- **产物重建顺序（关键坑）**：`package.ps1` 只**拷贝** `dist/` 产物，**不重建** Linux 路由器与 Android。
+- **产物重建顺序（关键坑）**：`package.ps1` 对 Linux 路由器与 Android 只**拷贝** `dist/` 产物、**不重建**。
   凡 Rust 代码有改动，必须先依次跑：
   ① `wsl -e bash ./scripts/build-router.sh`（三架构 musl，产物 `dist/router/<triple>/`）
   ② `.\scripts\build-android.ps1`（三 ABI so → `android/app/src/main/jniLibs/`）
   ③ `powershell -ExecutionPolicy Bypass -File D:\packageAPK\package-apk.ps1 -ProjectDir E:\ToolDevelop\BoomingRouter\android -BuildType release -OutputFile E:\ToolDevelop\BoomingRouter\dist\android\BoomingRouter.apk`
   ④ 再跑 `package.ps1 -Direct`。核对产物新鲜度看 `dist/router/*/br-daemon` 与 APK 的 LastWriteTime
-  是否晚于最近一次 Rust 提交；哈希复核脚本：`D:\Temp\opencode\verify-up-sync.js`（console+Windows+RelayServer）
-  与 `verify-up-router-android.js`（Linux+BE6500 tar.gz+APK）。
+  是否晚于最近一次 Rust 提交；哈希复核脚本：`D:\Temp\opencode\verify-up-sync.js`（console+Windows+RelayServer）、
+  `verify-up-router-android.js`（Linux+BE6500 tar.gz+APK）、`verify-wpf-zip.js`（WPF zip 内嵌守护进程一致性）。
+- **WPF 桌面整包由 `package.ps1` 自动重建 + 门禁**（2026-12-27 新增）：脚本末尾检测到 `dotnet` 就调用
+  `scripts\build-wpf.ps1`（取刚同步的 `Up\Windows\br-daemon.exe`），再对 zip 内嵌
+  `br-daemon.exe` / `br-cli.exe` / `br.conf.sample` 做 SHA-256 一致性门禁，不一致直接 throw。
+  历史坑：此前 `package.ps1` 完全没有 WPF 逻辑（README 却声称会打包），`dist\wpf` 停在 12-26，
+  而 `wpf/` 源码 12-27 09:33 改过 → GUI 套件与内嵌守护进程双陈旧；且 `Up\Windows\br.conf.sample`
+  是脚本 here-string 生成的精简版（419 B），与仓库根维护版（465 B，含 `# ipv6 on` / `# dns`）漂移——
+  现已改为**优先拷贝仓库根 `br.conf.sample`**（单一来源）。
+  注意：release 重编后 exe 字节会变（即使只改 `#[cfg(test)]` 代码），所以「先建 WPF 再打包」的旧顺序
+  会让 zip 内嵌旧守护进程——必须走 package.ps1 的自动重建路径。
 - **Windows 门禁编译不到 Linux-only 代码**：`br-daemon/src/tun/network.rs` 的 `mod linux` 块
   （`#[cfg(target_os = "linux")]`，Android 目标也走 `all(unix, not(target_os="linux"))` 分支不编译）
   只在 WSL 交叉构建时才检查——改动此类文件必须跑一次 `build-router.sh` 验证。
   历史：2026-12-27 曾因两处 `&self.bypass` 遍历中调用 `&mut self` 方法 E0502 失败
   （已修复：先 `collect` 待删列表 / `std::mem::take` 掏空再遍历，提交 `cbfb77c`）。
-- **已知 flaky 测试**：`protocol::anytls::tests::large_writes_reach_the_wire_complete_and_in_order`
-  （padding waste frame 时序敏感）偶发首跑失败、重跑即过；build.ps1 自动重试 8 次，非阻塞。
+- **anytls 填充测试曾 flaky（已修复）**：`PaddingScheme::parse` 在**解析期**用 `ring::SystemRandom`
+  落定每个区间尺寸，而 waste 帧只在 `size - remaining - 7 > 0` 时插入，默认方案下存在约 **3%** 窗口
+  恰好不产生 cmdWaste（`large_writes_reach_the_wire_complete_and_in_order` 断言过强 → 偶发失败）。
+  已改为：原用例只断言数据完整性与顺序，新增确定性用例 `waste_frames_are_inserted_for_fixed_scheme`
+  （min==max 固定方案，必然 2 个 waste 帧）。产品行为无缺陷（填充是可选混淆，接收端按帧解析）。
 - **瞬时文件锁 os error 32**：Windows 下 cargo 编译/测试偶发目标文件被占用
   （杀毒/索引服务），build.ps1 自动 30s 重试即可，无需干预。
 - **PowerShell 传参坑**：`.\scripts\build.ps1` 的 param 块会把裸 `--`/`-D`/`-p` 吞掉当参数绑定，
@@ -49,6 +62,25 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-27 · 补漏轮：四端产物新鲜度 + 打包脚本缺口（已完成，提交 `cbfb77c` + `2e887e7`，Up/ 已同步）
+
+- `Up/` 更新时间：**2026/12/27 13:20:55，48 文件 / 141.5 MB**（新增 `Windows\BoomingRouter-Windows.zip`）。
+- 起因：用户追问「服务器端 / Windows / 路由器 / Android 是否都同步到 Up」→ 逐目录 SHA-256 复核，
+  查出**三类陈旧 / 漂移**并全部修复：
+1. **Linux 路由器与 Android APK 早于 A 轮提交**（12-26 构建，不含设备端感知闭环）→ 重建三架构 musl
+   （WSL）+ 三 ABI so + APK（23.67 MB）。期间暴露并修复 `tun/network.rs` 两处 E0502
+   （Linux-only，Windows 门禁编译不到）→ 提交 `cbfb77c`。
+2. **WPF 桌面整包双陈旧且从未入包**：`dist\wpf` 停在 12-26（`wpf/` 源码 12-27 09:33 改过），
+   而 `package.ps1` 根本没有 WPF 逻辑（README 却声称会打包）→ 给 `package.ps1` 加
+   「检测 dotnet 即自动重建 + zip 内嵌守护进程 / CLI / 样例 SHA-256 一致性门禁」，不一致直接 throw。
+3. **样例配置双来源漂移**：`Up\Windows\br.conf.sample` 是脚本 here-string 生成的精简版（419 B），
+   仓库根维护版 465 B（含 `# ipv6 on` / `# dns` 说明）→ 改为优先拷贝仓库根（单一来源）。
+- 顺带修复 **anytls 填充测试 flaky**（解析期随机尺寸 + 断言过强，约 3% 失败率）→ 原用例只留
+  数据完整性断言，新增确定性用例 `waste_frames_are_inserted_for_fixed_scheme`（提交 `2e887e7`）。
+- 核验脚本沉淀：`verify-up-sync.js`（15 项）、`verify-up-router-android.js`（31 项）、
+  `verify-wpf-zip.js`（8 项 + zip 内嵌一致性）——当前**全部哈希一致**。
+- 门禁：clippy 0 error、全 workspace 测试 0 失败（含新增用例）、release + WPF 自动重建成功。
 
 ### 2026-12-27 · B/C/D 轮：通知增强 + 备份增强 + 管理员补强（已完成，提交 `ac2e527`，Up/ 已同步）
 

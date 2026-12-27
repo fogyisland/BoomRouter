@@ -344,7 +344,15 @@ bash scripts/check-router.sh armv7-unknown-linux-musleabihf
 .\scripts\build-wpf.ps1
 ```
 
-`package.ps1` 会把 `dist/wpf/`、`dist/router/` 与 `dist/android/BoomingRouter.apk` 一并打包进 `Up/`。
+`package.ps1` 的打包范围：
+
+- `dist/router/` 与 `dist/android/BoomingRouter.apk` 是**拷贝**（不会重建）——改了 Rust 代码后必须先按上面
+  的命令重建，否则 `Up/` 里会混入旧产物。
+- `dist/wpf/` 由 `package.ps1` **自动重建**（检测到 `dotnet` 即调用 `scripts\build-wpf.ps1`，取刚同步的
+  `Up\Windows\br-daemon.exe`），随后对 zip 内嵌的 `br-daemon.exe` / `br-cli.exe` / `br.conf.sample`
+  做 SHA-256 一致性门禁，不一致直接失败，杜绝「GUI 套件里的守护进程比 `Up\Windows` 旧一版」。
+  没有 `dotnet` 时不会打包可能过期的 zip（仅在一致性校验通过时才收进 `Up/`）。
+- `Up\Windows\br.conf.sample` 优先取仓库根的 `br.conf.sample`（单一来源），缺失时才用脚本内置模板。
 
 ## 已知限制
 
