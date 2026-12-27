@@ -1,7 +1,7 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 15:50（托盘交互轮：右键菜单 + 双击唤出修好，Up/ 已同步）
+> 最后更新：2026-12-27 16:10（托盘唤出 + 系统代理收尾轮，Up/ 已同步）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -65,6 +65,31 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-27 · 托盘唤出 + 系统代理收尾轮（已完成，提交 `39be9b4`，Up/ 已同步）
+
+- `Up/` 更新时间：**2026/12/27 16:02:29，51 文件 / 141.5 MB**。
+- **① 托盘唤不回窗口（真根因）**：egui 窗口被 `ViewportCommand::Visible(false)` 隐藏后，
+  Windows **不再派发 WM_PAINT** → eframe 不再执行 `App::update()` → 托盘事件（Show）躺在 channel 里
+  没人消费 → 窗口永远唤不回来（症状：菜单能弹出，但「显示主窗口」与双击都无效）。
+  - 修复：托盘线程**绕开 egui 事件循环**用 Win32 直接唤出——
+    `EnumWindows` + `GetWindowThreadProcessId`（**按当前 PID 过滤**，避免命中 WPF 客户端同名窗口）
+    + 标题匹配 `BoomingRouter` → `ShowWindow(SW_RESTORE/SW_SHOW)` + `SetForegroundWindow`；
+    随后仍发 `TrayEvent::Show`，让 UI 恢复后把 egui viewport 状态同步回来。
+- **② 停止代理时取消 Internet 选项「代理」那一行**（用户诉求）：
+  - 背景：桌面端默认「非国内(geo)」模式走 PAC（写 `AutoConfigURL` = Internet 选项里「自动配置脚本 /
+    自动代理」那一行）；进程退出后该地址失效，WinINET **回落到 WPAD** → 对话框里变成「自动检测设置 /
+    自动代理」被勾上，而不是「为 LAN 使用代理」被取消勾选。
+  - 修复：
+    1. `win/sysproxy.rs`：`enable` / `enable_pac` / `disable` 都显式写 `AutoDetect=0`（取消「自动检测设置」）；
+       `disable` 把 `ProxyEnable=0`（取消「为 LAN 使用代理」勾选）+ 删 `AutoConfigURL`；
+    2. 守护进程**优雅退出时清理系统代理**（`cleanup_on_exit`）：只清理**指向本实例**的设置
+       （`server == listen` 或 `pac_url` 指向本实例 `/pac`），避免误伤用户手动配置的代理；
+    3. egui 客户端停机顺序改为：`POST /system-proxy/disable`（确定性）→ `POST /shutdown` → **等 800ms**
+       → 才强杀（原来只等 250ms，守护进程来不及写注册表）；WPF 客户端本就有优雅退出（等 3s）✓ 直接受益。
+- 坑：`BOOL` 在 `windows::core`（不是 `Win32::Foundation`）；`GetWindowTextW` 在 windows 0.61 是
+  `&mut [u16]` 切片签名。
+- 门禁：clippy 0 error、全量测试通过、WPF 一致性门禁通过、三套哈希核验 22/31/8 全绿。
 
 ### 2026-12-27 · 托盘交互轮：右键菜单 + 双击唤出（已完成，提交 `f29fc16`，Up/ 已同步）
 
