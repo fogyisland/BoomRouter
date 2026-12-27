@@ -299,6 +299,53 @@ pub fn enable(server: &str, bypass_extra: &str) -> Result<SystemProxyState> {
     state()
 }
 
+/// 把应用内部的例外条目翻译成 WinINET 认识的 `ProxyOverride` 写法。
+///
+/// WinINET 的例外列表只认「域名 / 裸 IP / 通配 IP / <local>」，**不认** `ip:<CIDR>`；
+/// 原样写进去会静默失效（该目标照样走代理，用户以为配了例外其实没生效）。
+/// 这里把 CIDR 降级成通配写法：
+///
+/// - `ip:203.0.113.7/32` → `203.0.113.7`
+/// - `ip:198.51.100.0/24` → `198.51.100.*`
+/// - `ip:10.0.0.0/16` → `10.0.*`
+/// - `ip:10.0.0.0/8` → `10.*`
+///
+/// 非字节对齐的前缀（如 /20）WinINET 无法表达，返回 `None` 跳过并记录告警。
+/// 非 `ip:` 前缀的条目（域名）原样保留。
+fn translate_bypass_entry(entry: &str) -> Option<String> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    let Some(cidr) = entry.strip_prefix("ip:") else {
+        return Some(entry.to_string());
+    };
+    let (address, prefix_text) = cidr.split_once('/')?;
+    let octets: Vec<u8> = address
+        .split('.')
+        .map(|part| part.parse::<u8>().ok())
+        .collect::<Option<Vec<u8>>>()?;
+    if octets.len() != 4 {
+        return None;
+    }
+    let prefix: u8 = prefix_text.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    match prefix {
+        32 => Some(address.to_string()),
+        24 => Some(format!("{}.{}.{}.*", octets[0], octets[1], octets[2])),
+        16 => Some(format!("{}.{}.*", octets[0], octets[1])),
+        8 => Some(format!("{}.*", octets[0])),
+        _ => {
+            br_core::warn!(
+                "bypass entry {entry:?} has a non byte-aligned prefix; the windows proxy exception list cannot express it (use the rule/pac mode or a /8 /16 /24 /32 range)"
+            );
+            None
+        }
+    }
+}
+
 /// 合并旁路列表：内置默认值 + 配置里的 `bypass` + 系统里已有的例外。
 ///
 /// 三者取并集（去空、去重、忽略大小写、`;` 分隔）。系统里已有的部分必须保留：
@@ -309,7 +356,11 @@ fn combine_bypass(bypass_extra: &str, existing: Option<&str>) -> String {
         push_unique(&mut entries, entry);
     }
     for entry in bypass_extra.split(';') {
-        push_unique(&mut entries, entry);
+        // 应用内部的 ip:<CIDR> 要降级成 WinINET 写法，否则例外静默失效。
+        match translate_bypass_entry(entry) {
+            Some(translated) => push_unique(&mut entries, &translated),
+            None => continue,
+        }
     }
     if let Some(existing) = existing {
         for entry in existing.split(';') {
@@ -440,6 +491,44 @@ mod tests {
     fn combine_bypass_skips_empty_entries() {
         let combined = combine_bypass(";;   ;;", None);
         assert!(!combined.split(';').any(|entry| entry.trim().is_empty()));
+    }
+
+    #[test]
+    fn bypass_entries_translate_to_winet_patterns() {
+        // WinINET 不认 ip:<CIDR>，必须降级成通配写法。
+        assert_eq!(
+            translate_bypass_entry("ip:203.0.113.7/32"),
+            Some("203.0.113.7".to_string())
+        );
+        assert_eq!(
+            translate_bypass_entry("ip:198.51.100.0/24"),
+            Some("198.51.100.*".to_string())
+        );
+        assert_eq!(
+            translate_bypass_entry("ip:10.0.0.0/16"),
+            Some("10.0.*".to_string())
+        );
+        assert_eq!(
+            translate_bypass_entry("ip:10.0.0.0/8"),
+            Some("10.*".to_string())
+        );
+        // 非字节对齐前缀无法表达 → 跳过。
+        assert_eq!(translate_bypass_entry("ip:10.0.0.0/20"), None);
+        assert_eq!(translate_bypass_entry("ip:bad"), None);
+        // 域名原样保留。
+        assert_eq!(
+            translate_bypass_entry("example.com"),
+            Some("example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn combine_bypass_rewrites_ip_cidr_for_winet() {
+        // 全局模式下 IP 例外必须以 WinINET 认识的形式落进 ProxyOverride。
+        let combined = combine_bypass("ip:203.0.113.7/32;ip:198.51.100.0/24", None);
+        assert!(combined.contains("203.0.113.7"));
+        assert!(combined.contains("198.51.100.*"));
+        assert!(!combined.contains("ip:"));
     }
 
     #[test]
