@@ -5,6 +5,7 @@
 //! 收到 `POST /shutdown` 或 Ctrl+C 时优雅退出。
 
 pub mod api;
+pub mod bypassfile;
 pub mod geo;
 pub mod inbound;
 pub mod json;

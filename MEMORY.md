@@ -1,7 +1,7 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 16:40（端口 .env 轮 + 评估绕过代理，Up/ 已同步）
+> 最后更新：2026-12-27 23:10（节点来源扩展轮 + 例外即时生效修复，Up/ 已同步，提交 `0fd20eb`）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -15,6 +15,12 @@
   console 也可当标准 npm 项目（`npm install` → `npm run build` → `npm start`，启动文件 `scripts/start.js`）。
 - 候选方向（未排期）：br-relay 侧令牌校验下沉（当前纯 console 查库）、
   邮件外发模板美化 / HTML 邮件、广播触达导出、会话异常登录提醒（新 IP/UA 通知）。
+- **节点来源扩展已完成**（2026-12-27）：手动添加 / 复制粘贴 / 文件导入（`manual_node` 指令 +
+  `POST /nodes/add|/nodes/import|/nodes/remove` + CLI `nodes import` + 桌面端「添加节点」区块）。
+- **例外规则即时生效已修**（2026-12-27）：PAC URL 带脚本哈希 `?v=<hash>`（客户端不再用缓存旧 PAC）；
+  裸 IP 例外归一成 `/32`；daemon 不再抢别的实例的系统代理。
+- 候选方向（未排期）：① TUN 嗅探 SNI/HTTP Host（fake-ip 已覆盖大部分场景）② 域名规则集（geosite 等价）
+  ③ 策略组/负载均衡（select/url-test/fallback/load-balance）④ DoH（需先给 http_client 补 HTTP/2）。
 - 未决：无。
 
 ## 环境与命令硬规则
@@ -61,10 +67,54 @@
   `smoke-d.js`（会话/广播触达，用 `BR_CONSOLE_PORT` 环境变量换端口）、`run-all.js`（等端口编排）、
   `contract-check.js`（网关错误契约）、`check-html-js.js`（index.html 内嵌 JS 语法提取检查）。
   server 用 spawn 托管并 kill，避免 PowerShell 管道杀进程坑。
+- **测试实例绝不能改系统代理**（2026-12-27 踩坑）：daemon 在 `POST /proxy-bypass/set` 后会
+  「重新应用」系统代理（PAC 写 `AutoConfigURL`、全局写 `ProxyServer`）——**测试实例会把用户正在用的
+  AutoConfigURL 顶成自己的端口**，进程一停浏览器就再也取不到 PAC 脚本，PAC 与 GEO（非国内）两种模式
+  全网打不开（当时误判成「旧版 PAC 有 bug」）。代码已加护栏：只有系统代理确实指向本实例时才重写，
+  指向别的实例就跳过并告警。**测试脚本仍须收尾恢复**：跑完用用户自己的 daemon 调
+  `POST /system-proxy/enable?mode=<原模式>`，并核对注册表 `AutoConfigURL` 指向用户实例。
+  排查这类「打不开」先看注册表：`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`。
+- **覆盖安装顺序**（用户本机 `D:\BoomingRouter`）：先退桌面端（它是 daemon 的父进程，exe 被占用），
+  再覆盖 `BOOMRouter-daemon.exe / BOOMRouter-desktop.exe / BOOMRouter-cli.exe`；
+  **保留** `BOOMRouter.conf`、`.env`、`BOOMRouter.db`（新版本读同一份配置，147 个节点与订阅都在里面）。
+  覆盖后直接双击新桌面端即可（旧的 API 端口 49090 / 代理端口 10808 保持不变）。
 - `vendor\wintun.dll` 缺失是已知**非阻塞**警告（打包时提示，需从 wintun.net 手动下载）。
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-27 · 节点来源扩展轮 + 例外即时生效修复（已完成，提交 `0fd20eb`，Up/ 已同步）
+
+- **节点来源扩展**：节点不再只能来自在线订阅。
+  - 配置层新增 `manual_node <uri>` 指令；`Config.manual_nodes` 单独留档，订阅刷新只替换订阅节点、
+    手动节点重新解析后追加回来（`append_manual_nodes`）。
+  - `Config::add_manual_node / import_manual_nodes / remove_node`；重名自动加 `(2)` 后缀，
+    去重按**去片段指纹**（`uri_fingerprint`，去掉 `#节点名`），节点改名不会导致重复添加。
+  - 解析器不再只认 `vless://`：新增 `NODE_LINK_PREFIXES` 识别全部协议前缀（http/https 需同时含 `@`
+    才算节点，避免把订阅地址误判）。新增宽松解析 `parse_manual_node_links`：
+    顶层 `proxies:` 段走 Clash YAML、其余行走链接、每行还可再解 base64 → **混合粘贴一次全吃下**，
+    坏链接只进 `skipped` 不整份失败。
+  - API：`POST /nodes/add?uri=`、`POST /nodes/import`（正文）、`POST /nodes/remove?name=`；
+    控制接口新增**请求正文支持**（Content-Length 与 chunked 两种，上限 4 MiB）。
+  - CLI：`nodes add` 走手动通道、`nodes import <file>`；桌面端节点页新增「添加节点」区块
+    （单条粘贴 / 批量粘贴 / 从文件导入）+ 节点行「删除」按钮；新增 `file_picker.rs`（Win32 原生文件框，
+    需 `Win32_UI_Controls_Dialogs` 特性，路径是 `windows::Win32::UI::Controls::Dialogs`）。
+- **例外规则即时生效**（回答用户「加了例外是不是及时生效」）：
+  - 内核路由（SOCKS5/HTTP 入站/TUN/代理模式）：`update_config` 立刻重建 `Router`，**新连接立即生效**
+    （已建立的长连接不改变）；已实测：加例外后下一次连接日志由 `proxy request …` 变成 `direct …`。
+  - 系统代理·全局模式：保存后重写 `ProxyOverride` → 立即生效。
+  - 系统代理·PAC/GEO：此前 **AutoConfigURL 不变 → 客户端继续用缓存的旧 PAC 脚本**，新例外不生效；
+    现改为 URL 带脚本内容哈希 `?v=<hash>`（`script_version` FNV-1a），脚本变 → URL 变 → 客户端重拉。
+  - 例外条目写法：`ip:1.2.3.4`（无 /32）此前直接 400；裸 IP 此前被**当域名**接受（永远匹配不上，静默失效）；
+    现统一归一成 `ip:<addr>/32`（IPv6 `/128`）。
+- **不抢别的实例的系统代理**：`/proxy-bypass/set` 重设系统代理前先确认 `AutoConfigURL`/`ProxyServer`
+  指向本实例，否则跳过并告警（曾因测试实例顶掉用户 AutoConfigURL 导致 PAC+GEO 全网打不开）。
+- 验证脚本：`D:\Temp\opencode\check-nodes-e2e.js`（手动/导入/订阅刷新保留/chunked/删除）、
+  `check-45197.js`（45.197.12.253 直连 vs 代理路径）、`compare-pac.js`（旧/新实例 PAC 脚本对比）、
+  `run-pac.js`（用 WinINET 桩实跑 PAC 脚本）。
+- 门禁：clippy 0 error；全量测试 br-core 350(+13+9) / br-daemon 73 / br-desktop 19 / br-relay 48 / br-android 2 全通过；
+  `Up/` 52 文件 / 142.4 MB @ 2026-12-27 23:05:00。
+
 
 ### 2026-12-27 · TUN 开关归位轮（已完成，提交待补，Up/ 已同步）
 
@@ -719,6 +769,15 @@
 - dns.rs 教训：`resolve` 的错误要带域名上下文（测试断言 error.to_string() 含域名）；
   DNS 报文头 12 字节必须逐字段构造，不要把计数字段的半个 u16 留在字面量里。
 - Windows 联合体字段写入不需要 unsafe 块（`sin6_addr.u.Byte = ...` 直接赋值即可）。
+- **用 Node 脚本改 Rust 源码的坑**：模板字符串里写 `\r\n` 会被 JS 解释成真实换行，
+  把 Rust 注释劈成两行 → 语法错误（`unknown start of token`）；反斜杠要写成 `\\r\\n`。
+  另外替换片段时若用 `slice(0, first) + new + slice(first + anchor.length)`，
+  **必须确认 anchor 是否要保留**——曾把测试函数的 `#[test] fn xxx() {` 头连同后面的 `}` 拆散。
+  稳妥做法：用 `edit` 工具做精确替换，或在替换文本里把 anchor 原样带上。
+- **Node 的 `tls.connect` 不能把 IP 当 servername**（`ERR_INVALID_ARG_VALUE`）：探测 IP 的证书时
+  传 `{ host, port, rejectUnauthorized: false }` 且**不设** `servername`。
+- **跑 PAC 脚本**验证用 `new Function(...keys, script + 'return FindProxyForURL;')(...)` 注入
+  `dnsResolve/isInNet/shExpMatch/myIpAddress` 等 WinINET 桩，可直接断言「某 URL 该走 PROXY 还是 DIRECT」。
 
 ## 工作区状态
 

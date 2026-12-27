@@ -470,7 +470,7 @@ pub fn delete_profile(state: &AppState, name: &str) -> Result<String> {
 }
 
 /// 原子写入：先写临时文件再改名。
-fn write_atomic(path: &std::path::Path, content: &str) -> Result<()> {
+pub fn write_atomic(path: &std::path::Path, content: &str) -> Result<()> {
     let temp = path.with_extension("tmp");
     std::fs::write(&temp, content).map_err(|error| {
         Error::Io(std::io::Error::new(

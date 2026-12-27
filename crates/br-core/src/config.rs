@@ -67,6 +67,9 @@ fn host_prefix_len(address: &std::net::IpAddr) -> u8 {
 /// - 裸域名（`example.com`）→ 按后缀匹配，保留小写原样；
 /// - `domain:example.com` → 去掉 `domain:` 前缀按后缀匹配；
 /// - `ip:10.0.0.0/8` → CIDR 网段（校验格式）；
+/// - 裸 IP（`45.197.12.253`）与裸网段（`45.197.12.253/32`、`10.0.0.0/8`）→
+///   统一归一成 `ip:<地址>/<前缀>`（**不带 `ip:` 前缀的 IP 写法此前被当域名接受，
+///   永远匹配不上，用户以为加上了其实没生效**）；
 /// - 其余（带路径、空格、协议前缀等）→ 拒绝。
 pub fn normalize_bypass(value: &str) -> Result<String> {
     let entry = value.trim().to_ascii_lowercase();
@@ -87,14 +90,40 @@ pub fn normalize_bypass(value: &str) -> Result<String> {
         if let Ok(address) = cidr.parse::<std::net::IpAddr>() {
             return Ok(format!("ip:{}/{}", address, host_prefix_len(&address)));
         }
+        // 网段写法但写错了（ip:999.1.1.1/8）→ 明确报错，别当域名。
         return Err(Error::config(format!(
             "bypass entry {value:?} is not a valid IP address or CIDR"
         )));
     }
-    // 裸 IP（没写 ip: 前缀）：按 IP 处理，别当域名——
+    // 裸 IP / 裸网段（没写 ip: 前缀）：按 IP 处理，别当域名——
     // 当域名会「接受但永远匹配不上」，用户以为加上了其实没生效。
     if let Ok(address) = entry.parse::<std::net::IpAddr>() {
         return Ok(format!("ip:{}/{}", address, host_prefix_len(&address)));
+    }
+    if entry.contains('/') {
+        // 带前缀的写法只当网段处理；非法就报错（不要退回域名分支）。
+        let Some((address_text, prefix_text)) = entry.split_once('/') else {
+            return Err(Error::config(format!(
+                "bypass entry {value:?} is not a valid CIDR"
+            )));
+        };
+        let Ok(address) = address_text.trim().parse::<std::net::IpAddr>() else {
+            return Err(Error::config(format!(
+                "bypass entry {value:?} is not a valid IP address or CIDR"
+            )));
+        };
+        let Ok(prefix) = prefix_text.trim().parse::<u8>() else {
+            return Err(Error::config(format!(
+                "bypass entry {value:?} has an invalid prefix length"
+            )));
+        };
+        let max_prefix = if address.is_ipv4() { 32 } else { 128 };
+        if prefix > max_prefix {
+            return Err(Error::config(format!(
+                "bypass entry {value:?} has a prefix longer than /{max_prefix}"
+            )));
+        }
+        return Ok(format!("ip:{address}/{prefix}"));
     }
     let domain = entry.strip_prefix("domain:").unwrap_or(&entry);
     let domain = domain
@@ -1779,7 +1808,7 @@ mod tests {
         assert_eq!(normalize_bypass("domain:www.Example.com").unwrap(), "example.com");
         assert_eq!(normalize_bypass(".example.com").unwrap(), "example.com");
         assert_eq!(normalize_bypass("ip:192.168.0.0/16").unwrap(), "ip:192.168.0.0/16");
-        // 单机 IP：两种写法都归一成 /32（IPv6 是 /128）。
+        // 单机 IP：各种写法都归一成 /32（IPv6 是 /128）。
         assert_eq!(
             normalize_bypass("45.197.12.253").unwrap(),
             "ip:45.197.12.253/32"
@@ -1788,10 +1817,22 @@ mod tests {
             normalize_bypass("ip:45.197.12.253").unwrap(),
             "ip:45.197.12.253/32"
         );
+        // 裸网段（不带 ip: 前缀）此前被当域名接受 → 永远匹配不上。
+        assert_eq!(
+            normalize_bypass("45.197.12.253/32").unwrap(),
+            "ip:45.197.12.253/32"
+        );
+        assert_eq!(
+            normalize_bypass("10.0.0.0/8").unwrap(),
+            "ip:10.0.0.0/8"
+        );
         assert_eq!(
             normalize_bypass("ip:2606:4700::1111").unwrap(),
             "ip:2606:4700::1111/128"
         );
+        // 非法的网段要明确报错，不能悄悄当成域名。
+        assert!(normalize_bypass("999.1.1.1/32").is_err());
+        assert!(normalize_bypass("45.197.12.253/40").is_err());
         assert!(normalize_bypass("").is_err());
         assert!(normalize_bypass("two words").is_err());
         assert!(normalize_bypass("localhost").is_err());

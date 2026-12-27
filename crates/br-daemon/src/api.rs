@@ -1480,6 +1480,11 @@ fn proxy_bypass_set_response(state: &Arc<AppState>, request: &Request, wants_tex
     if let Err(error) = state.update_config(|config| config.bypass = entries.clone()) {
         return Response::error(500, "Internal Server Error", &error.to_string());
     }
+    // 例外名单另存一份独立文件：配置文件被整体覆盖（切换档案等）时也不丢。
+    let bypass_path = crate::bypassfile::path_for(&state.config_path);
+    if let Err(error) = crate::bypassfile::save(&bypass_path, &entries) {
+        br_core::warn!("failed to save bypass file {}: {error}", bypass_path.display());
+    }
     br_core::info!("proxy bypass updated via api: {} entr{}", entries.len(), if entries.len() == 1 { "y" } else { "ies" });
     // 当前系统代理模式仍在开启时重新应用，例外立即生效。
     if let Ok(proxy) = crate::win::system_proxy_state() {

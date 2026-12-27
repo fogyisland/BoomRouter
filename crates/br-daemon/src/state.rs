@@ -143,6 +143,8 @@ impl AppState {
         }
         let router = Router::new(config.effective_rules(), config.default_action);
         apply_geoip_file(&config);
+        // 例外名单以独立文件为准（配置文件被整体覆盖时也不丢）。
+        apply_bypass_file(&mut config, &config_path);
         let db_handle = open_database(&config, &config_path);
         // 配置文件首部的 `# profile:` 注释（须在 config_path 被移动前读取）。
         let current_profile = read_profile_marker(&config_path);
@@ -354,6 +356,8 @@ impl AppState {
         if let Ok(mut guard) = self.env.write() {
             *guard = env;
         }
+        // 例外名单以独立文件为准（切换档案 / 改配置都不影响它）。
+        apply_bypass_file(&mut config, &self.config_path);
         let router = Router::new(config.effective_rules(), config.default_action);
         let mut guard = match self.runtime.write() {
             Ok(guard) => guard,
@@ -1148,6 +1152,23 @@ pub async fn watch_config(state: Arc<AppState>) {
 }
 
 /// 按配置载入外部中国地址段表（`geoip_file`）；失败时保留内置表并记告警。
+/// 套用独立例外文件里的名单。
+///
+/// 文件存在 → 以文件为准；文件不存在 → 保留配置里的 `bypass` 行（旧行为）。
+fn apply_bypass_file(config: &mut Config, config_path: &std::path::Path) {
+    let path = crate::bypassfile::path_for(config_path);
+    if let Some(entries) = crate::bypassfile::load(&path) {
+        if entries != config.bypass {
+            br_core::info!(
+                "bypass list loaded from {} ({} entries)",
+                path.display(),
+                entries.len()
+            );
+        }
+        config.bypass = entries;
+    }
+}
+
 fn apply_geoip_file(config: &Config) {
     let Some(raw) = &config.geoip_file else {
         br_core::geoip::use_embedded();
