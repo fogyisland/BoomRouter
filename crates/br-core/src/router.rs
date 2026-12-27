@@ -225,7 +225,7 @@ impl Matcher {
             Matcher::Ip(cidr) => cidr.contains(address),
             Matcher::GeoCn => match address {
                 IpAddr::V4(ip) => crate::geoip::is_china_ipv4(ip),
-                IpAddr::V6(_) => false,
+                IpAddr::V6(ip) => crate::geoip::is_china_ip(IpAddr::V6(ip)),
             },
             _ => false,
         }

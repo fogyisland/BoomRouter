@@ -142,6 +142,7 @@ impl AppState {
             br_core::info!("env overrides applied: {}", env.describe().join(", "));
         }
         let router = Router::new(config.effective_rules(), config.default_action);
+        apply_geoip_file(&config);
         let db_handle = open_database(&config, &config_path);
         // 配置文件首部的 `# profile:` 注释（须在 config_path 被移动前读取）。
         let current_profile = read_profile_marker(&config_path);
@@ -255,6 +256,12 @@ impl AppState {
                     .and_then(|records| records.into_iter().next())
             }
         }
+    }
+
+    /// 载入外部中国地址段表（配置项 `geoip_file`）；失败时保留内置表。
+    pub fn reload_geoip_file(&self) {
+        let runtime = self.runtime();
+        apply_geoip_file(&runtime.config);
     }
 
     /// 当前 `.env` 带来的端口覆盖（供设置接口提示用）。
@@ -1134,6 +1141,25 @@ pub async fn watch_config(state: Arc<AppState>) {
             Err(error) => br_core::error!(
                 "config reload failed, keeping previous config: {error}"
             ),
+        }
+    }
+}
+
+/// 按配置载入外部中国地址段表（`geoip_file`）；失败时保留内置表并记告警。
+fn apply_geoip_file(config: &Config) {
+    let Some(raw) = &config.geoip_file else {
+        br_core::geoip::use_embedded();
+        return;
+    };
+    let path = PathBuf::from(raw);
+    match br_core::geoip::load_external(&path) {
+        Ok(count) => br_core::info!("geoip table loaded from {} ({count} ranges)", path.display()),
+        Err(error) => {
+            br_core::warn!(
+                "failed to load geoip table {}: {error}; keeping the built-in table",
+                path.display()
+            );
+            br_core::geoip::use_embedded();
         }
     }
 }

@@ -165,6 +165,31 @@
        解决「SOCKS/HTTP 入站只有域名 → `ip:`/`geoip:cn` 规则不生效」。
     两者可合并做：路由层加一个「按需解析 + 缓存」的中间层。
   - 完整报告要点见 README 新增章节；官方链接见该章节表格。
+### 2026-12-27 · D 轮：GeoIP 数据升级 + 运行时加载（已实现，Up/ 已同步）
+
+- 目标（对齐 Xray / mihomo 的 `geo-auto-update`）：数据能更新、覆盖更大、含 IPv6。
+- 之前的现状：中国 IP 表 **4,109 条纯 IPv4**（来源 `gaoyifan/china-operator-ip` = 运营商 IP，
+  **不含云厂商 / CDN 的中国段**）；IPv6 一律判为国外；无任何更新机制。
+- 实现：
+  - `br-core/src/geoip.rs` 重构：
+    - `ChinaGeoip` 表结构 = IPv4 按首字节分桶 + IPv6 段列表（`(u128, prefix)`），
+      **IPv4 / IPv6 可混排在同一份文件里**；
+    - `load_external(path)` / `use_embedded()`：运行时加载**外部文件**覆盖内置表；
+    - `is_china_ip(IpAddr)`：IPv6 也参与判定（`router.rs` 的 `Matcher::GeoCn` 已接上）。
+  - `crates/br-core/src/geoip/china-ipv6.txt`（新）：**2,047 段** CN IPv6，
+    来源 APNIC delegated 统计表（`apnic|CN|ipv6|<起始地址>|<前缀长度>|...`）。
+    抽查阿里 `2400:3200::/32`、教育网 `240e::/16` 均命中。
+  - 配置项 `geoip_file <路径>`：运行时加载外部表 → **更新数据不必重新编译**。
+    守护进程启动时载入（`state.rs` 的 `apply_geoip_file`），失败保留内置表并 warn。
+  - `scripts/update-geoip.ps1`（新）：
+    IPv4 = 合并 17mon(7,456) + Loyalsoldier(5,404) + gaoyifan(4,109) 去重；
+    IPv6 = 从 APNIC delegated 提取 CN 段；
+    `-RuntimeDir` 额外写到 `%APPDATA%\BOOMRouter\geoip\china.txt` 供 `geoip_file` 直接用。
+- 注意：**GEO PAC 脚本仍然只判 IPv4**（PAC 的 `isInNet` 只支持 IPv4 点分十进制），
+  所以 GEO 模式下 IPv6 目标仍走代理；内核路由侧（`geoip:cn` 规则）已支持 IPv6。
+- 数据源探测结论（供后续更新参考）：
+  - APNIC `delegated-apnic-latest`：CN ipv4=8,800 段（起始+数量，需自己转 CIDR）、ipv6=2,047 段（自带前缀）。
+  - APNIC `delegated-apnic-extended-latest`：IPv6 段**不带前缀**（第 5 字段是前缀长度，位置不同，易踩坑）。
 ### 2026-12-27 · C 轮：DNS 走代理（已实现，Up/ 已同步）
 
 - 目标：绕开本地 DNS 污染。调研结论（对齐 Xray / sing-box / mihomo）：

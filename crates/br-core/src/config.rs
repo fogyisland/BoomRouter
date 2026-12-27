@@ -222,6 +222,10 @@ pub struct Config {
     pub dns_servers: Vec<String>,
     /// DNS 查询是否经代理节点发出（UDP over 节点，由节点在境外解析，避开本地污染）。
     pub dns_proxy: bool,
+    /// 外部中国地址段表路径（每行一条 CIDR，IPv4 / IPv6 可混排）。
+    ///
+    /// 留空用内置表；指定后覆盖内置表，**更新数据不必重新编译**。
+    pub geoip_file: Option<String>,
     /// 是否启用 IPv6 双栈（TUN 网卡 IPv6 地址与 ::/0 路由；默认关闭）
     pub ipv6: bool,
     /// 是否允许作为跳板节点注册到云端节点池（默认关闭）
@@ -264,6 +268,7 @@ impl Default for Config {
             tun_adapter: "BOOMRouter".to_string(),
             dns_servers: Vec::new(),
             dns_proxy: false,
+            geoip_file: None,
             ipv6: false,
             pool_enabled: false,
             pool_url: None,
@@ -499,6 +504,9 @@ impl Config {
                         config.bypass.push(entry);
                     }
                 }
+                "geoip_file" => {
+                    config.geoip_file = non_empty(value);
+                }
                 "dns_proxy" => {
                     config.dns_proxy = matches!(
                         value.to_ascii_lowercase().as_str(),
@@ -718,6 +726,9 @@ impl Config {
         }
         if self.dns_proxy {
             out.push_str("dns_proxy on\n");
+        }
+        if let Some(path) = &self.geoip_file {
+            out.push_str(&format!("geoip_file {path}\n"));
         }
         out
     }
@@ -1533,6 +1544,7 @@ mod tests {
             tun_adapter: "MyTunnel".to_string(),
             dns_servers: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
             dns_proxy: true,
+            geoip_file: Some("C:/geoip/china.txt".to_string()),
             ipv6: true,
             pool_enabled: true,
             pool_url: Some("https://pool.example.com".to_string()),
@@ -1569,6 +1581,7 @@ mod tests {
         assert_eq!(parsed.tun_adapter, config.tun_adapter, "tun_adapter");
         assert_eq!(parsed.dns_servers, config.dns_servers, "dns_servers");
         assert_eq!(parsed.dns_proxy, config.dns_proxy, "dns_proxy");
+        assert_eq!(parsed.geoip_file, config.geoip_file, "geoip_file");
         assert_eq!(parsed.ipv6, config.ipv6, "ipv6");
         assert_eq!(parsed.pool_enabled, config.pool_enabled, "pool_enabled");
         assert_eq!(parsed.pool_url, config.pool_url, "pool_url");

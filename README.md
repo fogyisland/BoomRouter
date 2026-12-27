@@ -259,6 +259,14 @@ rule process:chrome.exe direct
   - `domain:example.com` / `.example.com`（等价写法）
   - `ip:192.168.0.0/16`（IPv4 CIDR）
   - 桌面端「例外规则」页与 `POST /proxy-bypass/set?items=...` 改的是同一份配置。
+- `geoip_file <路径>`：加载**外部**中国地址段表（每行一条 CIDR，IPv4 / IPv6 可混排），
+  覆盖内置表。用途：**更新分流数据不必重新编译**——用
+  `scripts/update-geoip.ps1 -RuntimeDir` 生成数据后在配置里指向它，重启守护进程即可生效。
+  文件缺失或格式错误时保留内置表并写告警日志。
+- 内置的中国地址段表：IPv4 4,109 段 + IPv6 2,047 段（`geoip:cn` 判定）。
+  更新方式：`powershell -ExecutionPolicy Bypass -File scripts/update-geoip.ps1`（改内置表，需重新打包）
+  或加 `-RuntimeDir`（生成到运行时目录，配合上面的 `geoip_file` 立即生效）。
+
 - `dns_proxy on`：让 DNS 查询**经代理节点发出**（UDP over 节点），由节点在境外解析，
   从根上绕开本地 DNS 污染（默认 `off`）。影响两处：TUN 的 DNS 劫持应答、以及路由层的「按需解析」。
   需要节点支持 UDP（VLESS / VMess / Trojan / SS-2022 等；旧版 AEAD Shadowsocks 不支持，会自动退回直连）。
