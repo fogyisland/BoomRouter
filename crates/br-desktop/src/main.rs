@@ -18,6 +18,7 @@ mod app;
 mod backend;
 mod config_view;
 mod daemon;
+mod file_picker;
 mod fonts;
 mod icon;
 mod json;

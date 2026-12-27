@@ -978,6 +978,8 @@ impl AppState {
         }
         let count = nodes.len();
         config.nodes = nodes;
+        // 订阅刷新不冲掉手动节点。
+        config.append_manual_nodes();
         config.validate()?;
         self.save_config(&config)?;
         let generation = self.next_generation();

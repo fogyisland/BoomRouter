@@ -8,7 +8,7 @@ mod tui;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use br_core::config::{Config, NodeConfig};
+use br_core::config::Config;
 use br_core::error::{Error, Result};
 use br_core::http_client;
 use br_core::outbound;
@@ -97,7 +97,8 @@ fn print_help() {
     println!("commands:");
     println!("  run                        start the daemon in the foreground");
     println!("  nodes [list]               list nodes");
-    println!("  nodes add <vless-uri>      parse a vless:// link and add it");
+    println!("  nodes add <uri>            add a node by link (vless/vmess/trojan/ss/hy2/...)");
+    println!("  nodes import <file>        import nodes from a file (links / base64 / Clash YAML)");
     println!("  nodes select <name>        select a node and save config");
     println!("  nodes remove <name>        remove a node and save config");
     println!("  rules [list]               list routing rules");
@@ -188,17 +189,41 @@ fn cmd_nodes(config_path: &Path, args: &[String]) -> Result<()> {
             if uri.is_empty() {
                 return Err(Error::config("usage: BOOMRouter-cli nodes add <vless-uri>"));
             }
-            let node = NodeConfig::parse_uri(&uri)?;
-            let name = node.name.clone();
             let mut config = Config::load_or_default(config_path)?;
-            if config.find_node(&name).is_some() {
-                return Err(Error::config(format!(
-                    "node {name:?} already exists; remove it first"
-                )));
-            }
-            config.nodes.push(node);
+            // 走手动节点通道：订阅刷新时不会被冲掉。
+            let before = config.nodes.len();
+            let node = config.add_manual_node(&uri)?;
+            let name = node.name.clone();
             config.save(config_path)?;
-            println!("added node {name:?} ({} nodes total)", config.nodes.len());
+            if config.nodes.len() == before {
+                println!("node {name:?} already exists ({} nodes total)", config.nodes.len());
+            } else {
+                println!("added node {name:?} ({} nodes total)", config.nodes.len());
+            }
+            Ok(())
+        }
+        Some("import") => {
+            let source = args[1..].join(" ");
+            if source.is_empty() {
+                return Err(Error::config("usage: BOOMRouter-cli nodes import <file>"));
+            }
+            let body = std::fs::read_to_string(&source)
+                .map_err(|error| Error::Io(error).context("read node file"))?;
+            let mut config = Config::load_or_default(config_path)?;
+            let (added, skipped) = config.import_manual_nodes(&body)?;
+            config.save(config_path)?;
+            println!(
+                "imported {added} node(s) from {source} ({} nodes total)",
+                config.nodes.len()
+            );
+            for item in &skipped {
+                println!(
+                    "  skipped {} ({}): {}",
+                    if item.name.is_empty() { "<unnamed>" } else { item.name.as_str() },
+                    item.proxy_type,
+                    item.reason
+                );
+            }
             Ok(())
         }
         Some("select") => {
@@ -223,22 +248,18 @@ fn cmd_nodes(config_path: &Path, args: &[String]) -> Result<()> {
                 return Err(Error::config("usage: BOOMRouter-cli nodes remove <name>"));
             }
             let mut config = Config::load_or_default(config_path)?;
-            let before = config.nodes.len();
-            config.nodes.retain(|node| node.name != name);
-            if config.nodes.len() == before {
+            // 手动节点会同时从手动列表里移除（否则下次加载又被加回来）。
+            if !config.remove_node(&name)? {
                 return Err(Error::not_found(format!(
                     "node {name:?} does not exist"
                 )));
-            }
-            if config.selected.as_deref() == Some(name.as_str()) {
-                config.selected = None;
             }
             config.save(config_path)?;
             println!("removed node {name:?} ({} nodes left)", config.nodes.len());
             Ok(())
         }
         Some(other) => Err(Error::config(format!(
-            "unknown nodes subcommand {other:?} (expected list|add|select|remove)"
+            "unknown nodes subcommand {other:?} (expected list|add|import|select|remove)"
         ))),
     }
 }

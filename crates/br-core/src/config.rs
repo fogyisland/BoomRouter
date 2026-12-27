@@ -53,6 +53,15 @@ fn non_empty(value: &str) -> Option<String> {
     }
 }
 
+/// 单台主机的前缀长度（IPv4 → 32，IPv6 → 128）。
+fn host_prefix_len(address: &std::net::IpAddr) -> u8 {
+    if address.is_ipv4() {
+        32
+    } else {
+        128
+    }
+}
+
 /// 归一化代理例外条目。
 ///
 /// - 裸域名（`example.com`）→ 按后缀匹配，保留小写原样；
@@ -70,12 +79,22 @@ pub fn normalize_bypass(value: &str) -> Result<String> {
         )));
     }
     if let Some(cidr) = entry.strip_prefix("ip:") {
-        if crate::router::Matcher::parse(&format!("ip:{cidr}")).is_err() {
-            return Err(Error::config(format!(
-                "bypass entry {value:?} is not a valid IPv4 CIDR"
-            )));
+        // 网段写法（ip:10.0.0.0/8）直接用。
+        if crate::router::Matcher::parse(&format!("ip:{cidr}")).is_ok() {
+            return Ok(entry);
         }
-        return Ok(entry);
+        // 单机写法（ip:45.197.12.253）→ 补成 /32（IPv6 是 /128）。
+        if let Ok(address) = cidr.parse::<std::net::IpAddr>() {
+            return Ok(format!("ip:{}/{}", address, host_prefix_len(&address)));
+        }
+        return Err(Error::config(format!(
+            "bypass entry {value:?} is not a valid IP address or CIDR"
+        )));
+    }
+    // 裸 IP（没写 ip: 前缀）：按 IP 处理，别当域名——
+    // 当域名会「接受但永远匹配不上」，用户以为加上了其实没生效。
+    if let Ok(address) = entry.parse::<std::net::IpAddr>() {
+        return Ok(format!("ip:{}/{}", address, host_prefix_len(&address)));
     }
     let domain = entry.strip_prefix("domain:").unwrap_or(&entry);
     let domain = domain
@@ -182,8 +201,13 @@ pub struct Config {
     pub subscription: Option<String>,
     /// 全部订阅地址（可来自多个来源，按顺序合并节点）
     pub subscriptions: Vec<String>,
-    /// 节点列表
+    /// 节点列表（生效的全集：订阅节点 + 手动节点）
     pub nodes: Vec<NodeConfig>,
+    /// 手动添加的节点（归一化 URI 文本）。
+    ///
+    /// 单独记一份是为了让订阅刷新时**保留**手动节点——
+    /// 订阅刷新会整体替换节点列表，手动节点必须重新追加回来。
+    pub manual_nodes: Vec<String>,
     /// 分流规则（顺序匹配）
     pub rules: Vec<Rule>,
     /// 代理例外（不走代理的目标：裸域名按后缀匹配，`ip:` 前缀为 CIDR）
@@ -249,6 +273,7 @@ impl Default for Config {
             subscription: None,
             subscriptions: Vec::new(),
             nodes: Vec::new(),
+            manual_nodes: Vec::new(),
             rules: Vec::new(),
             bypass: Vec::new(),
             tun_bypass: Vec::new(),
@@ -469,6 +494,17 @@ impl Config {
                             )))
                         }
                     };
+                }
+                "manual_node" => {
+                    // 手动节点：既进生效列表，也单独留一份 URI（订阅刷新时补回来）。
+                    let node = NodeConfig::parse_uri(value).map_err(wrap)?;
+                    let uri = node.to_uri();
+                    if !config.manual_nodes.contains(&uri) {
+                        config.manual_nodes.push(uri);
+                    }
+                    if !config.nodes.iter().any(|item| item.name == node.name) {
+                        config.nodes.push(node);
+                    }
                 }
                 "node" => {
                     let node = NodeConfig::parse_uri(value).map_err(wrap)?;
@@ -710,7 +746,19 @@ impl Config {
             out.push_str(&format!("selected {selected}\n"));
         }
         for node in &self.nodes {
-            out.push_str(&format!("node {}\n", node.to_uri()));
+            let uri = node.to_uri();
+            if self.manual_nodes.iter().any(|item| item == &uri) {
+                // 手动节点单独写 manual_node（避免重复）。
+                out.push_str(&format!("manual_node {uri}\n"));
+            } else {
+                out.push_str(&format!("node {uri}\n"));
+            }
+        }
+        // 手动节点里若有不在生效列表中的（例如被手动删除过），也补写出来。
+        for uri in &self.manual_nodes {
+            if !self.nodes.iter().any(|node| &node.to_uri() == uri) {
+                out.push_str(&format!("manual_node {uri}\n"));
+            }
         }
         for rule in &self.rules {
             out.push_str(&format!("rule {rule}\n"));
@@ -791,8 +839,123 @@ impl Config {
             }
         }
         let count = parsed.nodes.len();
+        // 订阅刷新只替换订阅来的节点，**手动节点保留**。
         self.nodes = parsed.nodes;
+        self.append_manual_nodes();
         Ok((count, parsed.skipped))
+    }
+
+    /// 把手动节点追加到生效节点列表末尾（重名跳过）。
+    ///
+    /// 订阅刷新后调用，保证手动节点不被冲掉。
+    pub fn append_manual_nodes(&mut self) {
+        let uris = self.manual_nodes.clone();
+        for uri in uris {
+            match NodeConfig::parse_uri(&uri) {
+                Ok(node) => {
+                    if !self.nodes.iter().any(|item| item.name == node.name) {
+                        self.nodes.push(node);
+                    }
+                }
+                Err(error) => {
+                    crate::debug!("manual node {uri:?} is no longer parsable: {error}");
+                }
+            }
+        }
+    }
+
+    /// 手动添加一个节点（按 URI）；返回落地的节点。
+    ///
+    /// 重名节点自动加序号后缀；URI 重复则直接返回已存在的节点。
+    pub fn add_manual_node(&mut self, uri: &str) -> Result<NodeConfig> {
+        let node = NodeConfig::parse_uri(uri)?;
+        let normalized = node.to_uri();
+        // 去重按「去片段指纹」：节点改名（例如重名加序号）不应导致重复添加。
+        let fingerprint = uri_fingerprint(&normalized);
+        if self
+            .manual_nodes
+            .iter()
+            .any(|item| uri_fingerprint(item) == fingerprint)
+        {
+            // 已经加过：返回现有节点，不重复添加。
+            let existing = self
+                .nodes
+                .iter()
+                .find(|item| uri_fingerprint(&item.to_uri()) == fingerprint)
+                .cloned();
+            if let Some(existing) = existing {
+                return Ok(existing);
+            }
+        }
+        let mut node = node;
+        let base = node.name.clone();
+        let mut unique = base.clone();
+        let mut suffix = 2usize;
+        while self.nodes.iter().any(|item| item.name == unique) {
+            unique = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        node.name = unique;
+        let normalized = node.to_uri();
+        self.manual_nodes.push(normalized);
+        self.nodes.push(node.clone());
+        Ok(node)
+    }
+
+    /// 从一段文本批量导入节点（明文链接列表 / 整段 base64 / Clash YAML 都支持）。
+    ///
+    /// 全部按「手动节点」落地，订阅刷新不会冲掉。返回导入条数与被跳过的条目。
+    pub fn import_manual_nodes(&mut self, body: &str) -> Result<(usize, Vec<SkippedProxy>)> {
+        let parsed = parse_manual_node_links(body);
+        if parsed.nodes.is_empty() {
+            return Err(Error::config(match parsed.skipped.first() {
+                Some(item) => format!("no node could be imported: {}", item.reason),
+                None => "no supported node link found in the imported text".to_string(),
+            }));
+        }
+        let mut added = 0usize;
+        let skipped = parsed.skipped;
+        for node in parsed.nodes {
+            let uri = node.to_uri();
+            // 去重看「去片段指纹」：节点改名不应导致重复添加。
+            let fingerprint = uri_fingerprint(&uri);
+            if self
+                .manual_nodes
+                .iter()
+                .any(|item| uri_fingerprint(item) == fingerprint)
+            {
+                continue;
+            }
+            let mut node = node;
+            let base = node.name.clone();
+            let mut unique = base.clone();
+            let mut suffix = 2usize;
+            while self.nodes.iter().any(|item| item.name == unique) {
+                unique = format!("{base} ({suffix})");
+                suffix += 1;
+            }
+            node.name = unique;
+            let normalized = node.to_uri();
+            self.manual_nodes.push(normalized);
+            self.nodes.push(node);
+            added += 1;
+        }
+        Ok((added, skipped))
+    }
+
+    /// 删除一个节点（按名字）；手动节点同时从手动列表里移除。
+    pub fn remove_node(&mut self, name: &str) -> Result<bool> {
+        let index = self.nodes.iter().position(|node| node.name == name);
+        let Some(index) = index else {
+            return Ok(false);
+        };
+        let removed = self.nodes.remove(index);
+        let uri = removed.to_uri();
+        self.manual_nodes.retain(|item| item != &uri);
+        if self.selected.as_deref() == Some(name) {
+            self.selected = None;
+        }
+        Ok(true)
     }
 }
 
@@ -821,6 +984,57 @@ pub fn parse_subscription(body: &str) -> Result<Vec<NodeConfig>> {
     Ok(parse_subscription_detailed(body)?.nodes)
 }
 
+/// 节点链接的协议前缀（用于判断一段文本是不是「链接列表」）。
+///
+/// 不含 http:// 与 https://：普通网页链接太常见，误判会让无关文本被当成节点列表。
+const NODE_LINK_PREFIXES: &[&str] = &[
+    "vless://",
+    "vmess://",
+    "trojan://",
+    "ss://",
+    "ssr://",
+    "hysteria2://",
+    "hy2://",
+    "tuic://",
+    "anytls://",
+    "socks://",
+    "socks5://",
+    "socks5h://",
+    "wireguard://",
+    "wg://",
+];
+
+/// 判断文本里是否至少有一行是节点链接。
+///
+/// HTTP 代理节点（http:// / https://）必须同时含 `@` 才算节点，
+/// 否则 `https://example.com/subscribe` 这类订阅地址会被误判成节点。
+fn has_node_link_line(text: &str) -> bool {
+    text.lines().map(str::trim).any(|line| {
+        NODE_LINK_PREFIXES
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+            || ((line.starts_with("http://") || line.starts_with("https://")) && line.contains('@'))
+    })
+}
+
+/// 去重指纹：去掉 `#节点名` 片段的 URI。
+///
+/// 节点改名（例如重名自动加序号）不应导致「同一个节点被添加两次」。
+fn uri_fingerprint(uri: &str) -> String {
+    match uri.split_once('#') {
+        Some((head, _)) => head.to_string(),
+        None => uri.to_string(),
+    }
+}
+
+/// 取链接的协议名（用于报告被跳过的条目类型）。
+fn link_scheme(line: &str) -> String {
+    match line.split_once("://") {
+        Some((scheme, _)) => scheme.to_ascii_lowercase(),
+        None => "unknown".to_string(),
+    }
+}
+
 /// 解析订阅内容（完整版）：额外返回被跳过的条目。
 ///
 /// 识别两种格式：
@@ -836,14 +1050,14 @@ pub fn parse_subscription_detailed(body: &str) -> Result<SubscriptionParse> {
     if trimmed.lines().any(|line| line.trim() == "proxies:") {
         return parse_clash_subscription(trimmed);
     }
-    let text = if trimmed.contains("vless://") || trimmed.contains("VLESS://") {
+    let text = if has_node_link_line(trimmed) {
         trimmed.to_string()
     } else {
         match decode_subscription_base64(trimmed) {
-            Some(decoded) if decoded.contains("vless://") || decoded.contains("VLESS://") => decoded,
+            Some(decoded) if has_node_link_line(&decoded) => decoded,
             _ => {
                 return Err(Error::config(
-                    "subscription does not contain any vless:// link",
+                    "subscription does not contain any supported node link",
                 ))
             }
         }
@@ -877,6 +1091,118 @@ pub fn parse_subscription_detailed(body: &str) -> Result<SubscriptionParse> {
         nodes,
         skipped: Vec::new(),
     })
+}
+
+/// 宽松解析一段文本里的节点链接。
+///
+/// 与 `parse_subscription_detailed` 的差别：**单条坏链接只跳过该行**，
+/// 不让整份导入失败。被跳过的条目带原因，供界面展示。
+///
+/// 支持明文链接列表、整段 base64 编码的链接列表、Clash YAML。
+pub fn parse_manual_node_links(body: &str) -> SubscriptionParse {
+    let mut result = SubscriptionParse {
+        nodes: Vec::new(),
+        skipped: Vec::new(),
+    };
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return result;
+    }
+    // 混合内容要能同时吃下：顶层 `proxies:` 段按 Clash YAML 解析，
+    // 其余行按链接解析（每行还可能是一整段 base64）。
+    let (yaml_block, link_lines) = split_clash_block(trimmed);
+    if let Some(block) = yaml_block {
+        match parse_clash_subscription(&block) {
+            Ok(parsed) => {
+                for node in parsed.nodes {
+                    push_unique_node(&mut result, node);
+                }
+                result.skipped.extend(parsed.skipped);
+            }
+            Err(error) => result.skipped.push(SkippedProxy {
+                name: String::new(),
+                proxy_type: "clash".to_string(),
+                reason: error.to_string(),
+            }),
+        }
+    }
+    collect_links(&link_lines.join("\n"), &mut result);
+    result
+}
+
+/// 把文本切成「Clash YAML 段」与「其余行」。
+///
+/// YAML 段从顶层 `proxies:` 行开始，到下一个顶层键为止；
+/// 顶层列表项（`- name: ...`，列 0）仍属于该段。
+fn split_clash_block(text: &str) -> (Option<String>, Vec<String>) {
+    let mut yaml: Vec<&str> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
+    let mut in_yaml = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !in_yaml {
+            if trimmed == "proxies:" && !line.starts_with(char::is_whitespace) {
+                in_yaml = true;
+                yaml.push(line);
+                continue;
+            }
+            links.push(line.to_string());
+            continue;
+        }
+        // 顶层新键（缩进行与 `- ` 开头的列表项除外）→ YAML 段结束。
+        if !trimmed.is_empty()
+            && !line.starts_with(char::is_whitespace)
+            && !trimmed.starts_with("- ")
+        {
+            in_yaml = false;
+            links.push(line.to_string());
+            continue;
+        }
+        yaml.push(line);
+    }
+    let block = if yaml.is_empty() {
+        None
+    } else {
+        Some(yaml.join("\n"))
+    };
+    (block, links)
+}
+
+/// 收下所有能解析的链接；坏行进 `skipped`。
+///
+/// 某一整行解析失败时，再试它是不是 base64 编码的链接列表。
+fn collect_links(text: &str, result: &mut SubscriptionParse) {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match NodeConfig::parse_uri(line) {
+            Ok(node) => push_unique_node(result, node),
+            Err(error) => match decode_subscription_base64(line) {
+                Some(decoded) if has_node_link_line(&decoded) => collect_links(&decoded, result),
+                _ => result.skipped.push(SkippedProxy {
+                    name: String::new(),
+                    proxy_type: link_scheme(line),
+                    reason: error.to_string(),
+                }),
+            },
+        }
+    }
+}
+
+/// 追加节点并处理重名（同名自动加序号后缀）。
+fn push_unique_node(result: &mut SubscriptionParse, node: NodeConfig) {
+    let base = node.name.clone();
+    let mut name = base.clone();
+    let mut suffix = 2usize;
+    while result.nodes.iter().any(|existing| existing.name == name) {
+        name = format!("{base} ({suffix})");
+        suffix += 1;
+    }
+    let mut node = node;
+    node.name = name;
+    result.nodes.push(node);
 }
 
 fn decode_subscription_base64(text: &str) -> Option<String> {
@@ -1453,6 +1779,19 @@ mod tests {
         assert_eq!(normalize_bypass("domain:www.Example.com").unwrap(), "example.com");
         assert_eq!(normalize_bypass(".example.com").unwrap(), "example.com");
         assert_eq!(normalize_bypass("ip:192.168.0.0/16").unwrap(), "ip:192.168.0.0/16");
+        // 单机 IP：两种写法都归一成 /32（IPv6 是 /128）。
+        assert_eq!(
+            normalize_bypass("45.197.12.253").unwrap(),
+            "ip:45.197.12.253/32"
+        );
+        assert_eq!(
+            normalize_bypass("ip:45.197.12.253").unwrap(),
+            "ip:45.197.12.253/32"
+        );
+        assert_eq!(
+            normalize_bypass("ip:2606:4700::1111").unwrap(),
+            "ip:2606:4700::1111/128"
+        );
         assert!(normalize_bypass("").is_err());
         assert!(normalize_bypass("two words").is_err());
         assert!(normalize_bypass("localhost").is_err());
@@ -1525,6 +1864,7 @@ mod tests {
             subscription: Some("https://example.com/sub?token=abc".to_string()),
             subscriptions: vec!["https://example.com/sub?token=abc".to_string()],
             nodes: vec![node.clone()],
+            manual_nodes: vec![node.to_uri()],
             rules: vec![Rule::parse("domain:example.cn direct").unwrap()],
             bypass: vec!["bank.example.cn".to_string(), "ip:192.168.0.0/16".to_string()],
             tun_bypass: vec!["10.0.0.0/8".to_string(), "203.0.113.7/32".to_string()],
@@ -1989,6 +2329,133 @@ proxies:
         assert_eq!(*alter_id, 0);
         assert_eq!(security, "auto");
     }
+
+    #[test]
+    fn manual_node_add_is_idempotent_and_survives_subscription_refresh() {
+        let mut config = Config::default();
+        let node = config
+            .add_manual_node("trojan://secret@a.example.com:443#manual-a")
+            .unwrap();
+        assert_eq!(node.name, "manual-a");
+        assert_eq!(config.manual_nodes.len(), 1);
+        assert_eq!(config.nodes.len(), 1);
+
+        // 重复添加同一条链接：不产生第二个节点。
+        let again = config
+            .add_manual_node("trojan://secret@a.example.com:443#manual-a")
+            .unwrap();
+        assert_eq!(again.name, "manual-a");
+        assert_eq!(config.nodes.len(), 1);
+        assert_eq!(config.manual_nodes.len(), 1);
+
+        // 订阅刷新：订阅节点被替换，手动节点必须留下。
+        let (count, _skipped) = config
+            .replace_nodes_from_subscription_detailed("trojan://secret@sub.example.com:443#sub-node")
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(config.nodes.len(), 2);
+        assert!(config.nodes.iter().any(|item| item.name == "manual-a"));
+        assert!(config.nodes.iter().any(|item| item.name == "sub-node"));
+    }
+
+    #[test]
+    fn manual_node_import_accepts_mixed_schemes_and_skips_bad_lines() {
+        let mut config = Config::default();
+        let body = "trojan://secret@a.example.com:443#manual-a\n\
+                    this-is-not-a-link\n\
+                    vless://01020304-0506-0708-090a-0b0c0d0e0f10@b.example.com:443?security=none&type=tcp#manual-b\n";
+        let (added, skipped) = config.import_manual_nodes(body).unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].reason.contains("invalid node link"));
+        assert_eq!(config.nodes.len(), 2);
+
+        // base64 整段内容同样可导入。
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode("trojan://secret@c.example.com:443#manual-c\n");
+        let (added, skipped) = config.import_manual_nodes(&encoded).unwrap();
+        assert_eq!(added, 1);
+        assert!(skipped.is_empty());
+        assert_eq!(config.nodes.len(), 3);
+
+        // 重复导入同一批：不产生新节点。
+        let (added, _skipped) = config.import_manual_nodes(body).unwrap();
+        assert_eq!(added, 0);
+        assert_eq!(config.nodes.len(), 3);
+    }
+
+    #[test]
+    fn manual_node_import_handles_mixed_links_base64_and_clash_yaml() {
+        let mut config = Config::default();
+        let base64 = base64::engine::general_purpose::STANDARD
+            .encode("trojan://secret@c.example.com:443#manual-c\n");
+        // 一份粘贴内容里同时有：明文链接、坏链接、base64 行、Clash YAML 段。
+        let body = [
+            "trojan://secret@a.example.com:443#manual-a".to_string(),
+            "not-a-node-link".to_string(),
+            base64,
+            "proxies:".to_string(),
+            "  - name: manual-d".to_string(),
+            "    type: trojan".to_string(),
+            "    server: d.example.com".to_string(),
+            "    port: 443".to_string(),
+            "    password: pw".to_string(),
+        ]
+        .join("\n");
+        let (added, skipped) = config.import_manual_nodes(&body).unwrap();
+        assert_eq!(added, 3);
+        assert_eq!(skipped.len(), 1);
+        let names: Vec<&str> = config.nodes.iter().map(|node| node.name.as_str()).collect();
+        assert!(names.contains(&"manual-a"));
+        assert!(names.contains(&"manual-c"));
+        assert!(names.contains(&"manual-d"));
+    }
+
+    #[test]
+    fn manual_node_config_round_trip_keeps_manual_flag() {
+        let mut config = Config::default();
+        config
+            .add_manual_node("trojan://secret@a.example.com:443#manual-a")
+            .unwrap();
+        let text = config.to_text();
+        assert!(text.contains("manual_node "));
+        assert!(!text.contains("\nnode "));
+
+        let reparsed = Config::parse(&text).unwrap();
+        assert_eq!(reparsed.manual_nodes.len(), 1);
+        assert_eq!(reparsed.nodes.len(), 1);
+        assert_eq!(reparsed.nodes[0].name, "manual-a");
+    }
+
+    #[test]
+    fn subscription_parser_recognizes_non_vless_schemes() {
+        // 纯 trojan 列表（此前只认 vless://，会直接报错）。
+        let parsed = parse_subscription("trojan://secret@a.example.com:443#t1\n").unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].protocol, ProtocolKind::Trojan);
+
+        // ss 链接同样可识别。
+        let parsed = parse_subscription("ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@192.0.2.10:8388#s1\n").unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].protocol, ProtocolKind::Shadowsocks);
+
+        // 纯网页链接不算节点列表。
+        assert!(parse_subscription("https://example.com/subscribe").is_err());
+    }
+
+    #[test]
+    fn remove_node_also_drops_manual_entry() {
+        let mut config = Config::default();
+        config
+            .add_manual_node("trojan://secret@a.example.com:443#manual-a")
+            .unwrap();
+        assert!(config.remove_node("manual-a").unwrap());
+        assert!(config.manual_nodes.is_empty());
+        assert!(config.nodes.is_empty());
+        // 再删一次返回 false（不报错）。
+        assert!(!config.remove_node("manual-a").unwrap());
+    }
+
 
     /// 把 REALITY short-id 渲染成十六进制（测试断言用）。
     fn hex_short_id(short_id: &[u8; 8]) -> String {

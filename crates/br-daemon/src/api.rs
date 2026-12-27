@@ -47,6 +47,8 @@ use crate::state::AppState;
 use crate::tasks;
 
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
+/// 请求正文上限（批量导入节点用；4 MiB 足够放几十万条链接）。
+const MAX_REQUEST_BODY: usize = 4 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// keep-alive 连接在两次请求之间的最长空闲时间。
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(30);
@@ -146,6 +148,8 @@ struct Request {
     headers: Vec<(String, String)>,
     /// HTTP/1.1 默认保持连接；HTTP/1.0 默认关闭。
     is_http11: bool,
+    /// 请求正文（POST 用；按 Content-Length 读取）。
+    body: String,
 }
 
 impl Request {
@@ -275,6 +279,32 @@ async fn handle_api(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> {
         let wants_text = query_param(&request.query, "format")
             .map(|value| value.eq_ignore_ascii_case("text"))
             .unwrap_or(false);
+        // 带正文的 POST（如批量导入节点）要先把正文读出来。
+        let mut request = request;
+        if request.method.eq_ignore_ascii_case("POST") {
+            let is_chunked = request
+                .header("transfer-encoding")
+                .map(|value| value.to_ascii_lowercase().contains("chunked"))
+                .unwrap_or(false);
+            let length = request
+                .header("content-length")
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let read = if is_chunked {
+                read_chunked_body(&mut stream, &mut pending, REQUEST_TIMEOUT).await
+            } else if length > 0 {
+                read_request_body(&mut stream, &mut pending, length, REQUEST_TIMEOUT).await
+            } else {
+                Ok(String::new())
+            };
+            if let Ok(body) = read {
+                request.body = body;
+            } else if let Err(error) = read {
+                let response = Response::error(400, "Bad Request", &error.to_string());
+                write_response(&mut stream, response, false).await?;
+                return Ok(());
+            }
+        }
         if !is_valid_host(&state, &request) {
             let response = Response::error(403, "Forbidden", "invalid host header");
             write_response(&mut stream, response, false).await?;
@@ -445,6 +475,120 @@ async fn read_request_head(
     }
 }
 
+/// 按 Content-Length 读取请求正文（上限 `MAX_REQUEST_BODY`）。
+async fn read_request_body(
+    stream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    length: usize,
+    timeout: Duration,
+) -> Result<String> {
+    if length > MAX_REQUEST_BODY {
+        return Err(Error::protocol("api request body too large"));
+    }
+    let future = async {
+        while pending.len() < length {
+            let mut chunk = [0u8; 8192];
+            let read = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| Error::Io(e).context("api request body read"))?;
+            if read == 0 {
+                return Err(Error::protocol(
+                    "api connection closed before request body completed",
+                ));
+            }
+            pending.extend_from_slice(&chunk[..read]);
+        }
+        let body = pending.drain(..length).collect::<Vec<u8>>();
+        String::from_utf8(body).map_err(|_| Error::protocol("api request body is not valid UTF-8"))
+    };
+    match tokio::time::timeout(timeout, future).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::Timeout.context("api request body")),
+    }
+}
+
+/// 按 chunked 传输编码读取请求正文（上限 `MAX_REQUEST_BODY`）。
+///
+/// 客户端未提供 Content-Length 时（Node 的 http.request、浏览器 fetch 等）会走这条路。
+async fn read_chunked_body(
+    stream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    timeout: Duration,
+) -> Result<String> {
+    let future = async {
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            let line = read_crlf_line(stream, pending).await?;
+            // chunk-size 后面可能跟扩展（形如 ";key=value"）。
+            let size_text = line.split(';').next().unwrap_or("").trim().to_string();
+            if size_text.is_empty() {
+                return Err(Error::protocol("api request chunk size is missing"));
+            }
+            let size = usize::from_str_radix(&size_text, 16)
+                .map_err(|_| Error::protocol("api request chunk size is not hexadecimal"))?;
+            if size == 0 {
+                // 末块：后面可能还有 trailer 头，读到空行为止。
+                let _ = read_crlf_line(stream, pending).await?;
+                break;
+            }
+            if body.len() + size > MAX_REQUEST_BODY {
+                return Err(Error::protocol("api request body too large"));
+            }
+            while pending.len() < size + 2 {
+                let mut chunk = [0u8; 8192];
+                let read = stream
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| Error::Io(e).context("api request chunk read"))?;
+                if read == 0 {
+                    return Err(Error::protocol(
+                        "api connection closed before request chunk completed",
+                    ));
+                }
+                pending.extend_from_slice(&chunk[..read]);
+            }
+            let data: Vec<u8> = pending.drain(..size).collect();
+            body.extend_from_slice(&data);
+            let terminator: Vec<u8> = pending.drain(..2).collect();
+            if terminator != b"\r\n" {
+                return Err(Error::protocol("api request chunk is not terminated by CRLF"));
+            }
+        }
+        String::from_utf8(body).map_err(|_| Error::protocol("api request body is not valid UTF-8"))
+    };
+    match tokio::time::timeout(timeout, future).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::Timeout.context("api request body")),
+    }
+}
+
+/// 读取一行 CRLF 结尾的文本（不含行尾的 CRLF）。
+async fn read_crlf_line(stream: &mut TcpStream, pending: &mut Vec<u8>) -> Result<String> {
+    loop {
+        if let Some(position) = pending.windows(2).position(|window| window == b"\r\n") {
+            let line: Vec<u8> = pending.drain(..position).collect();
+            pending.drain(..2);
+            return String::from_utf8(line)
+                .map_err(|_| Error::protocol("api request line is not valid UTF-8"));
+        }
+        if pending.len() > MAX_REQUEST_HEAD {
+            return Err(Error::protocol("api request line too large"));
+        }
+        let mut chunk = [0u8; 1024];
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| Error::Io(e).context("api request line read"))?;
+        if read == 0 {
+            return Err(Error::protocol(
+                "api connection closed before request line completed",
+            ));
+        }
+        pending.extend_from_slice(&chunk[..read]);
+    }
+}
+
 fn parse_request(head: &str) -> Result<Request> {
     let mut lines = head.split("\r\n");
     let first_line = lines
@@ -486,6 +630,7 @@ fn parse_request(head: &str) -> Result<Request> {
         query,
         headers,
         is_http11,
+        body: String::new(),
     })
 }
 
@@ -511,6 +656,9 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
         ("GET", "/stats") => stats_response(state, wants_text),
         ("GET", "/pool") => pool_response(state, wants_text),
         ("GET", "/nodes") => nodes_response(state, wants_text),
+        ("POST", "/nodes/add") => node_add_response(state, request, wants_text),
+        ("POST", "/nodes/import") => node_import_response(state, request, wants_text),
+        ("POST", "/nodes/remove") => node_remove_response(state, request, wants_text),
         ("GET", "/connections") => connections_response(state, wants_text),
         ("GET", "/logs") => logs_response(request, wants_text),
         ("GET", "/history/logs") => history_logs_response(state, request, wants_text),
@@ -567,6 +715,9 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
             | "/stats"
             | "/pool"
             | "/nodes"
+            | "/nodes/add"
+            | "/nodes/import"
+            | "/nodes/remove"
             | "/connections"
             | "/logs"
             | "/history/logs"
@@ -661,8 +812,14 @@ fn win_error_response(error: Error) -> Response {
 /// 生成 PAC 脚本：把配置分流规则编译成 `FindProxyForURL`，代理地址取 `listen`。
 fn pac_response(state: &AppState, query: &str) -> Response {
     // `?mode=geo` 生成 GEO 脚本（中国直连/其余代理）；缺省按配置规则编译。
-    // 两种脚本都注入用户例外（bypass）条目：命中的目标始终直连。
     let mode = query_param(query, "mode").unwrap_or_default();
+    Response::pac(pac_script(state, &mode))
+}
+
+/// 生成 PAC 脚本内容。
+///
+/// 两种脚本都注入用户例外（bypass）条目：命中的目标始终直连。
+fn pac_script(state: &AppState, mode: &str) -> String {
     let config = &state.runtime().config;
     // 系统里手加的例外（Internet 选项 → 例外）在 PAC 模式下会被 WinINET 忽略，
     // 这里翻译成内部条目一并注入脚本，否则用户在系统里配的例外形同虚设。
@@ -672,12 +829,37 @@ fn pac_response(state: &AppState, query: &str) -> Response {
             bypass.push(entry);
         }
     }
-    let script = if mode == "geo" {
+    if mode == "geo" {
         crate::geo::generate_geo(&config.listen, &bypass)
     } else {
         crate::pac::generate(&config.rules, &bypass, config.default_action, &config.listen)
-    };
-    Response::pac(script)
+    }
+}
+
+/// 脚本内容版本号（FNV-1a 64 位）。
+///
+/// 写进 PAC URL 的 `v=` 参数：脚本内容变了版本就变，客户端会重新拉取 PAC；
+/// 内容没变版本不变，不会白白触发一次重拉。
+fn script_version(script: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in script.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// 构造 PAC 地址（带内容版本号，避免客户端用缓存的旧脚本）。
+fn pac_url(state: &AppState, mode: &str) -> String {
+    let api = &state.runtime().config.api;
+    let version = script_version(&pac_script(state, mode));
+    if mode == "geo" {
+        format!("http://{api}/pac?mode=geo&v={version}")
+    } else {
+        format!("http://{api}/pac?v={version}")
+    }
 }
 
 fn system_proxy_response(wants_text: bool) -> Response {
@@ -712,14 +894,8 @@ fn system_proxy_enable_response(state: &AppState, request: &Request, wants_text:
     // `?mode=pac` 走 PAC 模式（AutoConfigURL 指向 /pac），缺省仍是全局模式。
     let mode = query_param(&request.query, "mode").unwrap_or_else(|| "global".to_string());
     let result = match mode.as_str() {
-        "pac" => {
-            let api = state.runtime().config.api.clone();
-            crate::win::enable_pac_system_proxy(&format!("http://{api}/pac"))
-        }
-        "geo" => {
-            let api = state.runtime().config.api.clone();
-            crate::win::enable_pac_system_proxy(&format!("http://{api}/pac?mode=geo"))
-        }
+        "pac" => crate::win::enable_pac_system_proxy(&pac_url(state, "pac")),
+        "geo" => crate::win::enable_pac_system_proxy(&pac_url(state, "geo")),
         "global" => {
             let config = &state.runtime().config;
             let server = config.listen.clone();
@@ -1308,10 +1484,31 @@ fn proxy_bypass_set_response(state: &Arc<AppState>, request: &Request, wants_tex
     // 当前系统代理模式仍在开启时重新应用，例外立即生效。
     if let Ok(proxy) = crate::win::system_proxy_state() {
         let config = &state.runtime().config;
+        // 只有系统代理确实指向**本实例**时才重写：
+        // 指向别的 daemon 时强行改写会把对方的 PAC 顶掉，
+        // 对方进程一停浏览器就再也取不到 PAC 脚本（全网打不开）。
+        let owns_pac = proxy
+            .pac_url
+            .as_deref()
+            .map(|url| url.contains(config.api.as_str()))
+            .unwrap_or(false);
+        let owns_global = proxy
+            .server
+            .as_deref()
+            .map(|server| server.eq_ignore_ascii_case(config.listen.as_str()))
+            .unwrap_or(false);
         let result = match proxy.mode.as_str() {
-            "pac" => crate::win::enable_pac_system_proxy(&format!("http://{}/pac", config.api)),
-            "geo" => crate::win::enable_pac_system_proxy(&format!("http://{}/pac?mode=geo", config.api)),
-            "global" => crate::win::enable_system_proxy(&config.listen, &config.bypass.join(";")),
+            "pac" if owns_pac => crate::win::enable_pac_system_proxy(&pac_url(state, "pac")),
+            "geo" if owns_pac => crate::win::enable_pac_system_proxy(&pac_url(state, "geo")),
+            "global" if owns_global => {
+                crate::win::enable_system_proxy(&config.listen, &config.bypass.join(";"))
+            }
+            "pac" | "geo" | "global" => {
+                br_core::warn!(
+                    "system proxy is managed by another BOOMRouter instance; skip re-applying bypass there"
+                );
+                Ok(proxy)
+            }
             _ => Ok(proxy),
         };
         if let Err(error) = result {
@@ -1509,6 +1706,125 @@ fn stats_response(state: &AppState, wants_text: bool) -> Response {
         snapshot.conns_active
     );
     Response::json(200, "OK", body)
+}
+
+/// 手动添加一个节点（`POST /nodes/add?uri=<URI>`）。
+fn node_add_response(state: &Arc<AppState>, request: &Request, wants_text: bool) -> Response {
+    let uri = match query_param(&request.query, "uri") {
+        Some(uri) if !uri.trim().is_empty() => uri.trim().to_string(),
+        _ => return Response::error(400, "Bad Request", "missing 'uri' query parameter"),
+    };
+    let mut added_name: Option<String> = None;
+    let mut failure: Option<Error> = None;
+    let result = state.update_config(|config| {
+        match config.add_manual_node(&uri) {
+            Ok(node) => added_name = Some(node.name),
+            Err(error) => failure = Some(error),
+        }
+    });
+    if let Some(error) = failure {
+        return Response::error(400, "Bad Request", &error.to_string());
+    }
+    match result {
+        Ok(()) => {
+            let name = added_name.unwrap_or_default();
+            br_core::info!("node added manually via api: {name}");
+            if wants_text {
+                Response::text(200, "OK", format!("ok name={name}\n"))
+            } else {
+                Response::json(
+                    200,
+                    "OK",
+                    format!("{{\"ok\":true,\"name\":{}}}", json::string(&name)),
+                )
+            }
+        }
+        Err(error @ Error::Config(_)) => Response::error(400, "Bad Request", &error.to_string()),
+        Err(error) => Response::error(500, "Internal Server Error", &error.to_string()),
+    }
+}
+
+/// 批量导入节点（`POST /nodes/import`，body 为文本）。
+///
+/// 支持明文链接列表（每行一条）、整段 base64 编码的列表、以及 Clash YAML。
+/// 导入的节点按「手动节点」落地，订阅刷新不会冲掉。
+fn node_import_response(state: &Arc<AppState>, request: &Request, wants_text: bool) -> Response {
+    if request.body.is_empty() {
+        return Response::error(400, "Bad Request", "empty request body");
+    }
+    let mut added = 0usize;
+    let mut skipped: Vec<br_core::config::SkippedProxy> = Vec::new();
+    let mut failure: Option<Error> = None;
+    let result = state.update_config(|config| {
+        match config.import_manual_nodes(&request.body) {
+            Ok((count, skip)) => {
+                added = count;
+                skipped = skip;
+            }
+            Err(error) => failure = Some(error),
+        }
+    });
+    if let Some(error) = failure {
+        return Response::error(400, "Bad Request", &error.to_string());
+    }
+    match result {
+        Ok(()) => {
+            br_core::info!("nodes imported via api: {added} added, {} skipped", skipped.len());
+            for item in &skipped {
+                br_core::warn!(
+                    "import skipped {} ({}): {}",
+                    if item.name.is_empty() { "<unnamed>" } else { item.name.as_str() },
+                    item.proxy_type,
+                    item.reason
+                );
+            }
+            if wants_text {
+                Response::text(
+                    200,
+                    "OK",
+                    format!("ok added={added} skipped={}\n", skipped.len()),
+                )
+            } else {
+                Response::json(
+                    200,
+                    "OK",
+                    format!("{{\"ok\":true,\"added\":{added},\"skipped\":{}}}", skipped.len()),
+                )
+            }
+        }
+        Err(error @ Error::Config(_)) => Response::error(400, "Bad Request", &error.to_string()),
+        Err(error) => Response::error(500, "Internal Server Error", &error.to_string()),
+    }
+}
+
+/// 删除节点（`POST /nodes/remove?name=<名字>`）。
+fn node_remove_response(state: &Arc<AppState>, request: &Request, wants_text: bool) -> Response {
+    let name = match query_param(&request.query, "name") {
+        Some(name) if !name.trim().is_empty() => name.trim().to_string(),
+        _ => return Response::error(400, "Bad Request", "missing 'name' query parameter"),
+    };
+    let mut removed = false;
+    let result = state.update_config(|config| {
+        removed = config.remove_node(&name).unwrap_or(false);
+    });
+    match result {
+        Ok(()) => {
+            if removed {
+                br_core::info!("node removed via api: {name}");
+            }
+            if wants_text {
+                Response::text(200, "OK", format!("ok removed={removed}\n"))
+            } else {
+                Response::json(
+                    200,
+                    "OK",
+                    format!("{{\"ok\":true,\"removed\":{removed}}}"),
+                )
+            }
+        }
+        Err(error @ Error::Config(_)) => Response::error(400, "Bad Request", &error.to_string()),
+        Err(error) => Response::error(500, "Internal Server Error", &error.to_string()),
+    }
 }
 
 fn nodes_response(state: &AppState, wants_text: bool) -> Response {
@@ -2643,6 +2959,42 @@ mod tests {
         assert!(query_param("a=1", "b").is_none());
         assert!(query_param("name=%zz", "name").is_none());
     }
+
+    #[test]
+    fn pac_version_tracks_script_content() {
+        // 例外改了 → 脚本变了 → 版本号变了 → PAC URL 变了 → 客户端重新拉脚本。
+        let dir = std::env::temp_dir().join(format!("br-pac-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("BOOMRouter.conf");
+        std::fs::write(
+            &config_path,
+            "listen 127.0.0.1:20808\napi 127.0.0.1:20909\ndefault proxy\n",
+        )
+        .unwrap();
+        let state = crate::state::AppState::new(config_path.clone()).unwrap();
+
+        let first_script = pac_script(&state, "pac");
+        let first_version = script_version(&first_script);
+        // 同一份配置 → 版本稳定（不会白白让客户端重拉 PAC）。
+        assert_eq!(first_version, script_version(&pac_script(&state, "pac")));
+
+        state
+            .update_config(|config| {
+                config.bypass = vec!["example.com".to_string()];
+            })
+            .unwrap();
+        let second_script = pac_script(&state, "pac");
+        assert_ne!(first_version, script_version(&second_script));
+        // 例外条目确实进了脚本。
+        assert!(second_script.contains("example.com"));
+
+        // GEO 脚本同样带版本号，且与规则脚本互不相同。
+        let geo_script = pac_script(&state, "geo");
+        assert_ne!(script_version(&geo_script), script_version(&second_script));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 
     #[test]
     fn constant_time_eq_compares_full_content() {

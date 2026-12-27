@@ -99,6 +99,10 @@ pub struct DesktopApp {
     bypass_dirty: bool,
     /// 例外页新增输入框。
     bypass_input: String,
+    /// 节点页「添加节点」：单条链接输入。
+    node_uri_input: String,
+    /// 节点页「添加节点」：批量粘贴内容（链接列表 / base64 / Clash YAML）。
+    node_import_input: String,
     /// TUN 绕过网段输入框（逗号分隔的 CIDR）。
     tun_bypass_input: String,
     /// TUN 绕过网段草稿是否有未保存修改。
@@ -186,6 +190,8 @@ impl DesktopApp {
             bypass_draft: Vec::new(),
             bypass_dirty: false,
             bypass_input: String::new(),
+            node_uri_input: String::new(),
+            node_import_input: String::new(),
             tun_bypass_input: String::new(),
             tun_bypass_dirty: false,
             settings: SettingsState::default(),
@@ -1703,7 +1709,8 @@ impl DesktopApp {
         ui.weak(
             RichText::new(
                 "命中的目标始终直连、不经过代理（三种代理模式都生效）。\
-                 域名如 example.com（含子域名），网段如 ip:192.168.0.0/16。",
+                 域名如 example.com（含子域名），IP 如 45.197.12.253（单机），\
+                 网段如 ip:192.168.0.0/16。",
             )
             .color(palette.text_weak),
         );
@@ -1716,7 +1723,7 @@ impl DesktopApp {
             let response = ui.add(
                 TextEdit::singleline(&mut self.bypass_input)
                     .desired_width(280.0)
-                    .hint_text("example.com 或 ip:10.0.0.0/8"),
+                    .hint_text("example.com / 45.197.12.253 / ip:10.0.0.0/8"),
             );
             let add_clicked = ui.button("添加").clicked();
             if (response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
@@ -1873,6 +1880,71 @@ impl DesktopApp {
         });
     }
 
+    /// 节点页的「添加节点」区块：单条粘贴 / 批量粘贴 / 从文件导入。
+    ///
+    /// 手动添加的节点在配置文件里记为 `manual_node`，**订阅刷新不会把它们冲掉**。
+    fn add_node_section(&mut self, ui: &mut egui::Ui, palette: &theme::Palette) {
+        ui.heading("添加节点");
+        ui.weak(
+            RichText::new(
+                "除在线订阅外，也可以手动添加、粘贴或从本地文件导入。                 支持 vless / vmess / trojan / ss / hysteria2 / tuic / anytls 等链接，                 也支持整段 base64 订阅内容与 Clash YAML。手动添加的节点不会被订阅刷新覆盖。",
+            )
+            .color(palette.text_weak),
+        );
+        ui.add_space(4.0);
+
+        // 单条链接。
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("链接").color(palette.text_weak));
+            ui.add(
+                TextEdit::singleline(&mut self.node_uri_input)
+                    .desired_width(420.0)
+                    .hint_text("vless://… / trojan://… / ss://…"),
+            );
+            let add = egui::Button::new(RichText::new("添加").strong().color(palette.text));
+            if ui.add(add).clicked() {
+                let uri = self.node_uri_input.trim().to_string();
+                if !uri.is_empty() {
+                    let _ = self.command_tx.send(UiCommand::AddNode(uri));
+                    self.node_uri_input.clear();
+                }
+            }
+        });
+        ui.add_space(4.0);
+
+        // 批量粘贴 / 从文件导入。
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("批量").color(palette.text_weak));
+            ui.add(
+                TextEdit::multiline(&mut self.node_import_input)
+                    .desired_width(420.0)
+                    .desired_rows(4)
+                    .hint_text("每行一条链接；也可直接粘贴 base64 订阅内容或 Clash YAML"),
+            );
+            ui.vertical(|ui| {
+                if ui.button("导入粘贴内容").clicked() {
+                    let body = self.node_import_input.trim().to_string();
+                    if !body.is_empty() {
+                        let _ = self.command_tx.send(UiCommand::ImportNodes(body));
+                        self.node_import_input.clear();
+                    }
+                }
+                if ui.button("从文件导入…").clicked() {
+                    if let Some(path) = crate::file_picker::pick_open_file("选择节点文件") {
+                        match std::fs::read_to_string(&path) {
+                            Ok(body) => {
+                                let _ = self.command_tx.send(UiCommand::ImportNodes(body));
+                            }
+                            Err(error) => {
+                                self.notice = Some((format!("读取文件失败: {error}"), Instant::now()));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
     /// 节点列表（卡片行）。
     fn node_table(&mut self, ui: &mut egui::Ui) {
         let palette = theme::palette(self.theme_mode);
@@ -1968,6 +2040,13 @@ impl DesktopApp {
                 ui.weak(RichText::new(&node.transport).small().color(palette.text_weak));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let remove = egui::Button::new(
+                    RichText::new("删除").small().color(palette.bad),
+                )
+                .fill(theme::soft_bg(palette, palette.bad));
+                if ui.add(remove).on_hover_text("删除该节点（手动节点会彻底移除）").clicked() {
+                    let _ = self.command_tx.send(UiCommand::RemoveNode(node.name.clone()));
+                }
                 self.row_latency(ui, node);
                 self.row_gemini(ui, &node.name);
                 if node.fail_streak > 0 {
@@ -2133,6 +2212,8 @@ impl eframe::App for DesktopApp {
                         .show(ui, |ui| {
                             self.nodes_topbar(ui);
                             ui.add_space(4.0);
+                            self.add_node_section(ui, palette);
+                            ui.add_space(8.0);
                             let subscriptions = self.subscriptions.clone();
                             self.config_view.subscriptions_block(
                                 ui,

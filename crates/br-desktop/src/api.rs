@@ -589,6 +589,45 @@ impl DaemonClient {
             .map_err(|_| format!("{method} {path} body is not valid UTF-8"))
     }
 
+    /// 发送一次**带正文**的请求并返回响应体文本；非 200 视为错误。
+    async fn call_with_body(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let mut headers: Vec<(&str, &str)> = Vec::new();
+        if let Some(token) = self.token.as_deref() {
+            if !token.is_empty() {
+                headers.push(("x-api-token", token));
+            }
+        }
+        headers.push(("content-type", "text/plain; charset=utf-8"));
+        let response = http_client::request(
+            &self.url(path),
+            RequestOptions {
+                method,
+                headers: &headers,
+                body: body.as_bytes(),
+                max_body: 8 * 1024 * 1024,
+            },
+            timeout,
+        )
+        .await
+        .map_err(|error| format!("{method} {path} failed: {error}"))?;
+        if response.status != 200 {
+            let message = String::from_utf8_lossy(&response.body);
+            return Err(format!(
+                "{method} {path} returned HTTP {} {}",
+                response.status,
+                message.trim()
+            ));
+        }
+        String::from_utf8(response.body)
+            .map_err(|_| format!("{method} {path} body is not valid UTF-8"))
+    }
+
     /// 解析 JSON 快照的公共路径。
     async fn call_json(
         &self,
@@ -730,6 +769,45 @@ impl DaemonClient {
             "/subscription/update"
         };
         self.call("POST", path, PROBE_TIMEOUT).await.map(|_| ())
+    }
+
+    /// 手动添加一个节点（`POST /nodes/add?uri=`）；返回落地后的节点名。
+    pub async fn add_node(&self, uri: &str) -> Result<String, String> {
+        let path = format!("/nodes/add?uri={}", percent_encode(uri));
+        let value = self.call("POST", &path, REQUEST_TIMEOUT).await?;
+        let name = crate::json::Json::parse(&value)
+            .ok()
+            .and_then(|json| json.get("name").and_then(|item| item.as_str().map(String::from)))
+            .unwrap_or_default();
+        Ok(name)
+    }
+
+    /// 批量导入节点（`POST /nodes/import`，正文为链接列表 / base64 / Clash YAML）。
+    ///
+    /// 返回（导入条数, 被跳过条数）。
+    pub async fn import_nodes(&self, body: &str) -> Result<(usize, usize), String> {
+        let value = self
+            .call_with_body("POST", "/nodes/import", body, PROBE_TIMEOUT)
+            .await?;
+        let json = crate::json::Json::parse(&value)
+            .map_err(|error| format!("daemon returned invalid JSON: {error}"))?;
+        let added = json
+            .get("added")
+            .and_then(|item| item.as_f64())
+            .map(|value| value.max(0.0) as usize)
+            .unwrap_or(0);
+        let skipped = json
+            .get("skipped")
+            .and_then(|item| item.as_f64())
+            .map(|value| value.max(0.0) as usize)
+            .unwrap_or(0);
+        Ok((added, skipped))
+    }
+
+    /// 删除节点（`POST /nodes/remove?name=`）。
+    pub async fn remove_node(&self, name: &str) -> Result<(), String> {
+        let path = format!("/nodes/remove?name={}", percent_encode(name));
+        self.call("POST", &path, REQUEST_TIMEOUT).await.map(|_| ())
     }
 
     /// 切换选路策略（`POST /strategy?value=auto|manual`）。

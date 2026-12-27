@@ -62,6 +62,12 @@ pub enum UiCommand {
     UpdateSubscriptions { use_proxy: bool },
     /// 更新单个订阅来源。
     UpdateSingleSubscription { url: String, use_proxy: bool },
+    /// 手动添加一个节点（链接）。
+    AddNode(String),
+    /// 批量导入节点（链接列表 / base64 / Clash YAML 文本）。
+    ImportNodes(String),
+    /// 删除节点。
+    RemoveNode(String),
     /// 程序代理启动器：按预设启动。
     LauncherStartPreset(String),
     /// 程序代理启动器：直接启动（程序 + 参数）。
@@ -538,6 +544,65 @@ async fn handle_command(
                     event_tx,
                     ctx,
                     UiEvent::Notice(format!("保存例外规则失败: {error}")),
+                );
+            }
+        },
+        UiCommand::AddNode(uri) => match client.add_node(&uri).await {
+            Ok(name) => {
+                let text = if name.is_empty() {
+                    "节点已添加".to_string()
+                } else {
+                    format!("节点已添加：{name}")
+                };
+                push_event(event_tx, ctx, UiEvent::Notice(text));
+                // 立刻刷新节点列表。
+                if let Ok(nodes) = client.nodes().await {
+                    push_event(event_tx, ctx, UiEvent::Nodes(nodes));
+                }
+            }
+            Err(error) => {
+                eprintln!("[backend] add node FAILED: {error}");
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("添加节点失败: {error}")),
+                );
+            }
+        },
+        UiCommand::ImportNodes(body) => match client.import_nodes(&body).await {
+            Ok((added, skipped)) => {
+                let text = if skipped > 0 {
+                    format!("已导入 {added} 个节点（{skipped} 条被跳过）")
+                } else {
+                    format!("已导入 {added} 个节点")
+                };
+                push_event(event_tx, ctx, UiEvent::Notice(text));
+                if let Ok(nodes) = client.nodes().await {
+                    push_event(event_tx, ctx, UiEvent::Nodes(nodes));
+                }
+            }
+            Err(error) => {
+                eprintln!("[backend] import nodes FAILED: {error}");
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("导入节点失败: {error}")),
+                );
+            }
+        },
+        UiCommand::RemoveNode(name) => match client.remove_node(&name).await {
+            Ok(()) => {
+                push_event(event_tx, ctx, UiEvent::Notice("节点已删除".to_string()));
+                if let Ok(nodes) = client.nodes().await {
+                    push_event(event_tx, ctx, UiEvent::Nodes(nodes));
+                }
+            }
+            Err(error) => {
+                eprintln!("[backend] remove node FAILED: {error}");
+                push_event(
+                    event_tx,
+                    ctx,
+                    UiEvent::Notice(format!("删除节点失败: {error}")),
                 );
             }
         },
