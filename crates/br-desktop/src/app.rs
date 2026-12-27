@@ -99,6 +99,10 @@ pub struct DesktopApp {
     bypass_dirty: bool,
     /// 例外页新增输入框。
     bypass_input: String,
+    /// TUN 绕过网段输入框（逗号分隔的 CIDR）。
+    tun_bypass_input: String,
+    /// TUN 绕过网段草稿是否有未保存修改。
+    tun_bypass_dirty: bool,
     /// 设置页状态（基础设置 / 应用规则 / 多配置）。
     settings: SettingsState,
     /// 配置页状态（订阅来源 / 协议明细）。
@@ -182,6 +186,8 @@ impl DesktopApp {
             bypass_draft: Vec::new(),
             bypass_dirty: false,
             bypass_input: String::new(),
+            tun_bypass_input: String::new(),
+            tun_bypass_dirty: false,
             settings: SettingsState::default(),
             config_view: ConfigViewState::default(),
             subscriptions: Vec::new(),
@@ -284,7 +290,13 @@ impl DesktopApp {
                     }
                     self.bypass = Some(bypass);
                 }
-                UiEvent::Config(config) => self.settings.sync_from(&config),
+                UiEvent::Config(config) => {
+                    // 用户正在编辑时不要覆盖草稿。
+                    if !self.tun_bypass_dirty {
+                        self.tun_bypass_input = config.tun_bypass.join(", ");
+                    }
+                    self.settings.sync_from(&config);
+                }
                 UiEvent::Profiles(profiles) => {
                     if let Some(config) = self.settings.config.as_mut() {
                         config.profiles = profiles.profiles.clone();
@@ -1770,6 +1782,54 @@ impl DesktopApp {
                     .map(|snapshot| snapshot.items.clone())
                     .unwrap_or_default();
                 self.bypass_dirty = false;
+            }
+        });
+
+        // ── TUN 绕过网段 ─────────────────────────────────────────────
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.heading("TUN 绕过网段");
+        ui.weak(
+            RichText::new(
+                "仅在启用 TUN 透明代理时生效：命中的网段用路由直连物理网卡，流量根本不进 TUN 设备。\
+                 多个网段用英文逗号分隔，例如 192.168.10.0/24, 10.0.0.0/8。",
+            )
+            .color(palette.text_weak),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                TextEdit::singleline(&mut self.tun_bypass_input)
+                    .desired_width(360.0)
+                    .hint_text("192.168.10.0/24, 10.0.0.0/8"),
+            );
+            if response.changed() {
+                self.tun_bypass_dirty = true;
+            }
+            let save = egui::Button::new(
+                RichText::new("保存绕过网段")
+                    .strong()
+                    .color(if self.tun_bypass_dirty {
+                        palette.accent
+                    } else {
+                        palette.text_weak
+                    }),
+            )
+            .fill(palette.widget_bg)
+            .rounding(egui::Rounding::same(6.0))
+            .sense(if self.tun_bypass_dirty {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            });
+            if ui.add(save).clicked() && self.tun_bypass_dirty {
+                self.tun_bypass_dirty = false;
+                let value = self.tun_bypass_input.trim().to_string();
+                let _ = self.command_tx.send(UiCommand::SetConfigField(
+                    "tun_bypass".to_string(),
+                    value,
+                ));
             }
         });
     }

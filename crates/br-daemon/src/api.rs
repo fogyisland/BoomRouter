@@ -664,10 +664,18 @@ fn pac_response(state: &AppState, query: &str) -> Response {
     // 两种脚本都注入用户例外（bypass）条目：命中的目标始终直连。
     let mode = query_param(query, "mode").unwrap_or_default();
     let config = &state.runtime().config;
+    // 系统里手加的例外（Internet 选项 → 例外）在 PAC 模式下会被 WinINET 忽略，
+    // 这里翻译成内部条目一并注入脚本，否则用户在系统里配的例外形同虚设。
+    let mut bypass = config.bypass.clone();
+    for entry in crate::win::system_bypass_entries() {
+        if !bypass.contains(&entry) {
+            bypass.push(entry);
+        }
+    }
     let script = if mode == "geo" {
-        crate::geo::generate_geo(&config.listen, &config.bypass)
+        crate::geo::generate_geo(&config.listen, &bypass)
     } else {
-        crate::pac::generate(&config.rules, &config.bypass, config.default_action, &config.listen)
+        crate::pac::generate(&config.rules, &bypass, config.default_action, &config.listen)
     };
     Response::pac(script)
 }
@@ -811,6 +819,7 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
             "selected: {}\n",
             view.selected.as_deref().unwrap_or("(none)")
         ));
+        text.push_str(&format!("tun_bypass: {}\n", view.tun_bypass.join(",")));
         text.push_str(&format!("config_path: {}\n", view.config_path));
         text.push_str(&format!("current_profile: {}\n", view.current_profile));
         return Response::text(200, "OK", text);
@@ -828,6 +837,11 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         })
         .collect();
     let bypass: Vec<String> = view.bypass.iter().map(|item| json::string(item)).collect();
+    let tun_bypass: Vec<String> = view
+        .tun_bypass
+        .iter()
+        .map(|item| json::string(item))
+        .collect();
     let dns_servers: Vec<String> = view
         .dns_servers
         .iter()
@@ -841,7 +855,7 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
     let body = format!(
         "{{\"listen\":{},\"api\":{},\"tun\":{},\"ipv6\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\
 \"strategy\":{},\"subscription\":{},\"selected\":{},\"rules\":[{}],\"process_rules\":[{}],\
-\"bypass\":[{}],\"dns_servers\":[{}],\"config_path\":{},\"current_profile\":{},\"profiles\":[{}]}}",
+\"bypass\":[{}],\"tun_bypass\":[{}],\"dns_servers\":[{}],\"config_path\":{},\"current_profile\":{},\"profiles\":[{}]}}",
         json::string(&view.listen),
         json::string(&view.api),
         view.tun,
@@ -855,6 +869,7 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         rules.join(","),
         process_rules.join(","),
         bypass.join(","),
+        tun_bypass.join(","),
         dns_servers.join(","),
         json::string(&view.config_path),
         json::string(&view.current_profile),

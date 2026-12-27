@@ -45,6 +45,41 @@ impl Default for NetworkConfig {
     }
 }
 
+/// 绕过 TUN 的路由条目（目标地址 + 前缀长度）。
+///
+/// `/32`（IPv4）或 `/128`（IPv6）表示单台主机；更短的前缀表示整段网段
+/// （例如 `192.168.10.0/24` 的流量根本不进 TUN 设备）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BypassTarget {
+    /// 目标地址（网段时为网络地址）。
+    pub address: IpAddr,
+    /// 前缀长度。
+    pub prefix_len: u8,
+}
+
+impl BypassTarget {
+    /// 单台主机（IPv4 `/32` / IPv6 `/128`）。
+    pub fn host(address: IpAddr) -> Self {
+        let prefix_len = match address {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        Self {
+            address,
+            prefix_len,
+        }
+    }
+
+    /// 解析 CIDR 文本（如 `192.168.10.0/24`）；不含前缀时按主机处理。
+    pub fn parse(text: &str) -> Result<Self> {
+        let (address, prefix_len) = br_core::config::parse_tun_bypass(text)?;
+        Ok(Self {
+            address,
+            prefix_len,
+        })
+    }
+}
+
 #[cfg(windows)]
 mod platform;
 
@@ -70,13 +105,17 @@ impl Guard {
         0
     }
 
-    pub fn update_bypass(&mut self, _addresses: &[IpAddr]) -> Result<()> {
+    pub fn update_bypass(&mut self, _targets: &[BypassTarget]) -> Result<()> {
         Ok(())
     }
 }
 
 /// 应用网络配置，返回的回滚句柄在释放时撤销全部改动。
-pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result<Guard> {
+pub fn apply(
+    adapter: &str,
+    config: &NetworkConfig,
+    bypass: &[BypassTarget],
+) -> Result<Guard> {
     #[cfg(windows)]
     {
         platform::apply(adapter, config, bypass)
@@ -114,7 +153,7 @@ mod linux {
 
     use super::netlink::Netlink;
     use super::netlink_msg::RouteEntry;
-    use super::{NetworkConfig, IPV6_ADDRESS, IPV6_PREFIX};
+    use super::{BypassTarget, NetworkConfig, IPV6_ADDRESS, IPV6_PREFIX};
 
     /// 独立策略路由表，避免改动 main 表。
     const ROUTE_TABLE: u32 = 2022;
@@ -128,10 +167,6 @@ mod linux {
     const RULE_PREF: u32 = 2022;
     /// 内核主路由表。
     const MAIN_TABLE: u32 = 254;
-    /// IPv4 主机路由的前缀长度。
-    const HOST_PREFIX: u8 = 32;
-    /// IPv6 主机路由的前缀长度。
-    const HOST_PREFIX_V6: u8 = 128;
     /// 路由类型：单播。
     const ROUTE_TYPE_UNICAST: u8 = 1;
     /// 规则地址族。
@@ -182,8 +217,8 @@ mod linux {
         prefix: u8,
         upstream_index: u32,
         gateway: Option<Ipv4Addr>,
-        /// 已安装的绕过路由（v4 `/32` + v6 `/128`）。
-        bypass: Vec<IpAddr>,
+        /// 已安装的绕过路由（代理服务器主机路由 + 自定义网段）。
+        bypass: Vec<BypassTarget>,
         rules_installed: bool,
         /// IPv6 双栈配置（地址与前缀）；上游无 IPv6 时为 None。
         ipv6: Option<(Ipv6Addr, u8)>,
@@ -234,7 +269,11 @@ mod linux {
         })
     }
 
-    pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result<Guard> {
+    pub fn apply(
+        adapter: &str,
+        config: &NetworkConfig,
+        bypass: &[BypassTarget],
+    ) -> Result<Guard> {
         let adapter_index = Netlink::interface_index(adapter)?;
         let mut netlink = Netlink::open()?;
         let routes = netlink.dump_routes()?;
@@ -362,15 +401,15 @@ mod linux {
         }
 
         /// 删除一条绕过路由（按地址族选择前缀与网关）。
-        fn delete_bypass_route(&mut self, address: IpAddr) {
-            match address {
+        fn delete_bypass_route(&mut self, target: BypassTarget) {
+            match target.address {
                 IpAddr::V4(address) => best_effort(
                     self.netlink.delete_route(
                         self.upstream_index,
                         ROUTE_TABLE,
                         FAMILY_V4,
                         Some(IpAddr::V4(address)),
-                        HOST_PREFIX,
+                        target.prefix_len,
                         self.gateway.map(IpAddr::V4),
                     ),
                     "delete bypass route",
@@ -381,7 +420,7 @@ mod linux {
                         ROUTE_TABLE,
                         FAMILY_V6,
                         Some(IpAddr::V6(address)),
-                        HOST_PREFIX_V6,
+                        target.prefix_len,
                         self.ipv6_gateway.map(IpAddr::V6),
                     ),
                     "delete bypass v6 route",
@@ -390,14 +429,14 @@ mod linux {
         }
 
         /// 添加一条绕过路由（按地址族选择前缀与网关）。
-        fn add_bypass_route(&mut self, address: IpAddr) -> Result<()> {
-            match address {
+        fn add_bypass_route(&mut self, target: BypassTarget) -> Result<()> {
+            match target.address {
                 IpAddr::V4(address) => self.netlink.replace_route(
                     self.upstream_index,
                     ROUTE_TABLE,
                     FAMILY_V4,
                     Some(IpAddr::V4(address)),
-                    HOST_PREFIX,
+                    target.prefix_len,
                     self.gateway.map(IpAddr::V4),
                 ),
                 IpAddr::V6(address) => self.netlink.replace_route(
@@ -405,24 +444,24 @@ mod linux {
                     ROUTE_TABLE,
                     FAMILY_V6,
                     Some(IpAddr::V6(address)),
-                    HOST_PREFIX_V6,
+                    target.prefix_len,
                     self.ipv6_gateway.map(IpAddr::V6),
                 ),
             }
         }
 
-        pub fn update_bypass(&mut self, addresses: &[IpAddr]) -> Result<()> {
+        pub fn update_bypass(&mut self, targets: &[BypassTarget]) -> Result<()> {
             // IPv6 绕过路由只有在上游确有 IPv6 默认路由时才有意义。
-            let wanted: Vec<IpAddr> = addresses
+            let wanted: Vec<BypassTarget> = targets
                 .iter()
-                .filter(|address| match address {
+                .filter(|target| match target.address {
                     IpAddr::V6(_) => self.ipv6.is_some() && self.ipv6_gateway.is_some(),
                     IpAddr::V4(_) => true,
                 })
                 .copied()
                 .collect();
             // 先收集失效路由再逐条删除：Rust 借用规则禁止在遍历 self.bypass 时调用 &mut self 方法。
-            let stale_routes: Vec<IpAddr> = self
+            let stale_routes: Vec<BypassTarget> = self
                 .bypass
                 .iter()
                 .filter(|stale| !wanted.contains(stale))
@@ -524,5 +563,45 @@ mod linux {
             }
             set_direct_egress_device(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bypass_target_parses_cidr_and_host() {
+        let network = BypassTarget::parse("192.168.10.0/24").unwrap();
+        assert_eq!(network.address, "192.168.10.0".parse::<IpAddr>().unwrap());
+        assert_eq!(network.prefix_len, 24);
+
+        let host = BypassTarget::parse("10.0.0.5").unwrap();
+        assert_eq!(host.address, "10.0.0.5".parse::<IpAddr>().unwrap());
+        assert_eq!(host.prefix_len, 32);
+
+        let v6 = BypassTarget::parse("fd00::/64").unwrap();
+        assert_eq!(v6.address, "fd00::".parse::<IpAddr>().unwrap());
+        assert_eq!(v6.prefix_len, 64);
+    }
+
+    #[test]
+    fn bypass_target_rejects_invalid_entries() {
+        assert!(BypassTarget::parse("").is_err());
+        assert!(BypassTarget::parse("nope").is_err());
+        assert!(BypassTarget::parse("10.0.0.0/40").is_err());
+        assert!(BypassTarget::parse("fd00::/129").is_err());
+    }
+
+    #[test]
+    fn bypass_target_host_defaults_match_address_family() {
+        assert_eq!(
+            BypassTarget::host("10.0.0.5".parse::<IpAddr>().unwrap()).prefix_len,
+            32
+        );
+        assert_eq!(
+            BypassTarget::host("fd00::1".parse::<IpAddr>().unwrap()).prefix_len,
+            128
+        );
     }
 }

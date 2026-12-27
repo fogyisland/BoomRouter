@@ -101,6 +101,8 @@ pub struct AppState {
     next_connection_id: AtomicU64,
     shutdown_requested: AtomicBool,
     shutdown_notify: tokio::sync::Notify,
+    /// 配置变更通知（TUN 绕过路由等需要立即重建的派生状态用它触发刷新）。
+    config_notify: tokio::sync::Notify,
     /// 云端节点池 supervisor（注册/心跳状态机）。
     pub pool: Arc<tokio::sync::Mutex<PoolSupervisor>>,
     /// 节点池状态快照（供控制接口展示）。
@@ -146,6 +148,7 @@ impl AppState {
             next_connection_id: AtomicU64::new(0),
             shutdown_requested: AtomicBool::new(false),
             shutdown_notify: tokio::sync::Notify::new(),
+            config_notify: tokio::sync::Notify::new(),
             pool: Arc::new(tokio::sync::Mutex::new(PoolSupervisor::new())),
             pool_snapshot: Mutex::new(PoolSnapshot::default()),
             current_profile: Mutex::new(current_profile),
@@ -342,7 +345,14 @@ impl AppState {
             router,
             generation,
         });
+        // 通知派生组件（如下 TUN 绕过路由）配置已变更。
+        self.config_notify.notify_one();
         Ok(())
+    }
+
+    /// 等待配置变更（返回后调用方应重建派生状态，如 TUN 绕过路由）。
+    pub async fn wait_config_change(&self) {
+        self.config_notify.notified().await;
     }
 
     /// 记录节点池状态快照。

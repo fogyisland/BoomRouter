@@ -23,6 +23,7 @@ pub const HOT_FIELDS: &[&str] = &[
     "subscription",
     "selected",
     "dns",
+    "tun_bypass",
 ];
 
 /// 需要重启 daemon 才生效的字段名。
@@ -60,6 +61,8 @@ pub struct ConfigView {
     pub rules: Vec<String>,
     pub process_rules: Vec<ProcessRule>,
     pub bypass: Vec<String>,
+    /// TUN 绕过网段（CIDR）：这些目标的流量直接走物理网卡，不进 TUN 设备。
+    pub tun_bypass: Vec<String>,
     pub dns_servers: Vec<String>,
     pub config_path: String,
     pub profiles: Vec<String>,
@@ -92,6 +95,7 @@ pub fn config_view(state: &AppState) -> ConfigView {
         rules: config.rules.iter().map(|rule| rule.to_string()).collect(),
         process_rules: extract_process_rules(&config.rules),
         bypass: config.bypass.clone(),
+        tun_bypass: config.tun_bypass.clone(),
         dns_servers: config.dns_servers.clone(),
         config_path: state.config_path.display().to_string(),
         profiles: list_profiles(state).unwrap_or_default(),
@@ -187,6 +191,10 @@ fn validate_hot_value(state: &AppState, key: &str, value: &str) -> Result<()> {
                 }
             }
         }
+        "tun_bypass" => {
+            // 逗号/空白分隔的 CIDR 列表；空值表示清空。
+            parse_tun_bypass_list(value)?;
+        }
         "dns" => {
             // 逗号分隔的上游列表；空值表示清空（回退内置默认）。
             for server in parse_dns_servers(value)? {
@@ -216,6 +224,22 @@ fn parse_dns_servers(value: &str) -> Result<Vec<String>> {
         }
     }
     Ok(servers)
+}
+
+/// 解析逗号/空白分隔的 TUN 绕过网段列表（CIDR）。
+fn parse_tun_bypass_list(value: &str) -> Result<Vec<String>> {
+    let mut entries: Vec<String> = Vec::new();
+    for item in value.split([',', ' ', ';', '\n']) {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        br_core::config::parse_tun_bypass(item)?;
+        if !entries.iter().any(|existing| existing == item) {
+            entries.push(item.to_string());
+        }
+    }
+    Ok(entries)
 }
 
 /// 把热生效字段写进配置对象。
@@ -248,6 +272,9 @@ fn apply_hot_value(config: &mut Config, key: &str, value: &str) {
         }
         "dns" => {
             config.dns_servers = parse_dns_servers(value).unwrap_or_default();
+        }
+        "tun_bypass" => {
+            config.tun_bypass = parse_tun_bypass_list(value).unwrap_or_default();
         }
         _ => {}
     }

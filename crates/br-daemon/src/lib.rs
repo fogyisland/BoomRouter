@@ -292,8 +292,8 @@ async fn start_tun(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> 
     };
     br_core::info!("tun adapter ready: {}", device.description());
 
-    // 配置适配器：地址、默认路由，以及绕过代理服务器的主机路由。
-    let bypass = tun::upstream_addresses(&state).await;
+    // 配置适配器：地址、默认路由，以及绕过路由（代理服务器主机路由 + tun_bypass 自定义网段）。
+    let bypass = tun::bypass_targets(&state).await;
     let network_config = tun::network::NetworkConfig {
         ipv6,
         ..tun::network::NetworkConfig::default()

@@ -86,6 +86,21 @@ pub fn enable_system_proxy(server: &str, bypass_extra: &str) -> Result<SystemPro
     }
 }
 
+/// 读取系统里已有的代理例外，并翻译成应用内部的例外条目。
+///
+/// PAC / GEO 模式下 WinINET 会忽略 `ProxyOverride`，只有 PAC 脚本说了算；
+/// 把系统例外注入脚本后，用户在「Internet 选项 → 例外」里手加的目标才能真正生效。
+pub fn system_bypass_entries() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        sysproxy::system_bypass_entries()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 /// 关闭系统代理。
 pub fn disable_system_proxy() -> Result<SystemProxyState> {
     #[cfg(windows)]

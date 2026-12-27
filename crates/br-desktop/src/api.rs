@@ -204,6 +204,8 @@ pub struct ConfigSnapshot {
     pub profiles: Vec<String>,
     /// 当前生效配置来自哪个档案（空字符串表示默认配置）。
     pub current_profile: String,
+    /// TUN 绕过网段（CIDR）：这些目标的流量直接走物理网卡，不进 TUN 设备。
+    pub tun_bypass: Vec<String>,
 }
 
 impl ConfigSnapshot {
@@ -222,6 +224,14 @@ impl ConfigSnapshot {
             current_profile: value.str_field("current_profile").unwrap_or("").to_string(),
             ..ConfigSnapshot::default()
         };
+        if let Some(crate::json::Json::Arr(items)) = value.get("tun_bypass") {
+            for item in items {
+                let entry = item.as_str().unwrap_or("").trim().to_string();
+                if !entry.is_empty() {
+                    snapshot.tun_bypass.push(entry);
+                }
+            }
+        }
         if let Some(crate::json::Json::Arr(items)) = value.get("process_rules") {
             for item in items {
                 let process = item.str_field("process").unwrap_or("").to_string();

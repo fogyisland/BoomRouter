@@ -132,7 +132,7 @@ scripts/check-router.sh   在 WSL 中对 Linux 目标做 cargo check
 
 - 当 Rust 工具链路径包含非 ASCII 字符（如中文用户名）时，MinGW `ld` 在链接行长到需要响应文件时会出错。
   脚本会自动在项目根目录创建 `.toolchain` 目录联接，并编译极小的 `scripts/rustc_wrapper.rs`，
-  通过 `RUSTC_WRAPPER` 为每�� `rustc` 调用追加 `--sysroot <ASCII 路径>`。传 `-NoSysroot` 可跳过此逻辑。
+  通过 `RUSTC_WRAPPER` 为每个 `rustc` 调用追加 `--sysroot <ASCII 路径>`。传 `-NoSysroot` 可跳过此逻辑。
 - Windows 上杀毒软件会短暂占用 `target/` 里的中间产物，脚本会自动重试若干次；
   同时关闭增量编译（`CARGO_INCREMENTAL=0`）以减少中间文件。
 - 调试用示例：`.\scripts\build.ps1 run --example tls_probe -- --help`。
@@ -254,6 +254,18 @@ rule process:chrome.exe direct
   - `process:chrome.exe`（按客户端进程分流，仅 Windows；TUN 与系统代理两条路径都支持 TCP / UDP）
   - `geoip:cn`（内置中国 IPv4 地址段直连判定，IPv6 目标不命中）
   - `regexp:` / `geosite:` 及其他 `geoip:` 国家暂不支持，解析时报错
+- `bypass <条目>`：代理例外，命中者**始终直连**（三种代理模式都生效）。
+  - `example.com`（含子域名，忽略大小写）
+  - `domain:example.com` / `.example.com`（等价写法）
+  - `ip:192.168.0.0/16`（IPv4 CIDR）
+  - 桌面端「例外规则」页与 `POST /proxy-bypass/set?items=...` 改的是同一份配置。
+- `tun_bypass <CIDR>`：**仅在启用 TUN 透明代理时生效**的绕过网段。
+  这些目标的流量用主机 / 网段路由直接走物理网卡，**根本不进 TUN 设备**
+  （Windows 走 `CreateIpForwardEntry2`，Linux 走 rtnetlink 策略路由表 2022）。
+  - 写法：`192.168.10.0/24`、`10.0.0.0/8`、`10.0.0.5`（省略前缀按单台主机处理）。
+  - 桌面端「例外规则 → TUN 绕过网段」可一键保存，
+    也可用 `POST /config/set?key=tun_bypass&value=192.168.0.0/16,10.0.0.0/8`。
+  - 配置变更后守护进程会**立即**重建绕过路由（不必重启）。
 
 配置由守护进程按每秒比对 `(mtime, len)` 自动重载；重载失败保留旧配置并记录错误日志。
 
@@ -413,6 +425,20 @@ bash scripts/check-router.sh armv7-unknown-linux-musleabihf
 | **进程 `process:<exe>`** | ✅ Windows + TCP / UDP<br>（`inbound.rs:340` 按本地 socket 反查属主） | ✅ Windows + TCP / UDP<br>（TCP：`process_name_for_outbound_flow`；UDP：`GetExtendedUdpTable` 按本地端点反查）<br>❌ Linux（无等价用户态查询） |
 | 可执行文件完整路径 | ❌ 只匹配进程文件名（`rule process:steam.exe proxy`） | ❌ 同左 |
 | URL 路径（如 `/api/`） | ❌ 无路径匹配维度 | ❌ 同左 |
+
+**两套「例外」的分工与生效边界**：
+
+| 例外 | 作用范围 | 配置位置 | 生效方式 |
+| --- | --- | --- | --- |
+| `bypass` | 命中者**始终直连**（仍进代理内核，但不走节点） | 应用内「例外规则」页 / `bypass` 指令 | 三种模式都生效 |
+| `tun_bypass` | 命中者**不进 TUN 设备**（路由层直出） | 应用内「例外规则 → TUN 绕过网段」/ `tun_bypass` 指令 | 仅 TUN 模式 |
+| Windows「Internet 选项 → 例外」 | 命中者直连 | 系统设置（`ProxyOverride`） | 全局模式生效；规则模式会被翻译进 PAC 脚本后生效 |
+
+> Windows 例外列表（`ProxyOverride`）曾经「加了也不生效」，有两个原因，都已修复：
+> ① 旧实现启用系统代理时会**整体覆盖** `ProxyOverride`，把用户手加的目标冲掉；
+>    现在改为**合并**（内置默认 + 应用配置 + 系统已有），停代理 / 切 PAC 时也不再删除它。
+> ② 规则模式（PAC / GEO）下 WinINET **完全忽略** `ProxyOverride`，只有 PAC 脚本说了算；
+>    现在会把系统例外翻译成应用条目**注入 PAC / GEO 脚本**，手加的目标照常直连。
 
 因此「只让某个应用走代理、其余直连」的可落地写法：
 

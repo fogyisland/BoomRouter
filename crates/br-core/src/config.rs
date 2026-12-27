@@ -17,6 +17,7 @@
 
 use std::fmt;
 use std::fs;
+use std::net::IpAddr;
 use std::path::Path;
 
 use base64::Engine;
@@ -89,6 +90,42 @@ pub fn normalize_bypass(value: &str) -> Result<String> {
     Ok(domain.to_string())
 }
 
+/// 解析 TUN 绕过目标（CIDR），返回 (地址, 前缀长度)。
+///
+/// - `192.168.10.0/24` → 整段网段，流量直接走物理网卡，不进 TUN 设备；
+/// - `10.0.0.5` → 单台主机（IPv4 `/32`、IPv6 `/128`）。
+pub fn parse_tun_bypass(value: &str) -> Result<(IpAddr, u8)> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::config("tun_bypass entry must not be empty"));
+    }
+    let (address_text, prefix_text) = match trimmed.split_once('/') {
+        Some((address, prefix)) => (address.trim(), Some(prefix.trim())),
+        None => (trimmed, None),
+    };
+    let address: IpAddr = address_text.parse().map_err(|_| {
+        Error::config(format!(
+            "tun_bypass entry {value:?} is not a valid IP address"
+        ))
+    })?;
+    let Some(prefix_text) = prefix_text else {
+        let prefix_len = if address.is_ipv4() { 32 } else { 128 };
+        return Ok((address, prefix_len));
+    };
+    let prefix_len: u8 = prefix_text.parse().map_err(|_| {
+        Error::config(format!(
+            "tun_bypass entry {value:?} has an invalid prefix length"
+        ))
+    })?;
+    let max = if address.is_ipv4() { 32 } else { 128 };
+    if prefix_len > max {
+        return Err(Error::config(format!(
+            "tun_bypass entry {value:?}: prefix {prefix_len} exceeds {max}"
+        )));
+    }
+    Ok((address, prefix_len))
+}
+
 fn validate_pool_url(url: &str) -> Result<()> {
     if url.chars().any(char::is_whitespace) {
         return Err(Error::config("pool_url must not contain whitespace"));
@@ -151,6 +188,8 @@ pub struct Config {
     pub rules: Vec<Rule>,
     /// 代理例外（不走代理的目标：裸域名按后缀匹配，`ip:` 前缀为 CIDR）
     pub bypass: Vec<String>,
+    /// TUN 绕过网段（CIDR）：这些目标的流量用主机路由直接走物理网卡，不进 TUN 设备。
+    pub tun_bypass: Vec<String>,
     /// 未命中任何规则时的动作
     pub default_action: Action,
     /// 控制接口访问令牌（为空表示不校验，仅接受回环连接）
@@ -204,6 +243,7 @@ impl Default for Config {
             nodes: Vec::new(),
             rules: Vec::new(),
             bypass: Vec::new(),
+            tun_bypass: Vec::new(),
             default_action: Action::Proxy,
             api_token: None,
             db_enabled: true,
@@ -426,6 +466,14 @@ impl Config {
                         config.bypass.push(entry);
                     }
                 }
+                "tun_bypass" => {
+                    // TUN 绕过网段：先校验 CIDR 再原样保存，由守护进程解析成路由条目。
+                    let entry = value.trim();
+                    parse_tun_bypass(entry).map_err(wrap)?;
+                    if !config.tun_bypass.iter().any(|existing| existing == entry) {
+                        config.tun_bypass.push(entry.to_string());
+                    }
+                }
                 other => {
                     return Err(Error::config(format!(
                         "line {line_number}: unknown directive {other:?}"
@@ -466,6 +514,9 @@ impl Config {
             if token.chars().any(char::is_whitespace) {
                 return Err(Error::config("pool_token must not contain whitespace"));
             }
+        }
+        for entry in &self.tun_bypass {
+            parse_tun_bypass(entry).map_err(|error| error.context("tun_bypass"))?;
         }
         if self.pool_enabled {
             if self.pool_url.is_none() {
@@ -613,6 +664,9 @@ impl Config {
         }
         for entry in &self.bypass {
             out.push_str(&format!("bypass {entry}\n"));
+        }
+        for entry in &self.tun_bypass {
+            out.push_str(&format!("tun_bypass {entry}\n"));
         }
         out
     }
@@ -1363,6 +1417,8 @@ mod tests {
         config.rules.push(Rule::parse("ip:10.0.0.0/8 direct").unwrap());
         config.bypass.push("bank.example.cn".to_string());
         config.bypass.push("ip:192.168.0.0/16".to_string());
+        config.tun_bypass.push("192.168.10.0/24".to_string());
+        config.tun_bypass.push("10.0.0.5".to_string());
 
         let text = config.to_text();
         let parsed = Config::parse(&text).unwrap();
@@ -1374,6 +1430,50 @@ mod tests {
         assert_eq!(parsed.nodes, config.nodes);
         assert_eq!(parsed.rules, config.rules);
         assert_eq!(parsed.bypass, config.bypass);
+        assert_eq!(parsed.tun_bypass, config.tun_bypass);
+    }
+
+    #[test]
+    fn tun_bypass_entries_parse_and_validate() {
+        let parsed = Config::parse(
+            "tun_bypass 192.168.10.0/24\ntun_bypass 10.0.0.5\ntun_bypass fd00::/64\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.tun_bypass.len(), 3);
+        assert_eq!(parsed.tun_bypass[0], "192.168.10.0/24");
+        assert_eq!(parsed.tun_bypass[1], "10.0.0.5");
+        assert_eq!(parsed.tun_bypass[2], "fd00::/64");
+
+        // 重复条目只保留一份。
+        let duplicated = Config::parse("tun_bypass 192.168.10.0/24\ntun_bypass 192.168.10.0/24\n")
+            .unwrap();
+        assert_eq!(duplicated.tun_bypass.len(), 1);
+
+        // 非法地址 / 非法前缀一律拒绝，并带上行号上下文。
+        let error = Config::parse("tun_bypass not-an-ip\n").unwrap_err();
+        assert!(error.to_string().contains("not a valid IP address"));
+        let error = Config::parse("tun_bypass 10.0.0.0/40\n").unwrap_err();
+        assert!(error.to_string().contains("exceeds 32"));
+    }
+
+    #[test]
+    fn parse_tun_bypass_defaults_to_host_routes() {
+        assert_eq!(
+            parse_tun_bypass("192.168.1.1").unwrap(),
+            ("192.168.1.1".parse::<IpAddr>().unwrap(), 32)
+        );
+        assert_eq!(
+            parse_tun_bypass("fd00::1").unwrap(),
+            ("fd00::1".parse::<IpAddr>().unwrap(), 128)
+        );
+        assert_eq!(
+            parse_tun_bypass(" 10.0.0.0/8 ").unwrap(),
+            ("10.0.0.0".parse::<IpAddr>().unwrap(), 8)
+        );
+        assert!(parse_tun_bypass("").is_err());
+        assert!(parse_tun_bypass("10.0.0.0/33").is_err());
+        assert!(parse_tun_bypass("fd00::/129").is_err());
+        assert!(parse_tun_bypass("10.0.0.0/abc").is_err());
     }
 
     #[test]

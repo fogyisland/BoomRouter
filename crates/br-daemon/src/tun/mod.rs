@@ -155,6 +155,10 @@ impl TunService {
                     self.prune_idle();
                     self.refresh_bypass().await;
                 }
+                _ = self.state.wait_config_change() => {
+                    // 配置刚改过（例如新增 TUN 绕过网段）：立即重建绕过路由。
+                    self.refresh_bypass().await;
+                }
             }
         }
         Ok(())
@@ -180,17 +184,17 @@ impl TunService {
         }
     }
 
-    /// 刷新回环规避路由：代理服务器切换后，旧的绕过路由需要更新。
+    /// 刷新绕过 TUN 的路由：代理服务器切换后，旧的绕过路由需要更新。
     async fn refresh_bypass(&self) {
         let Some(network) = self.network.clone() else {
             return;
         };
-        let addresses = upstream_addresses(&self.state).await;
-        if addresses.is_empty() {
+        let targets = bypass_targets(&self.state).await;
+        if targets.is_empty() {
             return;
         }
         let mut guard = network.lock().await;
-        if let Err(error) = guard.update_bypass(&addresses) {
+        if let Err(error) = guard.update_bypass(&targets) {
             br_core::warn!("failed to refresh the tun bypass routes: {error}");
         }
     }
@@ -683,6 +687,31 @@ fn random_sequence() -> u32 {
 /// 当前选中节点的服务器地址（解析成 IP 列表）。
 ///
 /// 这些地址需要绕过 TUN 直连，否则代理自身的连接会被 TUN 再次捕获。
+/// 组装绕过 TUN 的路由目标：代理服务器地址（主机路由）+ 配置里的自定义网段。
+///
+/// `tun_bypass <cidr>` 的网段用对应前缀下发路由，流量直接走物理网卡，**不进 TUN 设备**。
+pub async fn bypass_targets(state: &AppState) -> Vec<network::BypassTarget> {
+    let mut targets: Vec<network::BypassTarget> = upstream_addresses(state)
+        .await
+        .into_iter()
+        .map(network::BypassTarget::host)
+        .collect();
+    let runtime = state.runtime();
+    for entry in &runtime.config.tun_bypass {
+        match network::BypassTarget::parse(entry) {
+            Ok(target) => {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+            Err(error) => {
+                br_core::warn!("invalid tun_bypass entry {entry:?}: {error}");
+            }
+        }
+    }
+    targets
+}
+
 pub async fn upstream_addresses(state: &AppState) -> Vec<IpAddr> {
     let runtime = state.runtime();
     let Some(node) = runtime.selected_node() else {

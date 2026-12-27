@@ -105,6 +105,39 @@
     而 PowerShell 控制台 GBK 解码会**吞掉换行**导致 `git diff` 看起来像「多行被合并」——
     排查文件字节问题要用 Node 读文件，别信控制台回显。
 
+### 2026-12-27 · TUN 绕过网段轮 + 系统例外修复（已完成，Up/ 已同步）
+
+- 诉求两条：① 做「自定义绕过网段」（流量**根本不进 TUN 设备**）；② 用户反馈
+  「在 Windows 系统里设置的例外目标，加了依然不生效」。
+- **② 根因有两个，都已修**：
+  - 旧实现 `sysproxy.rs::enable()` **整体覆盖** `ProxyOverride`（内置默认 + 配置），
+    把用户在「Internet 选项 → 例外」里手加的目标冲掉；`disable()` / `enable_pac()` 还会
+    **直接删除**它。现改为：**启用时合并**（内置默认 + 配置 `bypass` + 系统已有，去重、忽略大小写），
+    **停用 / 切 PAC 时保留**（不删 `ProxyOverride`）。
+  - 规则模式（PAC / GEO）下 **WinINET 完全忽略 `ProxyOverride`**，只有 PAC 脚本说了算 →
+    现新增 `sysproxy::system_bypass_entries()`，把系统例外翻译成内部 `bypass` 条目
+    （`*.example.com`→域名后缀；`192.168.*`→`ip:192.168.0.0/16`；`10.0.0.1`→`ip:10.0.0.1/32`）
+    **注入 PAC / GEO 脚本**（`api.rs::pac_response`）。
+- **① TUN 绕过网段（`tun_bypass`）**：
+  - 配置项：`tun_bypass <CIDR>`（`br-core::config::parse_tun_bypass` 校验 + 序列化 + `validate()`）；
+    热改通道 `POST /config/set?key=tun_bypass&value=192.168.0.0/16,10.0.0.0/8`；
+  - 路由层：`tun::network::BypassTarget { address, prefix_len }`，
+    Windows 走 `CreateIpForwardEntry2`、Linux 走 rtnetlink（策略路由表 2022）；
+    `bypass_targets()` = 代理服务器主机路由（/32、/128）+ 用户网段；
+  - **配置一改立即重建路由**：新增 `AppState::config_notify` + `wait_config_change()`，
+    TUN 主循环 `select!` 到它就 `refresh_bypass()`（不必等 30 秒 ticker）；
+  - Windows `update_bypass` 改为**增量**（只删失效、只补缺失，`bypass_routes` 存 `(目标, 路由行)`）；
+  - 桌面端「例外规则」页新增「**TUN 绕过网段**」输入框（一键保存，逗号分隔）。
+- **三套「例外」的分工（别记混）**：
+  | 例外 | 作用范围 | 生效模式 |
+  | --- | --- | --- |
+  | `bypass` | 命中者**始终直连**（进代理内核但不走节点） | 三种模式 |
+  | `tun_bypass` | 命中者**不进 TUN 设备**（路由层直出） | 仅 TUN |
+  | Windows「Internet 选项 → 例外」 | 命中者直连 | 全局模式直接生效；规则模式经翻译注入 PAC 后生效 |
+- 踩坑：`192.168.*` → CIDR 时补零补少一段（写成 `192.168.0/16`，应为 `192.168.0.0/16`）→ 已被单测抓住。
+- 单测新增：`br-core`（`tun_bypass` 解析 / 往返）、`br-daemon`（`BypassTarget::parse`、
+  `combine_bypass` 三例、`system_override_entries_translate_to_bypass_rules`）。
+
 ### 2026-12-27 · 单进程托管轮：一个 Node 进程拉起全部服务（已完成，提交 `d2afa49`）
 
 - 诉求：「云端一个 Node 进程可以拉起所有服务吧」→ 宝塔里只需建**一个** Node 项目。

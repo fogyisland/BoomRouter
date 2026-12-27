@@ -8,6 +8,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use br_core::error::{Error, Result};
 use windows::core::PCSTR;
+
+use crate::tun::network::BypassTarget;
 use windows::Win32::Foundation::WIN32_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceNameToLuidA, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
@@ -37,11 +39,6 @@ const LIFETIME_FOREVER: u32 = 0xFFFF_FFFF;
 const PROBE_TARGET: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
 /// 用于探测 IPv6 物理出口的目标地址。
 const PROBE_TARGET_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888);
-/// IPv4 主机路由的前缀长度。
-const HOST_PREFIX_LENGTH: u8 = 32;
-/// IPv6 主机路由的前缀长度。
-const HOST_PREFIX_LENGTH_V6: u8 = 128;
-
 /// 已应用的适配器网络配置；释放时回滚。
 pub struct Guard {
     /// TUN 接口索引。
@@ -50,8 +47,8 @@ pub struct Guard {
     address_row: MIB_UNICASTIPADDRESS_ROW,
     /// 默认路由行。
     default_route: MIB_IPFORWARD_ROW2,
-    /// 回环规避用的主机路由行。
-    bypass_routes: Vec<MIB_IPFORWARD_ROW2>,
+    /// 已安装的绕过路由（目标 → 路由行；删除时需要原样传回）。
+    bypass_routes: Vec<(BypassTarget, MIB_IPFORWARD_ROW2)>,
     /// 每个绕过地址对应的物理出口（接口索引 + 下一跳）。
     upstream_cache: HashMap<Ipv4Addr, (u32, Ipv4Addr)>,
     /// 安装 TUN 路由之前捕获的物理默认出口。
@@ -76,49 +73,88 @@ impl Guard {
         self.interface_index
     }
 
-    /// 更新回环规避的地址集合（切换代理节点后调用，IPv4 / IPv6）。
-    pub fn update_bypass(&mut self, addresses: &[IpAddr]) -> Result<()> {
-        // 先删掉旧的路由，避免同一地址出现两条记录。
-        let stale = std::mem::take(&mut self.bypass_routes);
-        for route in stale {
+    /// 更新绕过 TUN 的路由集合（切换代理节点 / 配置变更后调用，IPv4 / IPv6）。
+    ///
+    /// 每个条目自带前缀长度：主机路由（/32、/128）或用户配置的自定义网段。
+    /// 采用增量更新：只删除失效条目、只补装缺失条目，避免整表抖动。
+    pub fn update_bypass(&mut self, targets: &[BypassTarget]) -> Result<()> {
+        // IPv6 绕过路由只有在捕获过 IPv6 物理出口时才有意义。
+        let wanted: Vec<BypassTarget> = targets
+            .iter()
+            .filter(|target| match target.address {
+                IpAddr::V6(_) => self.ipv6_upstream.is_some(),
+                IpAddr::V4(_) => true,
+            })
+            .copied()
+            .collect();
+
+        // 1) 删除已失效的路由，保留仍然需要的。
+        let installed = std::mem::take(&mut self.bypass_routes);
+        let mut kept: Vec<(BypassTarget, MIB_IPFORWARD_ROW2)> = Vec::new();
+        for (target, route) in installed {
+            if wanted.contains(&target) {
+                kept.push((target, route));
+                continue;
+            }
             let code = unsafe { DeleteIpForwardEntry2(&route) };
             if code != WIN32_ERROR(0) {
                 br_core::warn!("failed to remove a bypass route: {}", code.0);
             }
         }
-        let wanted_v4: Vec<Ipv4Addr> = addresses
+        self.bypass_routes = kept;
+
+        // 2) 补装缺失的路由。
+        for target in wanted {
+            if self
+                .bypass_routes
+                .iter()
+                .any(|(installed, _)| installed == &target)
+            {
+                continue;
+            }
+            let outcome = match target.address {
+                IpAddr::V4(_) => self.add_bypass(target),
+                IpAddr::V6(_) => self.add_bypass_v6(target),
+            };
+            if let Err(error) = outcome {
+                br_core::warn!(
+                    "failed to add a bypass route for {}/{}: {error}",
+                    target.address,
+                    target.prefix_len
+                );
+            }
+        }
+
+        // 3) 出口缓存只保留仍在使用的地址。
+        let v4_addresses: Vec<Ipv4Addr> = self
+            .bypass_routes
             .iter()
-            .filter_map(|address| match address {
-                IpAddr::V4(value) => Some(*value),
+            .filter_map(|(target, _)| match target.address {
+                IpAddr::V4(value) => Some(value),
                 IpAddr::V6(_) => None,
             })
             .collect();
-        self.upstream_cache.retain(|address, _| wanted_v4.contains(address));
-        for address in wanted_v4 {
-            if let Err(error) = self.add_bypass(address) {
-                br_core::warn!("failed to add a bypass route for {address}: {error}");
-            }
-        }
-        // IPv6 绕过路由只有在捕获过 IPv6 物理出口时才有意义。
-        let wanted_v6: Vec<Ipv6Addr> = addresses
+        self.upstream_cache
+            .retain(|address, _| v4_addresses.contains(address));
+        let v6_addresses: Vec<Ipv6Addr> = self
+            .bypass_routes
             .iter()
-            .filter_map(|address| match address {
-                IpAddr::V6(value) if self.ipv6_upstream.is_some() => Some(*value),
-                _ => None,
+            .filter_map(|(target, _)| match target.address {
+                IpAddr::V6(value) => Some(value),
+                IpAddr::V4(_) => None,
             })
             .collect();
         self.ipv6_upstream_cache
-            .retain(|address, _| wanted_v6.contains(address));
-        for address in wanted_v6 {
-            if let Err(error) = self.add_bypass_v6(address) {
-                br_core::warn!("failed to add an ipv6 bypass route for {address}: {error}");
-            }
-        }
+            .retain(|address, _| v6_addresses.contains(address));
         Ok(())
     }
 
-    /// 为一个地址添加绕过 TUN 的主机路由。
-    fn add_bypass(&mut self, address: Ipv4Addr) -> Result<()> {
+    /// 为一个目标添加绕过 TUN 的路由（主机路由或用户网段）。
+    fn add_bypass(&mut self, target: BypassTarget) -> Result<()> {
+        let address = match target.address {
+            IpAddr::V4(value) => value,
+            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        };
         let cached = self.upstream_cache.get(&address).copied();
         let (interface_index, next_hop) = match cached {
             Some(entry) => entry,
@@ -148,7 +184,7 @@ impl Guard {
         let row = host_route_row(
             interface_index,
             sockaddr_in(IpAddr::V4(address)),
-            HOST_PREFIX_LENGTH,
+            target.prefix_len,
             sockaddr_in(IpAddr::V4(next_hop)),
         );
         let code = unsafe { CreateIpForwardEntry2(&row) };
@@ -158,12 +194,16 @@ impl Guard {
                 code.0
             )));
         }
-        self.bypass_routes.push(row);
+        self.bypass_routes.push((target, row));
         Ok(())
     }
 
-    /// 为一个 IPv6 地址添加绕过 TUN 的 `/128` 主机路由。
-    fn add_bypass_v6(&mut self, address: Ipv6Addr) -> Result<()> {
+    /// 为一个 IPv6 目标添加绕过 TUN 的路由（主机路由或用户网段）。
+    fn add_bypass_v6(&mut self, target: BypassTarget) -> Result<()> {
+        let address = match target.address {
+            IpAddr::V6(value) => value,
+            IpAddr::V4(_) => Ipv6Addr::UNSPECIFIED,
+        };
         let cached = self.ipv6_upstream_cache.get(&address).copied();
         let (interface_index, next_hop) = match cached {
             Some(entry) => entry,
@@ -189,7 +229,7 @@ impl Guard {
         let row = host_route_row(
             interface_index,
             sockaddr_in6(address),
-            HOST_PREFIX_LENGTH_V6,
+            target.prefix_len,
             sockaddr_in6(next_hop),
         );
         let code = unsafe { CreateIpForwardEntry2(&row) };
@@ -199,7 +239,7 @@ impl Guard {
                 code.0
             )));
         }
-        self.bypass_routes.push(row);
+        self.bypass_routes.push((target, row));
         Ok(())
     }
 }
@@ -229,7 +269,7 @@ fn host_route_row(
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        for route in std::mem::take(&mut self.bypass_routes) {
+        for (_, route) in std::mem::take(&mut self.bypass_routes) {
             let code = unsafe { DeleteIpForwardEntry2(&route) };
             if code != WIN32_ERROR(0) {
                 br_core::warn!("failed to remove a bypass route: {}", code.0);
@@ -265,7 +305,11 @@ impl Drop for Guard {
 }
 
 /// 应用网络配置。
-pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result<Guard> {
+pub fn apply(
+    adapter: &str,
+    config: &NetworkConfig,
+    bypass: &[BypassTarget],
+) -> Result<Guard> {
     let interface_index = interface_index(adapter)?;
     br_core::info!("tun interface {adapter:?} resolved to index {interface_index}");
 
@@ -296,23 +340,23 @@ pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result
         None
     };
 
-    // 2) 同样在默认路由装好之前，解析每个绕过地址真正使用的出口。
+    // 2) 同样在默认路由装好之前，解析每个绕过目标真正使用的出口。
     let mut upstream_cache: HashMap<Ipv4Addr, (u32, Ipv4Addr)> = HashMap::new();
-    for address in bypass {
-        let IpAddr::V4(address) = address else { continue };
-        if let Ok(route) = best_route(IpAddr::V4(*address)) {
+    for target in bypass {
+        let IpAddr::V4(address) = target.address else { continue };
+        if let Ok(route) = best_route(IpAddr::V4(address)) {
             let next_hop = ipv4_from_sockaddr(&route.NextHop).unwrap_or(Ipv4Addr::UNSPECIFIED);
-            upstream_cache.insert(*address, (route.InterfaceIndex, next_hop));
+            upstream_cache.insert(address, (route.InterfaceIndex, next_hop));
         }
     }
     let mut ipv6_upstream_cache: HashMap<Ipv6Addr, (u32, Ipv6Addr)> = HashMap::new();
     if ipv6_upstream.is_some() {
-        for address in bypass {
-            let IpAddr::V6(address) = address else { continue };
-            if let Ok(route) = best_route(IpAddr::V6(*address)) {
+        for target in bypass {
+            let IpAddr::V6(address) = target.address else { continue };
+            if let Ok(route) = best_route(IpAddr::V6(address)) {
                 let next_hop =
                     ipv6_from_sockaddr(&route.NextHop).unwrap_or(Ipv6Addr::UNSPECIFIED);
-                ipv6_upstream_cache.insert(*address, (route.InterfaceIndex, next_hop));
+                ipv6_upstream_cache.insert(address, (route.InterfaceIndex, next_hop));
             }
         }
     }
@@ -454,9 +498,9 @@ pub fn apply(adapter: &str, config: &NetworkConfig, bypass: &[IpAddr]) -> Result
         original_ipv6_metric,
     };
 
-    // 6) 添加回环规避路由。
-    let addresses: Vec<IpAddr> = bypass.to_vec();
-    if let Err(error) = guard.update_bypass(&addresses) {
+    // 6) 添加绕过 TUN 的路由（代理服务器主机路由 + 用户自定义网段）。
+    let targets: Vec<BypassTarget> = bypass.to_vec();
+    if let Err(error) = guard.update_bypass(&targets) {
         br_core::warn!("failed to update the bypass routes: {error}");
     }
     Ok(guard)
