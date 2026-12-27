@@ -419,11 +419,14 @@ impl TunService {
             }
         } else {
             let runtime = self.state.runtime();
+            // UDP 也反查进程名：TUN 捕获的源端点即应用 socket 本地端点，
+            // 这样 `process:` 规则在 TUN + UDP（游戏 / QUIC）下同样生效。
+            let process = lookup_tun_udp_process(key.source).await;
             let action = runtime.router.route(&Target {
                 host: None,
                 ip: Some(target.ip()),
                 port: target.port(),
-                process: None,
+                process: process.as_deref(),
             });
             let node = runtime
                 .config
@@ -637,6 +640,28 @@ async fn lookup_tun_process(source: SocketAddr, target: SocketAddr) -> Option<St
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(windows)]
+async fn lookup_tun_udp_process(source: SocketAddr) -> Option<String> {
+    let SocketAddr::V4(src_v4) = source else {
+        return None;
+    };
+    let src_ip = *src_v4.ip();
+    let src_port = src_v4.port();
+    tokio::task::spawn_blocking(move || {
+        crate::win::process_name_for_outbound_udp(src_ip, src_port)
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(windows))]
+async fn lookup_tun_udp_process(_source: SocketAddr) -> Option<String> {
+    None
 }
 
 #[cfg(not(windows))]

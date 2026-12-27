@@ -5,7 +5,8 @@ use std::net::Ipv4Addr;
 use br_core::error::{Error, Result};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPTABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+    TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -100,6 +101,58 @@ fn find_pid(
             continue;
         }
         return Ok(Some(row.dwOwningPid));
+    }
+    Ok(None)
+}
+
+/// 找到与给定本地 UDP 端点匹配的本机进程名（UDP 表不含远端地址，只能按本地 IP+端口匹配）。
+///
+/// TUN 捕获的 UDP 报文源 IP:端口即应用 socket 的本地端点，因此可用它反查属主进程，
+/// 让 `process:` 规则在 TUN + UDP 下同样生效（TCP 侧见 `name_for_outbound_flow`）。
+pub fn name_for_outbound_udp(local_ip: Ipv4Addr, local_port: u16) -> Result<Option<String>> {
+    let mut size: u32 = 0;
+    unsafe {
+        GetExtendedUdpTable(
+            None,
+            &mut size,
+            false,
+            windows::Win32::Networking::WinSock::AF_INET.0 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        )
+    };
+    if size == 0 {
+        return Ok(None);
+    }
+    let mut buffer = vec![0u8; size as usize];
+    let status = unsafe {
+        GetExtendedUdpTable(
+            Some(buffer.as_mut_ptr() as *mut std::ffi::c_void),
+            &mut size,
+            false,
+            windows::Win32::Networking::WinSock::AF_INET.0 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(Error::internal(format!(
+            "GetExtendedUdpTable failed with status {status}"
+        )));
+    }
+    let local_addr = u32::from_le_bytes(local_ip.octets());
+    let table = unsafe { &*(buffer.as_ptr() as *const MIB_UDPTABLE_OWNER_PID) };
+    let count = table.dwNumEntries as usize;
+    let base = table.table.as_ptr();
+    for index in 0..count {
+        let row = unsafe { *base.add(index) };
+        if (row.dwLocalPort & 0xffff) != encode_port(local_port) {
+            continue;
+        }
+        if row.dwLocalAddr != local_addr {
+            continue;
+        }
+        return Ok(process_name(row.dwOwningPid));
     }
     Ok(None)
 }

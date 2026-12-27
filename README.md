@@ -251,7 +251,7 @@ rule process:chrome.exe direct
   - `keyword:google`
   - `ip:10.0.0.0/8`
   - `port:443` / `port:8000-9000`
-  - `process:chrome.exe`（按客户端进程分流，仅 Windows + TCP；TUN 下 UDP 与 Linux 取不到进程名）
+  - `process:chrome.exe`（按客户端进程分流，仅 Windows；TUN 与系统代理两条路径都支持 TCP / UDP）
   - `geoip:cn`（内置中国 IPv4 地址段直连判定，IPv6 目标不命中）
   - `regexp:` / `geosite:` 及其他 `geoip:` 国家暂不支持，解析时报错
 
@@ -410,7 +410,7 @@ bash scripts/check-router.sh armv7-unknown-linux-musleabihf
 | 域名 `domain:` / `full:` / `keyword:` | ✅ | ✅ |
 | 网段 `ip:CIDR` / `geoip:cn` | ✅ | ✅ |
 | 端口 `port:` | ✅ | ✅ |
-| **进程 `process:<exe>`** | ✅ Windows + TCP | ✅ Windows + TCP；**UDP 不生效**（`tun/mod.rs` 的 UDP 分支不填进程名），**Linux 不生效** |
+| **进程 `process:<exe>`** | ✅ Windows + TCP / UDP<br>（`inbound.rs:340` 按本地 socket 反查属主） | ✅ Windows + TCP / UDP<br>（TCP：`process_name_for_outbound_flow`；UDP：`GetExtendedUdpTable` 按本地端点反查）<br>❌ Linux（无等价用户态查询） |
 | 可执行文件完整路径 | ❌ 只匹配进程文件名（`rule process:steam.exe proxy`） | ❌ 同左 |
 | URL 路径（如 `/api/`） | ❌ 无路径匹配维度 | ❌ 同左 |
 

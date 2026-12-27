@@ -93,9 +93,17 @@
   | 维度 | 系统代理 / SOCKS 入站 | TUN |
   | --- | --- | --- |
   | domain / full / keyword / ip / geoip / port | ✅ | ✅ |
-  | `process:<exe>`（按**进程名**，非完整路径） | ✅ Windows+TCP（`inbound.rs:340`） | ✅ Windows+TCP（`tun/mod.rs` `lookup_tun_process` → `process_name_for_outbound_flow`）；❌ UDP（`tun/mod.rs:426` process=None）、❌ Linux |
+  | `process:<exe>`（按**进程名**，非完整路径） | ✅ Windows+TCP（`inbound.rs:340`） | ✅ Windows+TCP/UDP（`tun/mod.rs` `lookup_tun_process` → `process_name_for_outbound_flow`；UDP → `lookup_tun_udp_process` → `GetExtendedUdpTable`）；❌ Linux |
   | URL 路径（`/api/`） | ❌ 无该维度 | ❌ 同左 |
   → 「按进程把流量排除出 TUN」做不到：TUN 是网卡级接管；需 WFP/ETW 级进程-连接关联。
+- **UDP 进程识别补齐（2026-12-27）**：此前 TUN 的 UDP 分支固定 `process: None`，导致
+  `rule process:<exe>` 在游戏 / QUIC 流量上失效；现用 `GetExtendedUdpTable`（UDP 表无远端地址，
+  按 TUN 捕获的源 IP+端口即应用 socket 本地端点匹配）补齐 → Windows 下 TCP/UDP 都能按进程分流。
+  - 踩坑：windows 0.61 的符号是 `UDP_TABLE_OWNER_PID`（**没有** `UDP_TABLE_OWNER_PID_ALL`）；
+    `GetExtendedUdpTable` 返回 `u32`（非 `WIN32_ERROR`）。
+  - 踩坑：迁移脚本的收尾字符串漏了 `]`（`#[cfg(not(windows))`）→ rustc 报「unclosed delimiter」，
+    而 PowerShell 控制台 GBK 解码会**吞掉换行**导致 `git diff` 看起来像「多行被合并」——
+    排查文件字节问题要用 Node 读文件，别信控制台回显。
 
 ### 2026-12-27 · 单进程托管轮：一个 Node 进程拉起全部服务（已完成，提交 `d2afa49`）
 

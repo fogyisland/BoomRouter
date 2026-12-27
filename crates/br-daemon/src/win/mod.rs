@@ -217,6 +217,24 @@ pub fn process_name_for_socket(
     }
 }
 
+/// 通过 TUN 捕获的 UDP 本地端点（客户端本地 IP:Port）反查进程名。
+///
+/// UDP 表没有远端地址，只能按本地端点匹配；TUN 场景下该端点即应用 socket 的本地端点。
+pub fn process_name_for_outbound_udp(
+    local_ip: std::net::Ipv4Addr,
+    local_port: u16,
+) -> Result<Option<String>> {
+    #[cfg(windows)]
+    {
+        process::name_for_outbound_udp(local_ip, local_port)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (local_ip, local_port);
+        Ok(None)
+    }
+}
+
 /// 通过 TUN 捕获的出站四元组（客户端本地 IP:Port → 远端 IP:Port）反查进程名。
 pub fn process_name_for_outbound_flow(
     src_ip: std::net::Ipv4Addr,
