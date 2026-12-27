@@ -1,7 +1,7 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 13:25（补漏轮：四端产物新鲜度 + 打包脚本缺口全部修复并提交）
+> 最后更新：2026-12-27 15:10（部署就绪轮：npm 流程 + 一键 install.sh，Up/ 已同步）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -10,6 +10,9 @@
 - **产物新鲜度已全量排雷**（2026-12-27 补漏轮）：Linux 路由器 / Android APK 陈旧、
   WPF 桌面整包双陈旧且从未入包、样例配置双来源漂移——全部修复并加了门禁
   （见「最近完成的轮次 · 补漏轮」与硬规则「产物重建顺序 / WPF 自动重建」）。
+- **云端部署已就绪**（2026-12-27 部署就绪轮）：`Up\RelayServer` 带一键 `sudo bash install.sh`
+  （自动架构/Node/随机令牌/配置/systemd/自检），宝塔只剩「建站点+反代、SSL、放行 9443」3 步；
+  console 也可当标准 npm 项目（`npm install` → `npm run build` → `npm start`，启动文件 `scripts/start.js`）。
 - 候选方向（未排期）：br-relay 侧令牌校验下沉（当前纯 console 查库）、
   邮件外发模板美化 / HTML 邮件、广播触达导出、会话异常登录提醒（新 IP/UA 通知）。
 - 未决：无。
@@ -62,6 +65,54 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-27 · 部署就绪轮：npm 流程 + 一键安装（已完成，提交 `991f5df`，Up/ 已同步）
+
+- `Up/` 更新时间：**2026/12/27 15:03:12，51 文件 / 141.5 MB**（新增 `RelayServer\install.sh`、
+  `console\scripts\{start,preflight}.js`）。
+- 起因：用户要在**宝塔面板 + Ubuntu** 上部署，且要「傻瓜模式」。
+
+**1. console 变成标准 npm 项目（不动业务逻辑）**
+- `console/scripts/start.js`：启动包装器。Node ≥ 23.4 免 flag 直接 `require('../server.js')`；
+  22.5 ~ 23.3 自动带 `--experimental-sqlite` 重启子进程（`BR_CONSOLE_SQLITE_RESPAWN=1` 防循环）；
+  < 22.5 给可读报错。`--config` 等参数原样透传（server.js 用 `process.argv.slice(2)` 解析）。
+- `console/scripts/preflight.js`：`npm run build` = 部署预检（Node 版本 / node:sqlite /
+  config.json 占位值 / 数据目录可写）；`postinstall` 用 `--soft` 只告警不失败。
+- `package.json`：`engines.node >= 22.5`、`start = node scripts/start.js`、新增 `build` / `postinstall`。
+- `server.js`：端口优先级加入 `PORT`（宝塔 Node 项目常用）：
+  `BR_CONSOLE_PORT > PORT > config.json > package.json > 8089`。
+- 验证：`start-wrapper-test.js`（真实启动 + `--config` 透传 + 登录 200）、
+  `respawn-test.js`（打桩模拟缺 sqlite → 带 flag 重启 → 子进程成功加载）全过；
+  smoke-b 25/25、smoke-d 17/17 无回归。
+
+**2. 一键部署 `deploy/relay-server/install.sh`**（`sudo bash install.sh`）
+- 自动：识别架构选 br-relay、找 Node（系统 / 宝塔 `/www/server/nodejs/*` / NodeSource 装 24）、
+  生成随机 `agent_token` / `api_token` / `ticket_key` / 管理员密码、写 `br-relay.conf` +
+  `console/config.json`（令牌互相一致）、`chmod 600`、跑预检、装并启动两个 systemd 单元、
+  curl 自检、打印交付信息 + 宝塔剩余 3 步。
+- 已有配置默认**沿用**（`--force` 才重生成令牌并备份 `*.bak-<时间戳>`）；带 CRLF 自愈
+  （`tr -d '\r'` 后重跑）。
+- 参数：`--dir` / `--admin-password` / `--node` / `--no-install-node` / `--no-systemd` / `--force`。
+- 演练：WSL（`wsl -u root`，Node v24.15.0）`--no-systemd --dir /tmp/br-install-test` 全链路通过
+  （令牌一致、权限 0755/0600、预检通过）。**WSL 默认用户无 sudo，演练必须 `-u root`**。
+
+**3. 打包脚本加固**
+- `.gitattributes`：`*.sh / *.service / *.conf / *.sample` 锁 `eol=lf`（`core.autocrlf=true` 会在
+  下次 checkout 把它们变 CRLF → bash / systemd / nginx 解析异常）。
+- `package.ps1`：拷 `install.sh` 进 `Up\RelayServer`；拷完对 `RelayServer` / `Linux` 下的
+  `*.sh / *.service / *.conf / *.sample` 做 CRLF→LF 归一化兜底；
+  **console 拷贝后删除 `config.json` / `data/` / `node_modules/`**
+  （此前 `data/` 会被打进部署包，可能泄露本地运行库）。
+- 核验：`Up install.sh CRLF=0`、`Up\RelayServer\console\data` 不存在、三套哈希脚本 22/31/8 全绿。
+
+**4. 部署事实（易踩，务必记住）**
+- console 是**设备接入网关**：nginx 把 `/agents/*`、`/relay/*` 反代到 console 8089（**不是 9090**），
+  console 校验设备 Token / 订阅后转发 br-relay → **console 挂了设备注册不了**；`api_token` 两边必须一致。
+- `force_https=true` 依赖反代转发 `X-Forwarded-Proto`（`server.js:261`），缺失则 GET 308 循环、
+  POST（登录 / 设备注册）返回 `400 HTTPS required`；install.sh 默认写 `false`，配好 SSL 后再改 true。
+- 数据面 9443 必须公网放行（宝塔防火墙 **+** 云安全组），不经 nginx。
+- `console_password` 已废弃（仅在 `admin_password` 为空时作初始密码回退）；
+  `clientIp` 取 `X-Forwarded-For` 首段（反代需转发，否则会话/审计 IP 全是 127.0.0.1）。
 
 ### 2026-12-27 · 补漏轮：四端产物新鲜度 + 打包脚本缺口（已完成，提交 `cbfb77c` + `2e887e7`，Up/ 已同步）
 
