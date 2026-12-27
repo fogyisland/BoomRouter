@@ -141,6 +141,36 @@ impl PoolApiError {
         matches!(self, PoolApiError::Unauthorized(_) | PoolApiError::Forbidden(_))
     }
 
+    /// 错误类别的稳定标识（`unauthorized` / `forbidden` / `session_expired` /
+    /// `rate_limited` / `rejected` / `transient` / `network` / `protocol`），
+    /// 供界面按类别渲染行动指引，不必解析错误文本。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PoolApiError::Unauthorized(_) => "unauthorized",
+            PoolApiError::Forbidden(_) => "forbidden",
+            PoolApiError::SessionExpired(_) => "session_expired",
+            PoolApiError::RateLimited { .. } => "rate_limited",
+            PoolApiError::Rejected { .. } => "rejected",
+            PoolApiError::Transient { .. } => "transient",
+            PoolApiError::Network(_) => "network",
+            PoolApiError::Protocol(_) => "protocol",
+        }
+    }
+
+    /// 错误的人类可读消息正文（不含状态码/类别前缀，供界面直接展示）。
+    /// 结构化细节请用 [`Display`](std::fmt::Display)（日志用）。
+    pub fn message(&self) -> &str {
+        match self {
+            PoolApiError::Unauthorized(message)
+            | PoolApiError::Forbidden(message)
+            | PoolApiError::SessionExpired(message)
+            | PoolApiError::Network(message)
+            | PoolApiError::Protocol(message) => message,
+            PoolApiError::RateLimited { .. } => "rate limited (429)",
+            PoolApiError::Rejected { message, .. } | PoolApiError::Transient { message, .. } => message,
+        }
+    }
+
     /// 是否属于会话失效（应重新注册）。
     pub fn is_session_expired(&self) -> bool {
         matches!(self, PoolApiError::SessionExpired(_))
@@ -288,24 +318,34 @@ impl PoolClient {
     }
 }
 
+/// 从错误响应体中提取人类可读的消息。
+///
+/// 服务端错误统一为 `{"error":"<说明>"}` JSON：能解析时取 `error` 字段（干净文案），
+/// 字段缺失或非 JSON 时退回原始文本。均截断到 200 字符；空响应体退回 `HTTP <status>`。
+fn error_message_from(response: &HttpResponse, status: u16) -> String {
+    let text = response.body_text().unwrap_or_default();
+    let text = text.trim();
+    if text.is_empty() {
+        return format!("HTTP {status}");
+    }
+    if let Ok(value) = Value::parse(text) {
+        if let Some(message) = value.get("error").and_then(Value::as_str) {
+            let message = message.trim();
+            if !message.is_empty() {
+                return message.chars().take(200).collect();
+            }
+        }
+    }
+    text.chars().take(200).collect()
+}
+
 /// 根据状态码把响应转换为 `Ok(())` 或分类错误。
 fn ensure_success(response: &HttpResponse, session_endpoint: bool) -> std::result::Result<(), PoolApiError> {
     let status = response.status;
     if (200..300).contains(&status) {
         return Ok(());
     }
-    let message = response
-        .body_text()
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(200)
-        .collect::<String>();
-    let message = if message.is_empty() {
-        format!("HTTP {status}")
-    } else {
-        message
-    };
+    let message = error_message_from(response, status);
     match status {
         401 => Err(PoolApiError::Unauthorized(message)),
         403 => Err(PoolApiError::Forbidden(message)),

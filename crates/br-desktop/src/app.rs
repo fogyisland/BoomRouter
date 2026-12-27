@@ -1230,6 +1230,9 @@ impl DesktopApp {
             }
             lines.push(limits.trim_end_matches(" · ").to_string());
         }
+        if let Some(hint) = pool.action_hint() {
+            ui.weak(RichText::new(hint).small().color(palette.warn));
+        }
         if let Some(error) = &pool.last_error {
             lines.push(format!("最近错误：{error}"));
         }

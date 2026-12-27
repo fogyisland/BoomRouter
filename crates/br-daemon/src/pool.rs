@@ -38,6 +38,8 @@ pub struct PoolSnapshot {
     pub registrations: u64,
     /// 最近一次错误
     pub last_error: Option<String>,
+    /// 最近一次错误的类别（`unauthorized` / `forbidden` / `network` 等；无错误为空）
+    pub last_error_kind: Option<String>,
     /// 云端下发的限流策略
     pub max_bandwidth_kbps: u32,
     pub max_conns: u32,
@@ -197,10 +199,13 @@ impl PoolSupervisor {
         }
         .to_string();
         snapshot.registrations = agent.registrations();
-        snapshot.last_error = agent
-            .last_error()
-            .map(str::to_string)
-            .or_else(|| self.supervisor_error.clone());
+        snapshot.last_error = agent.last_error().map(str::to_string);
+        snapshot.last_error_kind = agent.last_error_kind().map(str::to_string);
+        if snapshot.last_error.is_none() {
+            // agent 无错误时回退到 supervisor 层错误（缺配置等），此类错误没有类别。
+            snapshot.last_error = self.supervisor_error.clone();
+            snapshot.last_error_kind = None;
+        }
         if let Some(session) = agent.session() {
             snapshot.draining = session.is_draining();
             snapshot.heartbeat_interval_secs = session.heartbeat_interval().as_secs();

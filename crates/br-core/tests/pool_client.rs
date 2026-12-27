@@ -144,23 +144,33 @@ async fn register_clamps_interval_and_rejects_missing_token() {
 #[tokio::test]
 async fn error_statuses_are_classified() {
     let cases: Vec<(&'static str, &'static str, &'static str)> = vec![
-        ("401 Unauthorized", "", r#"{"error":"unauthorized","message":"bad token"}"#),
-        ("403 Forbidden", "", r#"{"error":"forbidden","message":"disabled"}"#),
+        ("401 Unauthorized", "", r#"{"error":"bad token"}"#),
+        ("403 Forbidden", "", r#"{"error":"disabled"}"#),
         ("429 Too Many Requests", "Retry-After: 7\r\n", r#"{"error":"rate_limited"}"#),
         ("503 Service Unavailable", "", r#"{"error":"busy"}"#),
-        ("400 Bad Request", "", r#"{"error":"bad_request","message":"unknown field"}"#),
+        ("400 Bad Request", "", r#"{"error":"unknown field"}"#),
     ];
     for (status_line, headers, body) in cases {
         let (base_url, handle) = start_server(status_line, headers, body).await;
         let client = PoolClient::new(&base_url, "dev-token");
         let error = client.register(&register_request()).await.unwrap_err();
         handle.await.unwrap();
+        // kind 与状态码一一对应（供界面按类别渲染指引）。
+        let expected_kind = match status_line.split(' ').next().unwrap() {
+            "401" => "unauthorized",
+            "403" => "forbidden",
+            "429" => "rate_limited",
+            "503" => "transient",
+            "400" => "rejected",
+            other => panic!("unexpected status {other}"),
+        };
+        assert_eq!(error.kind(), expected_kind, "kind for {status_line}");
         match (status_line, error) {
             ("401 Unauthorized", PoolApiError::Unauthorized(message)) => {
-                assert!(message.contains("bad token"));
+                assert_eq!(message, "bad token");
             }
             ("403 Forbidden", PoolApiError::Forbidden(message)) => {
-                assert!(message.contains("disabled"));
+                assert_eq!(message, "disabled");
             }
             ("429 Too Many Requests", error) => {
                 assert_eq!(
@@ -169,6 +179,7 @@ async fn error_statuses_are_classified() {
                         retry_after_secs: Some(7)
                     }
                 );
+                assert_eq!(error.kind(), "rate_limited");
             }
             ("503 Service Unavailable", PoolApiError::Transient { status: 503, .. }) => {}
             ("400 Bad Request", PoolApiError::Rejected { status: 400, .. }) => {}
@@ -278,4 +289,59 @@ async fn network_failure_is_classified() {
     let client = PoolClient::new(&format!("http://{address}"), "dev-token").with_timeout(Duration::from_secs(2));
     let error = client.register(&register_request()).await.unwrap_err();
     assert!(matches!(error, PoolApiError::Network(_)), "unexpected: {error:?}");
+}
+
+#[tokio::test]
+async fn forbidden_json_error_field_is_extracted() {
+    let body = r#"{"error":"设备 Token 已过期，请重新申请或联系管理员延期"}"#;
+    let (base_url, handle) = start_server("403 Forbidden", "", body).await;
+    let client = PoolClient::new(&base_url, "dev-token");
+
+    let error = client.register(&register_request()).await.expect_err("register rejected");
+    assert_eq!(error.kind(), "forbidden");
+    match &error {
+        PoolApiError::Forbidden(message) => {
+            assert_eq!(message, "设备 Token 已过期，请重新申请或联系管理员延期");
+            assert!(!message.contains('{'), "message must not be raw JSON: {message}");
+        }
+        other => panic!("expected Forbidden, got {other:?}"),
+    }
+    // Display 保留结构化前缀（日志用），正文为干净文案（界面用）。
+    assert!(error.to_string().contains("设备 Token 已过期"), "display: {error}");
+    assert_eq!(error.message(), "设备 Token 已过期，请重新申请或联系管理员延期");
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn error_body_without_error_field_falls_back_to_raw_text() {
+    // JSON 里没有 error 字段：退回原文。
+    let (base_url, handle) = start_server("401 Unauthorized", "", r#"{"message":"nope"}"#).await;
+    let client = PoolClient::new(&base_url, "bad-token");
+    let error = client.register(&register_request()).await.expect_err("register rejected");
+    assert_eq!(error.kind(), "unauthorized");
+    match &error {
+        PoolApiError::Unauthorized(message) => assert_eq!(message, r#"{"message":"nope"}"#),
+        other => panic!("expected Unauthorized, got {other:?}"),
+    }
+    handle.await.unwrap();
+
+    // 非 JSON 纯文本：同样退回原文。
+    let (base_url, handle) = start_server("403 Forbidden", "", "账号已被停用").await;
+    let client = PoolClient::new(&base_url, "dev-token");
+    let error = client.register(&register_request()).await.expect_err("register rejected");
+    match &error {
+        PoolApiError::Forbidden(message) => assert_eq!(message, "账号已被停用"),
+        other => panic!("expected Forbidden, got {other:?}"),
+    }
+    handle.await.unwrap();
+
+    // 空响应体：退回 HTTP 状态码占位。
+    let (base_url, handle) = start_server("401 Unauthorized", "", "").await;
+    let client = PoolClient::new(&base_url, "dev-token");
+    let error = client.register(&register_request()).await.expect_err("register rejected");
+    match &error {
+        PoolApiError::Unauthorized(message) => assert_eq!(message, "HTTP 401"),
+        other => panic!("expected Unauthorized, got {other:?}"),
+    }
+    handle.await.unwrap();
 }

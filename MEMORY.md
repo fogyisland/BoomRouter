@@ -1,28 +1,53 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 09:20（租户管理补齐轮完成）
+> 最后更新：2026-12-27 10:15（设备端感知闭环轮完成，已提交）
 
 ## 下一步（候选，待用户定顺序）
 
-- console 体验补齐候选：邮件/SMTP 通知外发、通知分页、会话设备名识别增强、
-  br-relay 侧令牌校验下沉（当前纯 console 查库）、备份恢复演练脚本。
-- 未决：无明确用户指令，等用户排下一轮。
+- 用户已选定 A~D 全做 + E 提交：**A 已完成并提交**；B（通知增强：单条已读/分页/邮件外发）、
+  C（备份增强：远端备份/恢复演练）、D（管理员补强：管理任意用户会话/广播触达查看）待做。
+- 未决：无。
 
 ## 环境与命令硬规则
 
 - **所有构建/测试/打包必须带 `-Direct`**：git 全局代理 `http://127.0.0.1:10810` 已失效，直连 crates.io 正常。
 - 打包同步：`.\scripts\package.ps1 -Direct`（脚本自带质量门禁：clippy → test → release build → 同步 `Up/`）。
-- **PowerShell 传参坑**：`.\scripts\build.ps1` 的 param 块会把裸 `--` 和 `-D` 吞掉当参数绑定。
-  传 clippy 参数必须加引号：
-  ```powershell
-  .\scripts\build.ps1 -Direct clippy --workspace --all-targets '--' '-D' warnings
-  ```
-  直接调 `cargo.exe`（如 `& "$env:USERPROFILE\.cargo\bin\cargo.exe" clippy -p br-core -- -D warnings`）不受影响。
+- **PowerShell 传参坑**：`.\scripts\build.ps1` 的 param 块会把裸 `--`/`-D`/`-p` 吞掉当参数绑定，
+  必须加引号：`.\scripts\build.ps1 -Direct test '-p' br-core '--test' pool_client`；
+  clippy 透传：`... clippy --workspace --all-targets '--' '-D' warnings`。
+  **绝不能直接调 cargo.exe**（中文用户名路径会让 MinGW ld 找不到 libstd-*.rlib）。
+- **PowerShell 管道杀进程坑**：`node server.js ... | Select-Object -First N` 会在收满 N 行后
+  终止上游（server 静默退出）。长驻进程用 shell 的 background 参数托管，不要接管道。
+- **PowerShell `node -e` 内联双引号转义会破坏命令**：复杂逻辑写 .js 文件再跑。
 - `vendor\wintun.dll` 缺失是已知**非阻塞**警告（打包时提示，需从 wintun.net 手动下载）。
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-27 · A 轮：设备端感知闭环（已完成，已提交，Up/ 已同步）
+
+- `Up/` 更新时间：**2026/12/27 10:12:35，46 文件 / 124.6 MB**。
+- 问题：设备端 `ensure_success` 把 `{"error":"..."}` 原始 JSON 串当错误文案透传，
+  用户看到 `unauthorized (401): {"error":...}`，不知道令牌过期/吊销/待审批的真正原因。
+- 改动（全链路透传）：
+  1. `br-core/pool/api.rs`：新增 `error_message_from`（解析 JSON `error` 字段提取干净文案，
+     缺字段/非 JSON/空体三级 fallback）+ `kind()`（稳定类别 unauthorized/forbidden/...）+
+     `message()`（人类可读正文；Display 保留结构化前缀供日志）。
+  2. `br-core/pool/agent.rs`：`last_error_kind` 字段（失败记录、成功/换凭据清空）；
+     `last_error` 改存 `message()` 干净正文；`AgentState::Fatal.reason` 同步变干净。
+     日志不受影响（`describe_event` 用事件里完整 error 的 Display）。
+  3. `br-daemon`：`PoolSnapshot.last_error_kind`（agent 无错误时回退 supervisor_error 且 kind 置空）；
+     `/api/pool` 文本+JSON 输出；本地 UI `ui.js` fatal 状态按 kind 细化文案。
+  4. `br-desktop`：解析 `last_error_kind`；`state_label` fatal 按 kind 细化；
+     新增 `action_hint()`（unauthorized→去平台复制最新令牌；forbidden→查站内通知确认
+     待审批/过期/吊销）；`app.rs` fatal 时用 warn 色渲染 hint。
+  5. `docs/pool-api.md`：错误契约修正为实际行为（`{"error":"<人类可读说明>"}` 单字段）。
+- 测试：pool_client 新增 2 个集成测试（JSON error 提取 + 三级 fallback）；既有测试改为断言
+  干净文案 + kind；console 真实环境契约验证通过（contract-check.js：无效 401 / 待审批 403
+  均为单字段中文 error）。门禁：clippy 0 error、全 workspace 470 测试 0 失败。
+- 提交：历史轮次两笔（`eecded9` 内核与多端 66 文件、`9530f0f` console 四件套 24 文件）+ 本轮一笔。
+- 坑：PowerShell `Add-Content -Encoding utf8` 追加后 edit 工具匹配失败（写 .js 迁移脚本解决）。
 
 ### 2026-12-27 · 租户管理补齐（已完成，Up/ 已同步）
 

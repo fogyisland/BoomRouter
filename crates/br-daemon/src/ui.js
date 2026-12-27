@@ -843,11 +843,15 @@
   async function loadPool() {
     const data = await api('/pool');
     state.pool = data;
+    const fatalText = {
+      unauthorized: '已停用：设备令牌无效或已在平台轮换，请到控制台复制最新令牌',
+      forbidden: '已停用：设备被平台拒绝接入，请查看控制台站内通知（待审批/已过期/已吊销）',
+    }[data.last_error_kind] || '已停用：令牌或权限被拒绝，请检查设备令牌';
     const stateText = {
       disabled: '未启用',
       idle: '已启用 · 等待注册',
       active: data.draining ? '已注册 · 云端要求停止接收新连接' : '已注册为跳板节点',
-      fatal: '已停用：令牌或权限被拒绝，请检查设备令牌',
+      fatal: fatalText,
     }[data.state] || data.state;
     $('pool-state').textContent = stateText + (data.enabled ? '' : '（总开关关闭）');
     const wifiText = {

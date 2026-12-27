@@ -228,6 +228,8 @@ pub struct PoolAgent {
     /// 服务端下发的限流策略（注册/心跳时刷新；反向隧道任务通过句柄实时读取）。
     policy: Arc<Mutex<PoolPolicy>>,
     last_error: Option<String>,
+    /// 最近一次错误的类别（[`PoolApiError::kind`]；成功注册后清空）。
+    last_error_kind: Option<&'static str>,
     register_failures: u32,
     heartbeat_failures: u32,
     registrations: u64,
@@ -250,6 +252,7 @@ impl PoolAgent {
             state,
             policy: Arc::new(Mutex::new(PoolPolicy::default())),
             last_error: None,
+            last_error_kind: None,
             register_failures: 0,
             heartbeat_failures: 0,
             registrations: 0,
@@ -276,6 +279,7 @@ impl PoolAgent {
             self.register_failures = 0;
             self.heartbeat_failures = 0;
             self.last_error = None;
+            self.last_error_kind = None;
         }
     }
 
@@ -289,6 +293,12 @@ impl PoolAgent {
 
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    /// 最近一次错误的类别（`unauthorized` / `forbidden` / `network` 等）；
+    /// 尚无错误或最近一次注册已成功时为 `None`。
+    pub fn last_error_kind(&self) -> Option<&'static str> {
+        self.last_error_kind
     }
 
     /// 累计成功注册次数（诊断用）。
@@ -446,6 +456,7 @@ impl PoolAgent {
                 self.register_failures = 0;
                 self.heartbeat_failures = 0;
                 self.last_error = None;
+                self.last_error_kind = None;
                 self.registrations = self.registrations.saturating_add(1);
                 self.store_policy(response.policy.clone());
                 events.push(PoolEvent::Registered {
@@ -466,8 +477,9 @@ impl PoolAgent {
                 });
             }
             Err(error) => {
-                let message = error.to_string();
+                let message = error.message().to_string();
                 self.last_error = Some(message.clone());
+                self.last_error_kind = Some(error.kind());
                 if error.is_fatal() {
                     events.push(PoolEvent::Fatal { error });
                     self.state = AgentState::Fatal { reason: message };
@@ -505,6 +517,7 @@ impl PoolAgent {
             Ok(response) => {
                 self.heartbeat_failures = 0;
                 self.last_error = None;
+                self.last_error_kind = None;
                 let interval = response
                     .heartbeat_interval_secs
                     .map(clamp_interval)
@@ -552,8 +565,9 @@ impl PoolAgent {
                 }
             }
             Err(error) if error.is_session_expired() => {
-                let message = error.to_string();
+                let message = error.message().to_string();
                 self.last_error = Some(message.clone());
+                self.last_error_kind = Some(error.kind());
                 events.push(PoolEvent::HeartbeatFailed { error });
                 self.state = AgentState::Idle {
                     retry_at: None,
@@ -563,8 +577,9 @@ impl PoolAgent {
                 self.register(now, events).await;
             }
             Err(error) => {
-                let message = error.to_string();
+                let message = error.message().to_string();
                 self.last_error = Some(message.clone());
+                self.last_error_kind = Some(error.kind());
                 if error.is_fatal() {
                     events.push(PoolEvent::Fatal { error });
                     self.state = AgentState::Fatal { reason: message };
@@ -590,7 +605,7 @@ impl PoolAgent {
             reason: reason.to_string(),
         };
         if let Err(error) = self.backend.deregister(&session.session_token, &request).await {
-            self.last_error = Some(error.to_string());
+            self.last_error = Some(error.message().to_string());
         }
         events.push(PoolEvent::Deregistered {
             reason: reason.to_string(),

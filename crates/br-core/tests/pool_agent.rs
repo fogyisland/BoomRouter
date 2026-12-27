@@ -304,7 +304,9 @@ async fn fatal_register_error_stops_until_config_changes() {
     assert_eq!(events.len(), 1);
     assert!(matches!(events[0], PoolEvent::Fatal { .. }));
     assert!(matches!(agent.state(), AgentState::Fatal { .. }));
-    assert!(agent.last_error().unwrap().contains("401"));
+    // last_error 为人类可读正文（不含状态码前缀），类别单独经 last_error_kind 暴露。
+    assert_eq!(agent.last_error().unwrap(), "bad token");
+    assert_eq!(agent.last_error_kind(), Some("unauthorized"));
     assert_eq!(mock.count("register"), 1);
 
     // 处于 Fatal 时不再重试。
@@ -318,6 +320,9 @@ async fn fatal_register_error_stops_until_config_changes() {
     let events = agent.tick(true, &stats, now + Duration::from_secs(601)).await;
     assert!(matches!(events[0], PoolEvent::Registered { .. }));
     assert!(agent.is_active());
+    // 成功注册后错误与类别一并清空。
+    assert!(agent.last_error().is_none());
+    assert!(agent.last_error_kind().is_none());
 }
 
 #[tokio::test]
@@ -335,7 +340,8 @@ async fn transient_register_failure_backs_off() {
     let events = agent.tick(true, &stats, now).await;
     assert!(matches!(events[0], PoolEvent::RegisterFailed { .. }));
     assert!(matches!(agent.state(), AgentState::Idle { retry_at: Some(_), .. }));
-    assert!(agent.last_error().unwrap().contains("503"));
+    assert_eq!(agent.last_error().unwrap(), "busy");
+    assert_eq!(agent.last_error_kind(), Some("transient"));
 
     // 第一次退避 2 秒。
     assert!(agent.tick(true, &stats, now + Duration::from_secs(1)).await.is_empty());

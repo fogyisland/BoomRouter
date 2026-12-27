@@ -314,6 +314,8 @@ pub struct PoolSnapshot {
     pub expires_at: i64,
     pub registrations: u64,
     pub last_error: Option<String>,
+    /// 最近一次错误的类别（`unauthorized` / `forbidden` / `network` 等；无错误为空）。
+    pub last_error_kind: Option<String>,
     pub max_bandwidth_kbps: u32,
     pub max_conns: u32,
     pub daily_quota_mb: u32,
@@ -346,6 +348,7 @@ impl PoolSnapshot {
             expires_at: value.num_field("expires_at").unwrap_or(0.0) as i64,
             registrations: value.num_field("registrations").unwrap_or(0.0) as u64,
             last_error: value.str_field("last_error").map(str::to_string),
+            last_error_kind: value.str_field("last_error_kind").map(str::to_string),
             max_bandwidth_kbps: value.num_field("max_bandwidth_kbps").unwrap_or(0.0) as u32,
             max_conns: value.num_field("max_conns").unwrap_or(0.0) as u32,
             daily_quota_mb: value.num_field("daily_quota_mb").unwrap_or(0.0) as u32,
@@ -359,8 +362,28 @@ impl PoolSnapshot {
             "disabled" => "已停用",
             "idle" => "已就绪（等待 WiFi 连接）",
             "active" => "共享中",
-            "fatal" => "已停止（致命错误）",
+            "fatal" => match self.last_error_kind.as_deref() {
+                Some("unauthorized") => "已停止：设备令牌无效",
+                Some("forbidden") => "已停止：设备被平台拒绝",
+                _ => "已停止（致命错误）",
+            },
             other => other,
+        }
+    }
+
+    /// 致命状态下的行动指引（指明用户该去平台做什么）；正常或非致命状态为 `None`。
+    pub fn action_hint(&self) -> Option<&'static str> {
+        if self.state != "fatal" {
+            return None;
+        }
+        match self.last_error_kind.as_deref() {
+            Some("unauthorized") => Some(
+                "设备令牌无效或已在平台轮换：请打开节点池控制台，在「我的设备」中复制最新令牌并更新到下方表单",
+            ),
+            Some("forbidden") => Some(
+                "设备被平台拒绝接入：请查看控制台站内通知确认原因——待审批请等待审核，已过期需重新申请或联系管理员延期",
+            ),
+            _ => Some("请检查节点池地址与设备令牌是否正确，或联系平台管理员"),
         }
     }
 }

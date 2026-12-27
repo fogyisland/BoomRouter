@@ -1922,7 +1922,7 @@ fn pool_response(state: &AppState, wants_text: bool) -> Response {
     let pool_name = pool_name.as_deref();
     if wants_text {
         let text = format!(
-            "enabled: {}\npool_url: {}\npool_name: {}\nstate: {}\nwifi: {}\nagent_id: {}\nrelay: {}\ndraining: {}\nheartbeat_interval_secs: {}\nexpires_at: {}\nregistrations: {}\nlast_error: {}\nmax_bandwidth_kbps: {}\nmax_conns: {}\ndaily_quota_mb: {}\nblocked_ports: {}\n",
+            "enabled: {}\npool_url: {}\npool_name: {}\nstate: {}\nwifi: {}\nagent_id: {}\nrelay: {}\ndraining: {}\nheartbeat_interval_secs: {}\nexpires_at: {}\nregistrations: {}\nlast_error: {}\nlast_error_kind: {}\nmax_bandwidth_kbps: {}\nmax_conns: {}\ndaily_quota_mb: {}\nblocked_ports: {}\n",
             enabled,
             pool_url.unwrap_or("(none)"),
             pool_name.unwrap_or("(none)"),
@@ -1935,6 +1935,7 @@ fn pool_response(state: &AppState, wants_text: bool) -> Response {
             snapshot.expires_at,
             snapshot.registrations,
             snapshot.last_error.as_deref().unwrap_or("(none)"),
+            snapshot.last_error_kind.as_deref().unwrap_or("(none)"),
             snapshot.max_bandwidth_kbps,
             snapshot.max_conns,
             snapshot.daily_quota_mb,
@@ -1954,7 +1955,7 @@ fn pool_response(state: &AppState, wants_text: bool) -> Response {
         .collect::<Vec<String>>()
         .join(",");
     let body = format!(
-        "{{\"enabled\":{},\"pool_url\":{},\"pool_name\":{},\"state\":{},\"wifi\":{},\"agent_id\":{},\"relay_url\":{},\"draining\":{},\"heartbeat_interval_secs\":{},\"expires_at\":{},\"registrations\":{},\"last_error\":{},\"max_bandwidth_kbps\":{},\"max_conns\":{},\"daily_quota_mb\":{},\"blocked_ports\":[{}]}}",
+        "{{\"enabled\":{},\"pool_url\":{},\"pool_name\":{},\"state\":{},\"wifi\":{},\"agent_id\":{},\"relay_url\":{},\"draining\":{},\"heartbeat_interval_secs\":{},\"expires_at\":{},\"registrations\":{},\"last_error\":{},\"last_error_kind\":{},\"max_bandwidth_kbps\":{},\"max_conns\":{},\"daily_quota_mb\":{},\"blocked_ports\":[{}]}}",
         enabled,
         json::opt_string(pool_url),
         json::opt_string(pool_name),
@@ -1967,6 +1968,7 @@ fn pool_response(state: &AppState, wants_text: bool) -> Response {
         snapshot.expires_at,
         snapshot.registrations,
         json::opt_string(snapshot.last_error.as_deref()),
+        json::opt_string(snapshot.last_error_kind.as_deref()),
         snapshot.max_bandwidth_kbps,
         snapshot.max_conns,
         snapshot.daily_quota_mb,
@@ -2723,6 +2725,7 @@ mod tests {
             expires_at: 1_700_000_000,
             registrations: 2,
             last_error: None,
+            last_error_kind: None,
             max_bandwidth_kbps: 2000,
             max_conns: 8,
             daily_quota_mb: 512,
