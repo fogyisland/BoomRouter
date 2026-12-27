@@ -1,7 +1,7 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 15:40（桌面端关闭行为轮：X = 稳定最小化到托盘，Up/ 已同步）
+> 最后更新：2026-12-27 15:50（托盘交互轮：右键菜单 + 双击唤出修好，Up/ 已同步）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -65,6 +65,31 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-27 · 托盘交互轮：右键菜单 + 双击唤出（已完成，提交 `f29fc16`，Up/ 已同步）
+
+- `Up/` 更新时间：**2026/12/27 15:43:54，51 文件 / 141.5 MB**。
+- 现象：点 X 能最小化到托盘，但**托盘图标右键弹不出菜单**、**双击不唤出 egui**
+  （用户当时在跑 `Up\Windows\br-desktop.exe`，即 egui + Win32 托盘那版）。
+- 根因（4 处，均在 `crates/br-desktop/src/tray.rs`）：
+  1. 窗口类未注册 `CS_DBLCLKS` → 系统**永不**发 `WM_LBUTTONDBLCLK`（双击只会是两次单击）；
+  2. 右键只处理 `WM_RBUTTONUP`，而新版 Windows 任务栏常只发 `WM_CONTEXTMENU`；
+  3. `TrackPopupMenu` 未用 `TPM_RETURNCMD`（隐藏窗口未获前台时 WM_COMMAND 会丢，菜单项点了没反应），
+     也没加 `TPM_RIGHTBUTTON`；
+  4. 菜单关闭后未补发 `WM_NULL` → 「菜单残留 / 下次弹不出来」的经典问题。
+- 修复：
+  - 窗口类加 `style: CS_DBLCLKS`；右键同时处理 `WM_RBUTTONUP | WM_CONTEXTMENU`；
+    `TrackPopupMenu` 改用 `TPM_BOTTOMALIGN|TPM_LEFTALIGN|TPM_RIGHTBUTTON|TPM_RETURNCMD` 并直接派发返回值，
+    关闭后 `PostMessageW(WM_NULL)`；菜单命令抽成 `handle_menu_command`（WM_COMMAND 仅作兜底）。
+  - **窗口类名改为 `BoomingRouterDesktopTray`**：br-daemon 的托盘类名同为 `BoomingRouterTray`
+    （`crates/br-daemon/src/win/tray.rs:239`），跨进程 `FindWindowW` 会命中守护进程窗口 →
+    气泡提示打到错误图标。tooltip 也改成「BoomingRouter 桌面端」以便与守护进程托盘区分。
+  - `TrayEvent::Show` 追加 `ViewportCommand::Minimized(false)`（窗口若处于最小化也一并还原）。
+- 排查要点：`%APPDATA%\BoomingRouter\br.conf` 里没有 `tray on` → **br-daemon 不会建托盘图标**，
+  托盘里那个图标就是桌面端的（此前怀疑「两个同名图标」不成立）。
+- 坑：Windows 托盘图标在进程被**强杀**后会留下「幽灵图标」（点不动、无菜单、无反应）——本轮之前
+  强杀过几次 br-desktop 造成；排查同类现象时先把鼠标悬停在图标上让系统清理，或重启 explorer.exe。
+- 门禁：clippy 0 error、全量测试通过、WPF 一致性门禁通过、三套哈希核验 22/31/8 全绿。
 
 ### 2026-12-27 · 桌面端关闭行为轮：X = 稳定最小化到托盘（已完成，提交 `f780fe1`，Up/ 已同步）
 
