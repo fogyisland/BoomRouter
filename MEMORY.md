@@ -66,7 +66,24 @@
 
 ## 最近完成的轮次
 
-### 2026-12-27 · 全面改名轮：所有程序名 → BOOMRouter（已完成，提交待补，Up/ 已同步）
+### 2026-12-27 · 单进程托管轮：一个 Node 进程拉起全部服务（已完成，提交 `d2afa49`）
+
+- 诉求：「云端一个 Node 进程可以拉起所有服务吧」→ 宝塔里只需建**一个** Node 项目。
+- 实现：`console/scripts/start.js` 升级为**唯一入口**，除处理 node:sqlite 版本差异外，还负责**托管
+  `BOOMRouter-relay` 子进程**：
+  - 启动器：环境变量 `BOOM_ROUTER_RELAY_BIN` / `BOOM_ROUTER_RELAY_CONFIG`；
+    缺省时在「控制台同目录 / 上级目录」探测 `BOOMRouter-relay[.exe]` 与同名 `.conf`；
+  - relay 的 stdout/stderr 转发到同一进程输出（面板日志两边都能看到）；
+  - 控制台退出（SIGINT/SIGTERM/exit）时自动结束 relay 子进程；
+  - 找不到 relay 时不报错（可另行用 systemd 独立托管）。
+- `install.sh` 改为**只装一个 systemd 单元**（`BOOMRouter-console.service`，含两个环境变量），
+  不再单独启用 relay 单元（避免两进程抢同一端口）；包内仍保留 `BOOMRouter-relay.service` 供手动使用。
+- 实测（`supervisor-test.js`）：同一 Node 进程内 relay 控制面 9090 与控制台 8089 同时监听 ✓、
+  relay `/health` 200 ✓、控制台登录 200 ✓、控制台↔relay 联通 200 ✓、relay 日志转发同进程 ✓、
+  控制台退出后 relay 子进程被清理（端口关闭）✓；`install.sh` 过 `bash -n` ✓。
+- 文档：`deploy/relay-server/README.md` 与 `console/README.md` 补「一个进程拉起全部服务」说明。
+
+### 2026-12-27 · 全面改名轮：所有程序名 → BOOMRouter（已完成，提交 `d2afa49`，Up/ 已同步）
 
 - 用户要求「将当前的所有程序名称修改为 BOOMRouter」。范围（**用户可见的程序名 / 文件名 / 品牌**）：
   | 原 | 新 |
