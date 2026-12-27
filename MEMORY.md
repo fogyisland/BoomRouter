@@ -165,6 +165,25 @@
        解决「SOCKS/HTTP 入站只有域名 → `ip:`/`geoip:cn` 规则不生效」。
     两者可合并做：路由层加一个「按需解析 + 缓存」的中间层。
   - 完整报告要点见 README 新增章节；官方链接见该章节表格。
+### 2026-12-27 · C 轮：DNS 走代理（已实现，Up/ 已同步）
+
+- 目标：绕开本地 DNS 污染。调研结论（对齐 Xray / sing-box / mihomo）：
+  三家的 DNS 都能**与路由耦合**（Xray `dns.tag`→`inboundTag`、sing-box `dns.rules`+`action:"route"`、
+  mihomo `respect-rules`），而我们此前 DNS 模块与路由**完全解耦**。
+- 实现（选「DNS 走代理」而不是 DoH）：
+  - **DoH 需要 HTTP/2**：我们的 `http_client` 只协商 `http/1.1`（ALPN），
+    而 Cloudflare / Google 的 DoH 端点强制 h2 → 做 DoH 得先补 h2，代价大。
+  - 改做 **`dns_proxy on`**：DNS 查询经节点发出（UDP over 节点，复用 `outbound::connect_udp`），
+    **由节点在境外解析** → 不受本地污染影响；同时路由层的「按需解析」也拿到干净的 IP。
+  - `br-core/src/dns.rs`：新增 `DnsTransport { Direct, Proxy(Box<NodeConfig>) }`；
+    `query_upstream` 按传输方式分流，代理分支走 `query_via_proxy`。
+  - `br-core/src/config.rs`：配置项 `dns_proxy on|off`（默认 off）。
+  - `br-daemon/src/state.rs`：共享解析器在「上游列表 / 代理开关 / **选中节点**」任一变化时重建；
+    走代理但没选中节点 → 退回直连（不让 DNS 全废）。
+- 已知边界：
+  - 需要节点支持 UDP（VLESS / VMess / Trojan / SS-2022 等）；旧版 AEAD Shadowsocks 明确不支持 → 自动退回直连。
+  - 只覆盖**我们自己发的** DNS 查询（TUN 劫持 + 路由按需解析）；
+    浏览器用 DoH / 自定义 DNS 时不在此链路内（但那种情况下 DNS 本来就是干净的）。
 ### 2026-12-27 · B 轮：TUN fake-ip（已实现，Up/ 已同步）
 
 - 目标：让 TUN 模式下也能**按域名分流**（原本只有 IP → `domain:` 规则永远不生效），

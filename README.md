@@ -259,6 +259,11 @@ rule process:chrome.exe direct
   - `domain:example.com` / `.example.com`（等价写法）
   - `ip:192.168.0.0/16`（IPv4 CIDR）
   - 桌面端「例外规则」页与 `POST /proxy-bypass/set?items=...` 改的是同一份配置。
+- `dns_proxy on`：让 DNS 查询**经代理节点发出**（UDP over 节点），由节点在境外解析，
+  从根上绕开本地 DNS 污染（默认 `off`）。影响两处：TUN 的 DNS 劫持应答、以及路由层的「按需解析」。
+  需要节点支持 UDP（VLESS / VMess / Trojan / SS-2022 等；旧版 AEAD Shadowsocks 不支持，会自动退回直连）。
+  未选中节点时同样退回直连，不会让 DNS 全废。
+
 - `fakeip on`：**仅在启用 TUN 透明代理时生效**的 fake-ip 模式（默认 `off`）。
   开启后 TUN 劫持 DNS 时不再返回真实 IP，而是返回保留段 `198.18.0.0/15` 里的**假 IP**，
   并记录「域名 ↔ 假 IP」映射；客户端连到假 IP 时：

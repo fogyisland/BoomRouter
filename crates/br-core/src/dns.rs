@@ -236,11 +236,22 @@ fn decode_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
     Some((labels.join("."), end))
 }
 
+/// DNS 查询的传输方式。
+#[derive(Debug, Clone)]
+pub enum DnsTransport {
+    /// 直连 UDP 上游（查询从本机发出，可能被污染）。
+    Direct,
+    /// 通过代理节点发送（UDP over 节点）：由节点在境外解析，**不受本地污染影响**。
+    Proxy(Box<crate::config::NodeConfig>),
+}
+
 /// 上游 DNS 解析器：UDP 查询 + TTL 缓存，A 与 AAAA 并行查询。
 #[derive(Debug)]
 pub struct DnsResolver {
     servers: Vec<String>,
     cache: tokio::sync::Mutex<HashMap<String, CacheEntry>>,
+    /// 查询的传输方式。
+    transport: DnsTransport,
 }
 
 #[derive(Debug, Clone)]
@@ -250,8 +261,13 @@ struct CacheEntry {
 }
 
 impl DnsResolver {
-    /// 用上游服务器列表构造解析器（空列表时回退到系统默认常用地址）。
+    /// 用上游服务器列表构造解析器（空列表时回退到系统默认常用地址），查询直连发出。
     pub fn new(servers: Vec<String>) -> Self {
+        Self::with_transport(servers, DnsTransport::Direct)
+    }
+
+    /// 指定传输方式构造解析器。
+    pub fn with_transport(servers: Vec<String>, transport: DnsTransport) -> Self {
         let servers = if servers.is_empty() {
             vec![
                 "223.5.5.5".to_string(),
@@ -263,7 +279,13 @@ impl DnsResolver {
         Self {
             servers,
             cache: tokio::sync::Mutex::new(HashMap::new()),
+            transport,
         }
+    }
+
+    /// 当前传输方式。
+    pub fn transport(&self) -> &DnsTransport {
+        &self.transport
     }
 
     /// 解析域名，返回全部地址（A + AAAA）。失败返回错误。
@@ -349,6 +371,10 @@ impl DnsResolver {
 
     /// 向上游发一次 UDP 查询；逐个服务器尝试，全部失败才报错。
     async fn query_upstream(&self, domain: &str, qtype: u16) -> Result<Vec<IpAddr>> {
+        // 走代理：查询经节点发出（UDP over 节点），由节点在境外解析。
+        if let DnsTransport::Proxy(node) = &self.transport {
+            return self.query_via_proxy(node, domain, qtype).await;
+        }
         let id = query_id();
         let query = build_query(domain, qtype, id)?;
         let mut last_error = Error::NotFound("dns: no upstream server".to_string());
@@ -396,6 +422,68 @@ impl DnsResolver {
         }
         Err(last_error)
     }
+
+    /// 通过代理节点发送 DNS 查询（UDP over 节点）。
+    async fn query_via_proxy(
+        &self,
+        node: &crate::config::NodeConfig,
+        domain: &str,
+        qtype: u16,
+    ) -> Result<Vec<IpAddr>> {
+        let id = query_id();
+        let query = build_query(domain, qtype, id)?;
+        let mut last_error = Error::NotFound("dns: no upstream server".to_string());
+        for server in &self.servers {
+            let address = match server.parse::<std::net::IpAddr>() {
+                Ok(address) => address,
+                Err(_) => {
+                    last_error = Error::config(format!("invalid dns upstream {server:?}"));
+                    continue;
+                }
+            };
+            let mut stream = match crate::outbound::connect_udp(
+                node,
+                &crate::protocol::address::Address::Ip(address),
+                DNS_PORT,
+                UPSTREAM_TIMEOUT,
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(error) => {
+                    last_error = error.context("dns proxy connect");
+                    continue;
+                }
+            };
+            if let Err(error) = stream.send(&query).await {
+                last_error = error.context("dns proxy send");
+                continue;
+            }
+            let reply = match tokio::time::timeout(UPSTREAM_TIMEOUT, stream.recv()).await {
+                Ok(Ok(Some(reply))) => reply,
+                Ok(Ok(None)) => {
+                    last_error = Error::Protocol("dns proxy stream closed".to_string());
+                    continue;
+                }
+                Ok(Err(error)) => {
+                    last_error = error.context("dns proxy recv");
+                    continue;
+                }
+                Err(_) => {
+                    last_error = Error::Timeout.context("dns proxy timeout");
+                    continue;
+                }
+            };
+            match parse_response(&reply, id, qtype) {
+                Some(records) if !records.is_empty() => return Ok(records),
+                Some(_) => return Err(Error::NotFound(format!("dns: no records for {domain}"))),
+                None => {
+                    last_error = Error::Protocol("dns: malformed response from proxy".to_string());
+                }
+            }
+        }
+        Err(last_error)
+    }
 }
 
 /// 生成查询 ID（ring 随机，失败时退化为时间低位）。
@@ -424,6 +512,21 @@ mod tests {
             qtype: QTYPE_A,
         };
         build_response(&query, &[IpAddr::V4(octets.into())])
+    }
+
+    /// 传输方式：默认直连；指定节点时走代理（由节点在境外解析）。
+    #[test]
+    fn resolver_transport_selects_direct_or_proxy() {
+        let direct = DnsResolver::new(Vec::new());
+        assert!(matches!(direct.transport(), DnsTransport::Direct));
+        // 空列表回退到内置国内默认上游。
+        let node = crate::config::NodeConfig::parse_uri("trojan://pass@example.com:443")
+            .expect("parse node");
+        let proxy = DnsResolver::with_transport(
+            vec!["1.1.1.1".to_string()],
+            DnsTransport::Proxy(Box::new(node)),
+        );
+        assert!(matches!(proxy.transport(), DnsTransport::Proxy(_)));
     }
 
     #[test]

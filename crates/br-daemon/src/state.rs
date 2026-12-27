@@ -118,11 +118,15 @@ pub struct AppState {
     dns_resolver: RwLock<SharedDnsResolver>,
 }
 
-/// 共享 DNS 解析器：上游列表变化时重建。
+/// 共享 DNS 解析器：上游列表 / 代理开关 / 选中节点变化时重建。
 #[derive(Debug, Default)]
 struct SharedDnsResolver {
     /// 构建当前解析器时使用的上游快照。
     servers: Vec<String>,
+    /// 是否经代理节点查询。
+    proxy: bool,
+    /// 走代理时使用的节点名。
+    node: Option<String>,
     /// 解析器实例（首次使用时创建）。
     resolver: Option<Arc<br_core::dns::DnsResolver>>,
 }
@@ -185,14 +189,45 @@ impl AppState {
     /// TUN 的 DNS 劫持与路由层的「按需解析」共用同一个实例 → 同一份 TTL 缓存，
     /// 同一个域名不会被重复查询。
     pub fn dns_resolver(&self) -> Arc<br_core::dns::DnsResolver> {
-        let servers = self.runtime().config.dns_servers.clone();
+        let runtime = self.runtime();
+        let servers = runtime.config.dns_servers.clone();
+        let proxy = runtime.config.dns_proxy;
+        // 走代理时用当前选中的节点；节点名变化也要重建解析器。
+        let node = if proxy {
+            runtime.config.selected.clone()
+        } else {
+            None
+        };
+        let node_config = node.as_ref().and_then(|name| {
+            runtime
+                .config
+                .nodes
+                .iter()
+                .find(|item| &item.name == name)
+                .cloned()
+        });
         let mut guard = match self.dns_resolver.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if guard.resolver.is_none() || guard.servers != servers {
+        let stale = guard.resolver.is_none()
+            || guard.servers != servers
+            || guard.proxy != proxy
+            || guard.node != node;
+        if stale {
             guard.servers = servers.clone();
-            guard.resolver = Some(Arc::new(br_core::dns::DnsResolver::new(servers)));
+            guard.proxy = proxy;
+            guard.node = node;
+            // 走代理但没选中节点时退回直连（否则 DNS 全废）。
+            let transport = match (&proxy, node_config) {
+                (true, Some(node_config)) => {
+                    br_core::dns::DnsTransport::Proxy(Box::new(node_config))
+                }
+                _ => br_core::dns::DnsTransport::Direct,
+            };
+            guard.resolver = Some(Arc::new(br_core::dns::DnsResolver::with_transport(
+                servers, transport,
+            )));
         }
         guard.resolver.clone().unwrap()
     }
