@@ -73,12 +73,14 @@ fn push_bypass_tables(script: &mut String, bypass: &[String]) {
         script.push_str(&format!("\".{suffix}\""));
     }
     script.push_str("];\n");
+    // 扁平数组：[net0, mask0, net1, mask1, ...]。
+    // 脚本里按 i += 2 遍历；若多嵌一层，取到的就是数组 → 判定恒为 false。
     script.push_str("var BYPASS_IPS = [");
     for (index, (network, mask)) in cidrs.iter().enumerate() {
         if index > 0 {
             script.push(',');
         }
-        script.push_str(&format!("[{},{}]", *network as i32, *mask as i32));
+        script.push_str(&format!("{},{}", *network as i32, *mask as i32));
     }
     script.push_str("];\n");
 }
@@ -95,16 +97,19 @@ fn push_domain_table(script: &mut String) {
     script.push_str("];\n");
 }
 
-/// 把 CIDR 表按首段分桶后生成 JS 对象（`var CN_IPS = {1:[[net,mask],...],...};`）。
+/// 把 CIDR 表按首段分桶后生成 JS 对象（var CN_IPS = {1:[net,mask,...],...};）。
+///
+/// 每个分桶都是**扁平**数组：脚本里按 i += 2 成对取（网络地址, 掩码）。
 fn push_ip_table(script: &mut String, buckets: &BTreeMap<u8, Vec<(u32, u32)>>) {
     script.push_str("var CN_IPS = {");
     for (octet, pairs) in buckets {
         script.push_str(&format!("{octet}:["));
+        // 扁平数组：[net0, mask0, net1, mask1, ...]（脚本按 i += 2 成对取）。
         for (index, (network, mask)) in pairs.iter().enumerate() {
             if index > 0 {
                 script.push(',');
             }
-            script.push_str(&format!("[{},{}]", *network as i32, *mask as i32));
+            script.push_str(&format!("{},{}", *network as i32, *mask as i32));
         }
         script.push_str("],");
     }
@@ -307,7 +312,16 @@ mod tests {
         ];
         let script = generate_geo("127.0.0.1:10810", &bypass);
         assert!(script.contains("var BYPASS_SUFFIXES = [\".my-bank.example\"];"));
-        assert!(script.contains("var BYPASS_IPS = [["));
+        // 扁平格式：[net,mask]（不是嵌套的 [[net,mask]]）。
+        let table = script
+            .split_once("var BYPASS_IPS = [")
+            .unwrap()
+            .1
+            .split_once(']')
+            .unwrap()
+            .0;
+        assert!(!table.contains('['), "BYPASS_IPS 必须扁平：{table}");
+        assert_eq!(table.split(',').count(), 2, "一个网段应是 net, mask 两项");
         assert!(script.contains("if (isBypassDomain(host)) return DIRECT;"));
         assert!(script.contains("if (isBypassIp(ip)) return DIRECT;"));
         // 非法条目静默跳过。
@@ -319,6 +333,47 @@ mod tests {
         // 纯 ASCII。
         assert!(script.is_ascii(), "geo pac script must be pure ascii");
     }
+
+    #[test]
+    fn ip_tables_are_flat_arrays() {
+        // 脚本里按 i += 2 成对取（网络地址, 掩码）；多嵌一层会让
+        // inChina() / isBypassIp() 恒为 false → 「非国内」模式变成「全部走代理」。
+        let bypass = vec!["ip:203.0.113.7/32".to_string()];
+        let script = generate_geo("127.0.0.1:10810", &bypass);
+        let table = script
+            .split_once("var BYPASS_IPS = [")
+            .unwrap()
+            .1
+            .split_once(']')
+            .unwrap()
+            .0;
+        assert!(!table.contains('['), "BYPASS_IPS 必须是扁平数组：{table}");
+        assert_eq!(table.split(',').count(), 2, "一个网段应是 net, mask 两项");
+        // 中国 IP 表同样必须扁平。
+        let cn = script.split_once("var CN_IPS = {").unwrap().1;
+        assert!(!cn.contains("[["), "CN_IPS 的分桶必须是扁平数组");
+    }
+
+    #[test]
+    fn flat_ip_tables_pair_up_network_and_mask() {
+        // 扁平表的元素数必须是偶数（成对出现），否则遍历会取到错位的掩码。
+        let bypass = vec![
+            "ip:203.0.113.7/32".to_string(),
+            "ip:10.0.0.0/8".to_string(),
+        ];
+        let script = generate_geo("127.0.0.1:10810", &bypass);
+        let table = script
+            .split_once("var BYPASS_IPS = [")
+            .unwrap()
+            .1
+            .split_once(']')
+            .unwrap()
+            .0;
+        let items: Vec<&str> = table.split(',').collect();
+        assert_eq!(items.len(), 4, "两个网段应是 net,mask,net,mask 四项");
+        // 末项必须是掩码（/32 → -1，/8 → -16777216）。
+        assert_eq!(items[1], "-1");
+        assert_eq!(items[3], "-16777216");    }
 
     #[test]
     fn embedded_china_list_is_loaded() {

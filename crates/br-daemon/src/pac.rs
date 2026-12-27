@@ -29,23 +29,42 @@ pub fn generate(rules: &[Rule], bypass: &[String], default_action: Action, proxy
     let mut script = String::with_capacity(2048);
     script.push_str("// BOOMRouter PAC script (auto-generated, do not edit)\n");
     script.push_str("// Rules come from BOOMRouter.conf 'rule' directives; 'bypass' entries always go DIRECT. port:/process:/IPv6 CIDR rules are skipped (PAC limitations).\n");
+    // DIRECT 必须是字符串字面量：PAC 里 "DIRECT" 是特殊返回值，裸标识符未定义，
+    // 一旦命中就抛 ReferenceError，整段 PAC 评估失败 → 浏览器连不上任何站点。
+    script.push_str("var DIRECT = \"DIRECT\";\n");
+    // IP 字面量判定：某些浏览器对 IP 调用 dnsResolve 会抛异常（同样导致整段评估失败），
+    // 因此字面量必须走短路分支，直接把 host 当 IP 用。
+    script.push_str("function isIPv4Literal(host) {\n");
+    script.push_str("  var parts = host.split(\".\");\n");
+    script.push_str("  if (parts.length !== 4) return false;\n");
+    script.push_str("  for (var i = 0; i < 4; i++) {\n");
+    script.push_str("    if (!/^\\d{1,3}$/.test(parts[i])) return false;\n");
+    script.push_str("    var n = parseInt(parts[i], 10);\n");
+    script.push_str("    if (n < 0 || n > 255) return false;\n");
+    script.push_str("  }\n");
+    script.push_str("  return true;\n");
+    script.push_str("}\n");
     script.push_str("function FindProxyForURL(url, host) {\n");
     script.push_str("  host = String(host).toLowerCase();\n");
     // 本地地址一律直连（回环 + 私网）：浏览器访问本机控制接口（127.0.0.1:19091）的请求
     // 若被导进代理，代理会按规则把它送到远端节点，节点访问不到本机 → 面板与「地区评估」
     // 拿不到正确结果。与 geo 脚本的 isPrivateIp、全局模式的 ProxyOverride 保持一致。
     script.push_str("  if (isPlainHostName(host) || host === \"localhost\" || host === \"::1\") return DIRECT;\n");
-    script.push_str("  if (isInNet(dnsResolve(host), \"127.0.0.0\", \"255.0.0.0\")) return DIRECT;\n");
-    script.push_str("  if (isInNet(dnsResolve(host), \"10.0.0.0\", \"255.0.0.0\")) return DIRECT;\n");
-    script.push_str("  if (isInNet(dnsResolve(host), \"172.16.0.0\", \"255.240.0.0\")) return DIRECT;\n");
-    script.push_str("  if (isInNet(dnsResolve(host), \"192.168.0.0\", \"255.255.0.0\")) return DIRECT;\n");
+    // 字面量直接当 IP 用；域名只解析一次（原来对每个私网段各调一次 dnsResolve）。
+    script.push_str("  var ip = isIPv4Literal(host) ? host : dnsResolve(host);\n");
+    script.push_str("  if (ip) {\n");
+    script.push_str("    if (isInNet(ip, \"127.0.0.0\", \"255.0.0.0\")) return DIRECT;\n");
+    script.push_str("    if (isInNet(ip, \"10.0.0.0\", \"255.0.0.0\")) return DIRECT;\n");
+    script.push_str("    if (isInNet(ip, \"172.16.0.0\", \"255.240.0.0\")) return DIRECT;\n");
+    script.push_str("    if (isInNet(ip, \"192.168.0.0\", \"255.255.0.0\")) return DIRECT;\n");
+    script.push_str("  }\n");
     // 例外条目最先输出：用户明确要求不走代理的目标压过一切规则。
     // `ip:` 条目解析失败时静默跳过（配置端 normalize_bypass 已拦截，防御性处理）。
     for entry in bypass {
         if entry.starts_with("ip:") {
             if let Some((network, mask)) = bypass_cidr_parts(entry) {
                 script.push_str(&format!(
-                    "  if (isInNet(dnsResolve(host), \"{network}\", \"{mask}\")) {{ return DIRECT; }}\n"
+                    "  if (ip && isInNet(ip, \"{network}\", \"{mask}\")) {{ return DIRECT; }}\n"
                 ));
             }
         } else {
@@ -76,7 +95,7 @@ pub fn generate(rules: &[Rule], bypass: &[String], default_action: Action, proxy
                 let address = cidr.network().to_string();
                 if let Some((network, mask)) = ipv4_netmask(&address, cidr.prefix()) {
                     script.push_str(&format!(
-                        "  if (isInNet(dnsResolve(host), \"{network}\", \"{mask}\")) {{ return {outcome}; }}\n"
+                        "  if (ip && isInNet(ip, \"{network}\", \"{mask}\")) {{ return {outcome}; }}\n"
                     ));
                 } else {
                     script.push_str(&format!(
@@ -193,7 +212,7 @@ mod tests {
             ),
         ];
         let script = generate(&rules, &[], Action::Direct, "127.0.0.1:10810");
-        assert!(script.contains("isInNet(dnsResolve(host), \"10.0.0.0\", \"255.0.0.0\")"));
+        assert!(script.contains("isInNet(ip, \"10.0.0.0\", \"255.0.0.0\")"));
         assert!(script.contains("IPv6 CIDR fd00::/8"));
     }
 
@@ -207,32 +226,35 @@ mod tests {
         assert!(script.contains("process: rule skipped"));
         assert!(script.contains("port: rule skipped"));
         // 跳过的规则不能产生 return。
+        // 只统计 FindProxyForURL 函数体内的 if 行（isIPv4Literal 辅助函数不算）。
         let body = script
+            .split_once("function FindProxyForURL")
+            .map(|(_, tail)| tail)
+            .unwrap_or("");
+        let count = body
             .lines()
             // 本地地址直连是固定前缀（不算规则产生的 if）。
             .filter(|line| {
-                line.trim_start().starts_with("if (")
+                let trimmed = line.trim_start();
+                trimmed.starts_with("if (")
                     && !line.contains("isPlainHostName")
-                    && !line.contains("dnsResolve(host)")
+                    && !line.contains("isInNet(ip,")
+                    && !trimmed.starts_with("if (ip) {")
             })
             .count();
-        assert_eq!(body, 0);
+        assert_eq!(count, 0);
     }
 
     #[test]
     fn default_action_maps_all_kinds() {
-        assert_eq!(
-            generate(&[], &[], Action::Direct, "127.0.0.1:10810"),
-            "// BOOMRouter PAC script (auto-generated, do not edit)\n\
-             // Rules come from BOOMRouter.conf 'rule' directives; 'bypass' entries always go DIRECT. port:/process:/IPv6 CIDR rules are skipped (PAC limitations).\n\
-             function FindProxyForURL(url, host) {\n  host = String(host).toLowerCase();\n  \
-             if (isPlainHostName(host) || host === \"localhost\" || host === \"::1\") return DIRECT;\n  \
-             if (isInNet(dnsResolve(host), \"127.0.0.0\", \"255.0.0.0\")) return DIRECT;\n  \
-             if (isInNet(dnsResolve(host), \"10.0.0.0\", \"255.0.0.0\")) return DIRECT;\n  \
-             if (isInNet(dnsResolve(host), \"172.16.0.0\", \"255.240.0.0\")) return DIRECT;\n  \
-             if (isInNet(dnsResolve(host), \"192.168.0.0\", \"255.255.0.0\")) return DIRECT;\n  \
-             return DIRECT;\n}\n"
-        );
+        // 默认动作：直连 / 代理 / 拦截。按性质断言，不硬编码整段脚本文本。
+        let direct = generate(&[], &[], Action::Direct, "127.0.0.1:10810");
+        assert!(direct.trim_end().ends_with("return DIRECT;\n}"));
+        assert!(!direct.contains("PROXY"));
+
+        let proxy = generate(&[], &[], Action::Proxy, "127.0.0.1:10810");
+        assert!(proxy.trim_end().ends_with("return \"PROXY 127.0.0.1:10810\";\n}"));
+
         let blocked = generate(&[], &[], Action::Block, "127.0.0.1:10810");
         assert!(blocked.contains("return \"PROXY 127.0.0.1:9\";"));
     }
@@ -241,8 +263,8 @@ mod tests {
     fn local_addresses_bypass_the_proxy() {
         let script = generate(&[], &[], Action::Proxy, "127.0.0.1:10810");
         assert!(script.contains("host === \"localhost\""));
-        assert!(script.contains("isInNet(dnsResolve(host), \"127.0.0.0\", \"255.0.0.0\")"));
-        assert!(script.contains("isInNet(dnsResolve(host), \"192.168.0.0\", \"255.255.0.0\")"));
+        assert!(script.contains("isInNet(ip, \"127.0.0.0\", \"255.0.0.0\")"));
+        assert!(script.contains("isInNet(ip, \"192.168.0.0\", \"255.255.0.0\")"));
         // 本地直连判定必须排在用户规则之前，避免被规则改写。
         let local_pos = script.find("127.0.0.0").unwrap();
         let rule_pos = script.find("return \"PROXY").unwrap();
@@ -259,7 +281,7 @@ mod tests {
         let rules = vec![rule(Matcher::DomainSuffix("example.cn".into()), Action::Proxy)];
         let script = generate(&rules, &bypass, Action::Proxy, "127.0.0.1:10810");
         assert!(script.contains("if (host === \"bank.example.cn\" || dnsDomainIs(host, \".bank.example.cn\")) { return DIRECT; }"));
-        assert!(script.contains("isInNet(dnsResolve(host), \"192.168.0.0\", \"255.255.0.0\")"));
+        assert!(script.contains("isInNet(ip, \"192.168.0.0\", \"255.255.0.0\")"));
         // 例外先于分流规则出现（顺序优先级）。
         let bypass_pos = script.find("bank.example.cn").unwrap();
         let rule_pos = script.find("dnsDomainIs(host, \".example.cn\")").unwrap();
@@ -276,5 +298,60 @@ mod tests {
         );
         assert_eq!(ipv4_netmask("fd00::", 8), None);
         assert_eq!(ipv4_netmask("10.0.0.0", 33), None);
+    }
+
+    #[test]
+    fn rule_pac_declares_the_direct_constant() {
+        // PAC 里 "DIRECT" 是特殊返回值；脚本里必须显式声明成字符串，
+        // 否则裸标识符 DIRECT 未定义 → ReferenceError → 整段 PAC 评估失败。
+        let script = generate(&[], &[], Action::Proxy, "127.0.0.1:10810");
+        assert!(script.contains("var DIRECT = \"DIRECT\";"));
+    }
+
+    #[test]
+    fn rule_pac_never_resolves_ip_literals() {
+        // IP 字面量必须走短路分支：部分浏览器对 IP 调用 dnsResolve 会抛异常，
+        // 同样会让整段 PAC 评估失败（表现：启用代理后 IP 一律连不上）。
+        let script = generate(&[], &[], Action::Proxy, "127.0.0.1:10810");
+        assert!(script.contains("isIPv4Literal(host) ? host : dnsResolve(host)"));
+        // 整个脚本只允许出现一次 dnsResolve（原来对每个私网段各调一次）。
+        assert_eq!(script.matches("dnsResolve(").count(), 1);
+    }
+
+    #[test]
+    fn rule_pac_has_no_undeclared_return_identifiers() {
+        // 通用防回归：脚本里 `return <标识符>;` 的标识符必须都已声明。
+        let rules = vec![rule(Matcher::parse("ip:1.2.3.0/24").unwrap(), Action::Direct)];
+        let bypass = vec!["example.com".to_string(), "ip:10.0.0.0/8".to_string()];
+        let script = generate(&rules, &bypass, Action::Proxy, "127.0.0.1:10810");
+        let declared: Vec<String> = script
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("var "))
+            .filter_map(|rest| rest.split_once('=').map(|(name, _)| name.trim().to_string()))
+            .collect();
+        let mut rest = script.as_str();
+        while let Some(position) = rest.find("return ") {
+            rest = &rest[position + "return ".len()..];
+            let end = rest.find(';').unwrap_or(rest.len());
+            let value = rest[..end].trim();
+            rest = &rest[end..];
+            if value.starts_with('"') || value.is_empty() {
+                continue;
+            }
+            if !value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                continue;
+            }
+            // JS 关键字不是标识符引用。
+            if matches!(value, "true" | "false" | "null" | "undefined" | "NaN") {
+                continue;
+            }
+            assert!(
+                declared.iter().any(|name| name == value),
+                "PAC 脚本返回了未声明的标识符 {value:?}（ReferenceError → 全部连不上）"
+            );
+        }
     }
 }

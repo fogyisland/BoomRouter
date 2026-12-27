@@ -105,6 +105,38 @@
     而 PowerShell 控制台 GBK 解码会**吞掉换行**导致 `git diff` 看起来像「多行被合并」——
     排查文件字节问题要用 Node 读文件，别信控制台回显。
 
+### 2026-12-27 · PAC 脚本修复轮：规则模式 + GEO 模式三个真 bug（已完成，Up/ 已同步）
+
+- 用户反馈：「**只要启用了代理，访问某些国外 IP 的 HTTPS 就失败；取消代理就正常**」。
+  排查结论：不是网络问题，是**我们生成的 PAC 脚本本身有 bug**（用 Node 模拟 PAC 内置函数
+  拉真实 daemon 产出的脚本跑出来的）。
+- **Bug A（规则模式 PAC）**：`pac.rs` 里用了**裸标识符 `DIRECT`**，但脚本顶部没有
+  `var DIRECT = "DIRECT";` 声明（GEO 脚本有，规则脚本漏了）→ 命中**例外条目**或
+  **本地/私网地址**时抛 `ReferenceError: DIRECT is not defined` → **整段 PAC 评估失败** →
+  浏览器「连不上」。修复：顶部声明常量。
+- **Bug B（规则模式 PAC）**：对 **IP 字面量**无条件调用 `dnsResolve(host)`（还调了 4 次，
+  每个私网段一次）→ Firefox 对 IP 字面量 `dnsResolve` 会抛异常 → 整段 PAC 评估失败；
+  即使 Chrome 不抛也是 4 次无意义的同步 DNS 查询。修复：新增 `isIPv4Literal(host)` 短路，
+  字面量直接当 IP 用；域名只解析一次；例外 `ip:` 与 `ip:` 规则都改用已解析的 `ip` 变量。
+- **Bug C（GEO 模式 PAC，最严重）**：`geo.rs` 生成的 IP 表是**嵌套数组**
+  （`BYPASS_IPS = [[net,mask]]`、`CN_IPS = {1:[[net,mask],...]}`），而脚本里的遍历是
+  **扁平数组**（`i += 2`）→ `BYPASS_IPS[i]` 取到的是数组、`ToInt32` → 0 → 判定**恒为 false** →
+  **`inChina()` 与 `isBypassIp()` 永远返回 false** → 「非国内」模式实际变成「**全部走代理**」，
+  且 GEO 模式下的 IP 例外完全失效。修复：两张表都改成扁平 `[net,mask,...]`。
+  - 实证（修复前 → 修复后）：`inChina("114.114.114.114")` false→**true**、
+    `inChina("223.5.5.5")` false→**true**、`inChina("8.8.8.8")` false→false（境外正确）、
+    例外 IP `203.0.113.7` PROXY→**DIRECT**。
+  - **行为变更提醒**：「非国内」模式现在**真的**只把中国域名/IP 直连（之前一律走代理）。
+    需要某 IP 强制直连用「例外规则」`ip:<CIDR>`（例外优先级高于中国表）。
+- **踩坑：现有单测把这个 bug 锁死了** —— `geo.rs` 里断言 `var BYPASS_IPS = [[`，
+  等于在保护错误实现。已改成**结构断言**（扁平、无嵌套、元素数成偶数）。
+- 踩坑：`bypass ip:1.2.3.4` **必须带前缀**（`ip:1.2.3.4/32`），否则配置校验直接拒绝。
+- 踩坑：`build.ps1` 测试失败会**自动重试 8 次**，单测写错时日志刷屏 —— 先本地跑一次再进 build.ps1。
+- 复测工具：`D:\Temp\opencode\test-pac-ip-literal.js`（规则/GEO × Chrome 式/Firefox 式 dnsResolve
+  × IP 字面量/例外域名/例外 IP）、`test-geo-ip-table.js`（inChina/isBypassIp 真值表）。
+- 单测新增：`pac::tests` 3 个（DIRECT 声明 / 不解析 IP 字面量 / 无未声明标识符）、
+  `geo::tests` 2 个（扁平表 / net-mask 成对）；既有 5 个断言旧脚本文本的用例改成按性质断言。
+
 ### 2026-12-27 · TUN 绕过网段轮 + 系统例外修复（已完成，Up/ 已同步）
 
 - 诉求两条：① 做「自定义绕过网段」（流量**根本不进 TUN 设备**）；② 用户反馈
