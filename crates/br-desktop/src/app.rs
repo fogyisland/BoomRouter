@@ -71,6 +71,8 @@ pub struct DesktopApp {
     tray_rx: mpsc::Receiver<TrayEvent>,
     /// 是否由托盘「退出」触发的真实退出（避免被关闭拦截隐藏到托盘）。
     exiting: bool,
+    /// 首次隐藏到托盘时是否已弹过气泡提示（只弹一次）。
+    tray_balloon_shown: bool,
     /// 主题偏好文件（desktop.json）。
     prefs_path: PathBuf,
     /// 当前主题模式。
@@ -161,6 +163,7 @@ impl DesktopApp {
             event_rx,
             tray_rx,
             exiting: false,
+            tray_balloon_shown: false,
             prefs_path,
             theme_mode,
             page: Page::Nodes,
@@ -329,14 +332,31 @@ impl DesktopApp {
     }
 
     /// 关闭窗口时隐藏到托盘（除非已通过托盘菜单触发退出）。
+    ///
+    /// 托盘图标不可用时**绝不隐藏窗口**（否则进程会变成无法恢复的隐形进程），
+    /// 改为最小化到任务栏并在界面提示；托盘可用时首次隐藏弹一次气泡，
+    /// 避免图标被系统折叠在溢出区、用户以为程序退出了。
     fn intercept_close(&mut self, ctx: &Context) {
         if self.exiting {
             return;
         }
         let close_requested = ctx.input(|input| input.viewport().close_requested());
-        if close_requested {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        if !close_requested {
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        if crate::tray::is_ready() {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            if !self.tray_balloon_shown {
+                self.tray_balloon_shown = true;
+                crate::tray::show_balloon("BoomingRouter", "已最小化到托盘，代理继续在后台运行。");
+            }
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            self.notice = Some((
+                "系统托盘不可用，已改为最小化到任务栏（代理仍在后台运行）".to_string(),
+                Instant::now(),
+            ));
         }
     }
 

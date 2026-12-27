@@ -29,9 +29,11 @@ public partial class MainWindow
             };
             _tray.DoubleClick += (_, _) => ShowFromTray();
         }
-        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+        catch (Exception error)
         {
+            // 兜底捕获全部异常：托盘初始化失败不应让主窗口起不来。
             Debug.WriteLine($"tray init failed: {error.Message}");
+            _trayError = error.Message;
             _tray = null;
         }
     }
@@ -54,9 +56,22 @@ public partial class MainWindow
         }
         if (_tray is null)
         {
-            // 没有托盘图标时关闭窗口即退出，由 OnWindowClosed 统一清理
-            _exiting = true;
-            _ticker.Stop();
+            // 关闭时再试一次：启动瞬间 Explorer 可能尚未就绪，导致首次初始化失败。
+            InitializeTray();
+        }
+        if (_tray is null)
+        {
+            // 托盘确实不可用：最小化到任务栏而不是直接退出（点 X 不该让代理消失）。
+            // 退出请用窗口内的「退出 BoomingRouter」按钮。
+            e.Cancel = true;
+            if (!_trayFallbackNotified)
+            {
+                _trayFallbackNotified = true;
+                System.Windows.MessageBox.Show(this,
+                    $"系统托盘不可用（{_trayError}），窗口已最小化到任务栏。\n\n代理仍在后台运行；需要退出请还原窗口后点击「退出 BoomingRouter」。",
+                    "BoomingRouter", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            WindowState = WindowState.Minimized;
             return;
         }
         // 有托盘时关闭窗口只是最小化到托盘，代理继续在后台运行
@@ -67,6 +82,12 @@ public partial class MainWindow
             _balloonShown = true;
             _tray.ShowBalloonTip(1500, "BoomingRouter", "已最小化到托盘，代理继续在后台运行。", WinForms.ToolTipIcon.Info);
         }
+    }
+
+    /// <summary>窗口内「退出」按钮：托盘不可用时也能正常退出。</summary>
+    private async void OnExitClick(object sender, RoutedEventArgs e)
+    {
+        await ExitAsync();
     }
 
     private async Task ExitAsync()

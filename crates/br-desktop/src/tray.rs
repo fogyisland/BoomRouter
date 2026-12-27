@@ -4,13 +4,14 @@
 //! 非 Windows 平台提供空实现，返回 `None` 保持接口一致。
 
 #[cfg(windows)]
-pub use self::windows_impl::{register_ctx, set_web_url, spawn, TrayEvent};
+pub use self::windows_impl::{is_ready, register_ctx, set_web_url, show_balloon, spawn, TrayEvent};
 
 #[cfg(not(windows))]
-pub use self::other_impl::{register_ctx, set_web_url, spawn, TrayEvent};
+pub use self::other_impl::{is_ready, register_ctx, set_web_url, show_balloon, spawn, TrayEvent};
 
 #[cfg(windows)]
 mod windows_impl {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::OnceLock;
 
@@ -18,15 +19,15 @@ mod windows_impl {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        ShellExecuteW, Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, NIF_ICON,
-        NIF_MESSAGE, NIF_TIP,
+        ShellExecuteW, Shell_NotifyIconW, NIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        GetMessageW, GetCursorPos, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        TrackPopupMenu, TranslateMessage, HMENU, MENU_ITEM_FLAGS, MSG, SW_SHOWNORMAL,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, IDI_APPLICATION,
+        FindWindowW, GetMessageW, GetCursorPos, LoadIconW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, TrackPopupMenu, TranslateMessage, HMENU, MENU_ITEM_FLAGS, MSG,
+        SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, IDI_APPLICATION,
     };
 
     /// 托盘自定义消息基址。
@@ -43,6 +44,8 @@ mod windows_impl {
     static WEB_URL: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
     /// egui 上下文（窗口隐藏到托盘时用于立即唤醒 UI 线程处理 Show/Exit 事件）。
     static UI_CTX: OnceLock<egui::Context> = OnceLock::new();
+    /// 托盘图标是否已注册成功：UI 据此决定「关闭 = 隐藏到托盘」还是降级为最小化到任务栏。
+    static TRAY_READY: AtomicBool = AtomicBool::new(false);
 
     /// 注册 egui 上下文，便于托盘事件立即触发重绘。
     pub fn register_ctx(ctx: &egui::Context) {
@@ -63,6 +66,39 @@ mod windows_impl {
         let lock = WEB_URL.get_or_init(|| std::sync::Mutex::new(String::new()));
         if let Ok(mut guard) = lock.lock() {
             *guard = web_url.to_string();
+        }
+    }
+
+    /// 托盘图标是否可用（图标注册成功且消息循环在跑）。
+    pub fn is_ready() -> bool {
+        TRAY_READY.load(Ordering::SeqCst)
+    }
+
+    /// 弹出托盘气泡提示（仅在托盘图标可用时生效）。
+    ///
+    /// 从 UI 线程直接 `Shell_NotifyIconW(NIM_MODIFY)`：图标按 `hWnd + uID` 标识，
+    /// shell 自行串行化，不要求调用线程拥有该窗口。
+    pub fn show_balloon(title: &str, text: &str) {
+        if !is_ready() {
+            return;
+        }
+        unsafe {
+            let Ok(hwnd) = FindWindowW(w!("BoomingRouterTray"), PCWSTR::null()) else {
+                return;
+            };
+            if hwnd.0.is_null() {
+                return;
+            }
+            let mut data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_INFO,
+                ..Default::default()
+            };
+            set_wide(&mut data.szInfo, text);
+            set_wide(&mut data.szInfoTitle, title);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
         }
     }
 
@@ -137,11 +173,13 @@ mod windows_impl {
                 eprintln!("托盘图标注册失败: {error}");
                 return;
             }
+            TRAY_READY.store(true, Ordering::SeqCst);
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            TRAY_READY.store(false, Ordering::SeqCst);
             if let Err(error) = remove_tray_icon(hwnd) {
                 eprintln!("托盘图标移除失败: {error}");
             }
@@ -174,7 +212,7 @@ mod windows_impl {
                 hIcon: icon,
                 ..Default::default()
             };
-            set_tip(&mut data.szTip, "BoomingRouter");
+            set_wide(&mut data.szTip, "BoomingRouter");
             if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
                 return Err("Shell_NotifyIconW NIM_ADD failed".to_string());
             }
@@ -198,9 +236,10 @@ mod windows_impl {
         }
     }
 
-    /// 写入托盘 tooltip（UTF-16，截断到 127 字符，保证 NUL 结尾）。
-    fn set_tip(target: &mut [u16; 128], text: &str) {
-        let chars: Vec<u16> = text.encode_utf16().take(127).collect();
+    /// 写入定长 UTF-16 缓冲（截断到 len-1，保证 NUL 结尾）：tooltip 与气泡文本共用。
+    fn set_wide(target: &mut [u16], text: &str) {
+        let max = target.len().saturating_sub(1);
+        let chars: Vec<u16> = text.encode_utf16().take(max).collect();
         let len = chars.len();
         target[..len].copy_from_slice(&chars);
         target[len] = 0;
@@ -316,6 +355,14 @@ mod windows_impl {
 #[cfg(not(windows))]
 mod other_impl {
     use std::sync::mpsc;
+
+    /// 非 Windows 平台没有托盘。
+    pub fn is_ready() -> bool {
+        false
+    }
+
+    /// 非 Windows 平台没有托盘，气泡提示为空操作。
+    pub fn show_balloon(_title: &str, _text: &str) {}
 
     /// 托盘事件（非 Windows 平台无托盘，仅保留类型）。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -25,6 +25,8 @@ public partial class MainWindow : Window
     private bool _refreshing;
     private bool _exiting;
     private bool _balloonShown;
+    private bool _trayFallbackNotified;
+    private string _trayError = "";
     private bool _suppressNodeSelection;
     private int _tickCount;
     private string _currentStrategy = "manual";

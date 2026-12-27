@@ -90,6 +90,19 @@ $releaseDir = $script:lastBuildDir
 
 $profileDir = Join-Path $releaseDir 'x86_64-pc-windows-gnu\release'
 $upDir = Join-Path $root 'Up'
+
+# 占用预检：Up\ 下的 exe 被正在运行的客户端占用时，Remove-Item 会在「清空到一半」时失败，
+# 留下残缺的 Up/（曾发生：用户正在运行 Up\Windows\br-daemon.exe）。这里先检测并给出可读报错。
+$runningFromUp = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
+    $processPath = $null
+    try { $processPath = $_.Path } catch { $processPath = $null }
+    if ($processPath -and $processPath.StartsWith($upDir, [System.StringComparison]::OrdinalIgnoreCase)) { $_ }
+})
+if ($runningFromUp.Count -gt 0) {
+    $names = ($runningFromUp | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', '
+    throw "[package] Up\ 下的文件正被运行中的进程占用：$names。请先关闭 BoomingRouter 客户端 / br-daemon 后重试。"
+}
+
 if (Test-Path $upDir) {
     Remove-Item $upDir -Recurse -Force
 }

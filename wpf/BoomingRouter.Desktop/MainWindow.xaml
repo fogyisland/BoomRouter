@@ -49,6 +49,9 @@
                                         Style="{StaticResource SecondaryButton}"
                                         Content="重启" Click="OnRestartClick" IsEnabled="False" />
                             </Grid>
+                            <Button x:Name="ExitButton" Margin="0,8,0,0"
+                                    Style="{StaticResource SecondaryButton}"
+                                    Content="退出 BoomingRouter" Click="OnExitClick" />
                         </StackPanel>
                     </Border>
 
