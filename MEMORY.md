@@ -1,12 +1,14 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 10:15（设备端感知闭环轮完成，已提交）
+> 最后更新：2026-12-27 10:50（A~D 四轮全部完成并提交，Up/ 已同步）
 
 ## 下一步（候选，待用户定顺序）
 
-- 用户已选定 A~D 全做 + E 提交：**A 已完成并提交**；B（通知增强：单条已读/分页/邮件外发）、
-  C（备份增强：远端备份/恢复演练）、D（管理员补强：管理任意用户会话/广播触达查看）待做。
+- 用户此前选定 A~D 全做 + E 提交：**已全部完成**（A 设备端感知闭环、B 通知增强、
+  C 备份增强、D 管理员补强，均提交并同步 Up/）。
+- 候选方向（未排期）：br-relay 侧令牌校验下沉（当前纯 console 查库）、
+  邮件外发模板美化 / HTML 邮件、广播触达导出、会话异常登录提醒（新 IP/UA 通知）。
 - 未决：无。
 
 ## 环境与命令硬规则
@@ -20,12 +22,58 @@
 - **PowerShell 管道杀进程坑**：`node server.js ... | Select-Object -First N` 会在收满 N 行后
   终止上游（server 静默退出）。长驻进程用 shell 的 background 参数托管，不要接管道。
 - **PowerShell `node -e` 内联双引号转义会破坏命令**：复杂逻辑写 .js 文件再跑。
+- **console 端到端冒烟基建**：`D:\Temp\opencode\smoke-b.js`（通知/邮箱/SMTP，mock SMTP 全流程）、
+  `smoke-d.js`（会话/广播触达，用 `BR_CONSOLE_PORT` 环境变量换端口）、`run-all.js`（等端口编排）、
+  `contract-check.js`（网关错误契约）、`check-html-js.js`（index.html 内嵌 JS 语法提取检查）。
+  server 用 spawn 托管并 kill，避免 PowerShell 管道杀进程坑。
 - `vendor\wintun.dll` 缺失是已知**非阻塞**警告（打包时提示，需从 wintun.net 手动下载）。
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
 
-### 2026-12-27 · A 轮：设备端感知闭环（已完成，已提交，Up/ 已同步）
+### 2026-12-27 · B/C/D 轮：通知增强 + 备份增强 + 管理员补强（已完成，提交 `ac2e527`，Up/ 已同步）
+
+- `Up/` 更新时间：**2026/12/27 10:43:59，47 文件 / 124.6 MB**（较上轮 +1：console/mailer.js）。
+- 全部改动仅 console/（Rust 无改动，无 schema 破坏性变更；新列均走 `ensureColumns` 幂等迁移）：
+
+**B · 通知增强**
+1. 分页：`GET /api/my/notifications?limit=30&before_id=<游标>`，多取 1 条算 `has_more`；
+   routeApi 签名加 `query`（URLSearchParams）参数。前端「加载更早的通知」+ `notifPaged`
+   标记（翻过页后轮询只刷角标不重绘，避免打断浏览）。
+2. 邮件外发：新增 `console/mailer.js`（零依赖 SMTP：465 直连 TLS / 其余 STARTTLS /
+   `allow_plain` 明文 opt-in、LOGIN 认证、base64 正文、串行队列、单封 15s 超时）。
+   `notify.js` 加 `configureMailer` + `{ email: true }` opt-in（审批/资金/工单/管理员待办
+   共 14 处调用点），fire-and-forget 失败仅 warn。用户绑定邮箱：`POST /api/my/email`
+   （需密码确认；空 = 解绑；正则与 mailer 一致）；users 加 `email` 列，auth.js SELECT/返回
+   补 email（**坑：requireUser 的 user 是手工映射对象，加列必须同步改 auth.js SELECT 列表**）。
+3. 前端：账号安全区「通知邮箱」卡（登录/refreshUser 回填）+ 单条「标为已读」（乐观更新）。
+- 冒烟 `smoke-b.js`：mock SMTP（AUTH LOGIN 全流程）+ 25 断言全过（含广播不发邮件、
+  队列排空等待逻辑）。**关键坑：mailer 最初漏了 DATA 结束符 `.` —— 已修复
+  （`command(message + '\r\n.')`）；此 bug 曾导致 C3 假阳性（正文已记录但 deliver 超时）与
+  串行队列卡死，靠 mailer-repro.js 最小复现定位。**
+
+**C · 备份增强**（`console/backup.js` 全量重写）
+1. `--verify [--snapshot <path>]` 恢复演练：复制快照到临时目录（等价真实恢复）→
+  `PRAGMA integrity_check` → 必需表存在 + 活跃管理员账号断言 → 全表行数摘要 → 清理临时目录。
+  损坏快照正确报错退出非零（已验证）。
+2. `--remote <rclone target>` 或 `config.backup.remote`：db + config 副本 rclone copyto 上传；
+  rclone 未安装/上传失败均退出非零且本地快照保留（已验证）；config.sample.json 加示例段。
+
+**D · 管理员补强**
+1. 会话管理：`GET /api/admin/sessions`（全部会话 join users，含 current 标记）+
+  `POST /api/admin/sessions/revoke {token}`（禁下线当前会话 400；不存在 404；
+  审计 `admin_revoke_session`）。前端新 tab「用户登录会话」（`adminRevokeSession`，
+  与用户侧 `revokeSession` 命名区分）。
+2. 广播触达：notifications 加 `broadcast_id` 列；`notifyBroadcast` 生成 `bc_<ts>_<rand>`
+  写入每行；`GET /api/admin/broadcasts` 聚合（GROUP BY，read_count 统计）+
+  `?broadcast_id=` 明细（join users）。前端新 tab「广播触达」+ 用户级明细下钻。
+- 冒烟 `smoke-d.js`：17 断言全过（含 401/400/404 负向、审计、重新登录恢复）。
+
+- 门禁：clippy 0 error、全 workspace 467 测试 0 失败、console README 补 SMTP/backup/触达文档。
+- 坑：notifyAdmins 等 4 处中文模板串 edit 工具匹配失败 → node 迁移脚本 `fix-notifyadmins.js`
+  解决（全角字符/编码疑似根因）；PowerShell 内联正则/转义复杂操作一律写 .js 文件执行。
+
+### 2026-12-27 · A 轮：设备端感知闭环（已完成，提交 `7c02176`，Up/ 已同步）
 
 - `Up/` 更新时间：**2026/12/27 10:12:35，46 文件 / 124.6 MB**。
 - 问题：设备端 `ensure_success` 把 `{"error":"..."}` 原始 JSON 串当错误文案透传，
