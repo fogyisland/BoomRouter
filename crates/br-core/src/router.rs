@@ -356,6 +356,28 @@ impl Router {
         &self.rules
     }
 
+    /// 规则里是否存在需要「目标 IP」的匹配条件（`ip:` / `geoip:cn`）。
+    ///
+    /// 入站路径（SOCKS5 / HTTP）拿到的是**域名**而不是 IP，这类规则匹配不上；
+    /// 调用方据此决定要不要**按需解析**域名后再判定。
+    pub fn needs_ip(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| matches!(rule.matcher, Matcher::Ip(_) | Matcher::GeoCn))
+    }
+
+    /// 规则里是否存在需要「目标域名」的匹配条件（`domain:` / `full:` / `keyword:`）。
+    ///
+    /// TUN 路径只拿到 IP，这类规则匹配不上；调用方据此决定要不要**嗅探**域名。
+    pub fn needs_host(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            matches!(
+                rule.matcher,
+                Matcher::DomainFull(_) | Matcher::DomainSuffix(_) | Matcher::DomainKeyword(_)
+            )
+        })
+    }
+
     pub fn default_action(&self) -> Action {
         self.default_action
     }
@@ -612,6 +634,36 @@ mod tests {
             process: None,
         };
         assert_eq!(router.route(&remote), Action::Proxy);
+    }
+
+    #[test]
+    fn router_reports_whether_it_needs_ip_or_host() {
+        let ip_only = Router::new(
+            vec![Rule::new(Matcher::Ip(Cidr::parse("10.0.0.0/8").unwrap()), Action::Direct)],
+            Action::Proxy,
+        );
+        assert!(ip_only.needs_ip());
+        assert!(!ip_only.needs_host());
+
+        let host_only = Router::new(
+            vec![Rule::new(
+                Matcher::DomainSuffix("example.com".to_string()),
+                Action::Direct,
+            )],
+            Action::Proxy,
+        );
+        assert!(!host_only.needs_ip());
+        assert!(host_only.needs_host());
+
+        let geo_only = Router::new(
+            vec![Rule::new(Matcher::GeoCn, Action::Direct)],
+            Action::Proxy,
+        );
+        assert!(geo_only.needs_ip());
+
+        let empty = Router::new(vec![], Action::Proxy);
+        assert!(!empty.needs_ip());
+        assert!(!empty.needs_host());
     }
 
     #[test]

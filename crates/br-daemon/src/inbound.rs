@@ -127,6 +127,22 @@ async fn handle_connection(
         Address::Domain(domain) => (Some(domain.as_str()), None),
         Address::Ip(address) => (None, Some(*address)),
     };
+    // 按需解析：目标是域名、但规则里有 IP 维度条件（ip: / geoip:cn）时，
+    // 先解析出 IP 供判定使用；**实际连接仍用域名**（由节点在境外解析），
+    // 避免本地 DNS 污染影响连接目标。
+    let ip = match ip {
+        Some(address) => Some(address),
+        None => {
+            if runtime.router.needs_ip() {
+                match host {
+                    Some(domain) => state.resolve_for_routing(domain).await,
+                    None => None,
+                }
+            } else {
+                None
+            }
+        }
+    };
     // 按应用分流：识别发起连接的本地进程。
     let process = client_process_name(&stream, peer);
     let action = runtime.router.route(&Target {

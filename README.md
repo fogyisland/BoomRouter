@@ -524,7 +524,8 @@ bash scripts/check-router.sh armv7-unknown-linux-musleabihf
 
 ### 顺带说明两点
 
-- **SOCKS / HTTP 入站拿到的是域名而不是 IP** → `ip:` / `geoip:cn` 类规则对「域名目标」不生效（只有 IP 字面量目标才生效）。
+- **SOCKS / HTTP 入站拿到的是域名而不是 IP** → `ip:` / `geoip:cn` 类规则对「域名目标」**现在会按需解析后再判定**（仅当规则里确实有 IP 维度条件时才解析，无额外 DNS 开销）；
+  **实际连接仍使用域名**、由节点在境外解析 —— 本地 DNS 污染不会影响连接目标（语义对齐 sing-box 的 `action:"resolve"` + `route_only: true`）。
   三家的解法一致：**要么显式解析后再判定**（Xray `domainStrategy: IPIfNonMatch`、sing-box `action:"resolve"` + `route_only`），
   **要么在入站嗅探**（把连接目标改写成域名）。sing-box 的「默认不解析、需要时显式解析」模型最干净。
 - **PAC 的表达能力上限是技术固有限制**（`port:` / `process:` / IPv6 CIDR / `geoip:` 都无法表达），

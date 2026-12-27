@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -113,6 +114,17 @@ pub struct AppState {
     env: RwLock<EnvOverrides>,
     /// 程序代理启动器：pid → 被启动进程。
     pub launcher: crate::launcher::LauncherRegistry,
+    /// 共享 DNS 解析器（TUN 劫持与「按需解析」共用一份缓存）。
+    dns_resolver: RwLock<SharedDnsResolver>,
+}
+
+/// 共享 DNS 解析器：上游列表变化时重建。
+#[derive(Debug, Default)]
+struct SharedDnsResolver {
+    /// 构建当前解析器时使用的上游快照。
+    servers: Vec<String>,
+    /// 解析器实例（首次使用时创建）。
+    resolver: Option<Arc<br_core::dns::DnsResolver>>,
 }
 
 impl AppState {
@@ -149,6 +161,7 @@ impl AppState {
             shutdown_requested: AtomicBool::new(false),
             shutdown_notify: tokio::sync::Notify::new(),
             config_notify: tokio::sync::Notify::new(),
+            dns_resolver: RwLock::new(SharedDnsResolver::default()),
             pool: Arc::new(tokio::sync::Mutex::new(PoolSupervisor::new())),
             pool_snapshot: Mutex::new(PoolSnapshot::default()),
             current_profile: Mutex::new(current_profile),
@@ -165,6 +178,48 @@ impl AppState {
             guard.restore(&mut to_save);
         }
         to_save.save(&self.config_path)
+    }
+
+    /// 共享的 DNS 解析器（上游列表变化时重建）。
+    ///
+    /// TUN 的 DNS 劫持与路由层的「按需解析」共用同一个实例 → 同一份 TTL 缓存，
+    /// 同一个域名不会被重复查询。
+    pub fn dns_resolver(&self) -> Arc<br_core::dns::DnsResolver> {
+        let servers = self.runtime().config.dns_servers.clone();
+        let mut guard = match self.dns_resolver.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.resolver.is_none() || guard.servers != servers {
+            guard.servers = servers.clone();
+            guard.resolver = Some(Arc::new(br_core::dns::DnsResolver::new(servers)));
+        }
+        guard.resolver.clone().unwrap()
+    }
+
+    /// 为路由判定解析域名（按需）：优先 IPv4，失败退回任意地址族。
+    ///
+    /// 只用于**判定**（`ip:` / `geoip:cn` 规则匹配），
+    /// **实际连接仍使用域名**、由节点在境外解析 —— 本地 DNS 污染不会影响连接目标
+    /// （语义对齐 sing-box 的 `action:"resolve"` + `route_only: true`）。
+    pub async fn resolve_for_routing(&self, host: &str) -> Option<IpAddr> {
+        let resolver = self.dns_resolver();
+        match resolver.resolve_ipv4(host).await {
+            Ok(address) => {
+                let address = IpAddr::V4(address);
+                br_core::debug!("routing resolve {host} -> {address}");
+                Some(address)
+            }
+            Err(error) => {
+                // 解析失败意味着 ip:/geoip:cn 规则可能判错，值得用 info 提示。
+                br_core::info!("routing resolve of {host} failed: {error}");
+                resolver
+                    .resolve(host)
+                    .await
+                    .ok()
+                    .and_then(|records| records.into_iter().next())
+            }
+        }
     }
 
     /// 当前 `.env` 带来的端口覆盖（供设置接口提示用）。

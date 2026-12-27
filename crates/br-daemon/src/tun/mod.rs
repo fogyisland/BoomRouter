@@ -71,10 +71,8 @@ pub struct TunService {
     udp: HashMap<UdpKey, UdpEntry>,
     /// 适配器的网络配置（地址与路由），用于定期刷新回环规避路由。
     network: Option<Arc<tokio::sync::Mutex<network::Guard>>>,
-    /// 共享 DNS 解析器（带缓存）；`dns` 配置变化时重建。
+    /// 共享 DNS 解析器（带缓存）；与路由层的「按需解析」共用同一份实例。
     dns: Arc<DnsResolver>,
-    /// 构建当前 `dns` 解析器时使用的上游快照。
-    dns_servers: Vec<String>,
 }
 
 /// 启动 TUN 服务：设备线程负责收发 IP 包，异步任务负责协议处理。
@@ -124,7 +122,6 @@ pub fn spawn(
         udp: HashMap::new(),
         network,
         dns: Arc::new(DnsResolver::new(Vec::new())),
-        dns_servers: Vec::new(),
     };
     tokio::spawn(async move {
         let mut service = service;
@@ -396,11 +393,8 @@ impl TunService {
 
     /// 返回共享的 DNS 解析器；`dns` 配置变化时用新上游重建（热生效）。
     fn shared_dns_resolver(&mut self) -> Arc<DnsResolver> {
-        let servers = self.state.runtime().config.dns_servers.clone();
-        if servers != self.dns_servers {
-            self.dns_servers = servers.clone();
-            self.dns = Arc::new(DnsResolver::new(servers));
-        }
+        // 统一走 AppState 的共享解析器：TUN 劫持与路由层按需解析共用缓存。
+        self.dns = self.state.dns_resolver();
         Arc::clone(&self.dns)
     }
 
@@ -870,7 +864,6 @@ mod tests {
             udp: HashMap::new(),
             network: None,
             dns: Arc::new(DnsResolver::new(Vec::new())),
-            dns_servers: Vec::new(),
         };
 
         let client_ip = [10, 0, 0, 2];

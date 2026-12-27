@@ -165,6 +165,32 @@
        解决「SOCKS/HTTP 入站只有域名 → `ip:`/`geoip:cn` 规则不生效」。
     两者可合并做：路由层加一个「按需解析 + 缓存」的中间层。
   - 完整报告要点见 README 新增章节；官方链接见该章节表格。
+### 2026-12-27 · A 轮：路由层「按需解析」（已修，Up/ 已同步）
+
+- 目标：补上「入站只有域名 → `ip:` / `geoip:cn` 规则匹配不上」的维度错配。
+  语义对齐 sing-box 的 `action:"resolve"` + `route_only: true`。
+- 实现：
+  - `br-core/src/router.rs`：`Router::needs_ip()` / `needs_host()` ——
+    「规则里有没有需要目标 IP / 目标域名的条件」，调用方据此决定要不要解析 / 嗅探。
+  - `br-daemon/src/state.rs`：**共享 DNS 解析器**（`AppState::dns_resolver()`，上游列表变化时重建）
+    + `resolve_for_routing(host)`：优先 IPv4，失败退回任意地址族。
+    TUN 的 DNS 劫持与路由层按需解析**共用同一个实例** → 同一份 TTL 缓存。
+  - `br-daemon/src/inbound.rs`：SOCKS5 / HTTP 入站，目标是域名且 `needs_ip()` 为真时
+    **先解析出 IP 供判定**，**实际连接仍用域名**（由节点在境外解析）。
+  - `br-daemon/src/tun/mod.rs`：TUN 改用共享解析器，去掉自己那份。
+- 效果：`ip:` / `geoip:cn` / 例外名单里的 `ip:<CIDR>` 现在能匹配**域名目标**了
+  （SOCKS5 / HTTP 入站）。**没有 IP 维度规则时零 DNS 开销**（needs_ip=false → 不解析）。
+- 验证（`check-a-resolve-on-demand.js`，全本地：起 127.0.0.1:53 的 DNS 服务器把 test.local
+  答成本机局域网 IP）：
+  | 配置 | 解析 | DNS 查询数 | 路由 |
+  | --- | --- | --- | --- |
+  | `rule ip:<本机IP>/32 direct` | Some(<本机IP>) | 2 | ✔ Direct（规则命中） |
+  | 不写 ip 规则 | 无解析 | 0 | ✔ Proxy（没命中，且零开销） |
+- 踩坑（**测试脚本自身**，不是产品问题）：
+  ① 应答记录的 name 字段只能是 QNAME，我错写成了「整个 question（含 QTYPE/QCLASS）」→ 解析失败；
+  ② IPv4 的 RDATA 是 4 字节，我却用 `writeUInt16BE` 写 → 解析出 0.0.0.0；
+  ③ 直连路径用**系统解析器**连域名（不是我们配置的 `dns`）→ 本地测试域名必然连不上，
+     所以断言要看**路由判定**（日志里的 direct/proxy），不能要求最终连通。
 ### 2026-12-27 · 全仓审计轮：例外名单在内核路由完全失效（已修，Up/ 已同步）
 
 - 起因：用户要求「扫描下还有什么坑留下的，顺便对齐下其他 github 上的」。
