@@ -1,12 +1,14 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 10:50（A~D 四轮全部完成并提交，Up/ 已同步）
+> 最后更新：2026-12-27 11:50（A~D 四轮 + 全平台产物重建同步完成并提交）
 
 ## 下一步（候选，待用户定顺序）
 
 - 用户此前选定 A~D 全做 + E 提交：**已全部完成**（A 设备端感知闭环、B 通知增强、
   C 备份增强、D 管理员补强，均提交并同步 Up/）。
+- **产物陈旧坑已排雷**：A 轮 Rust 改动曾未进入 Linux 路由器 / Android 产物（12-26 构建），
+  2026-12-27 已重建三架构 musl + 三 ABI so + APK 并重新同步（见硬规则「产物重建顺序」）。
 - 候选方向（未排期）：br-relay 侧令牌校验下沉（当前纯 console 查库）、
   邮件外发模板美化 / HTML 邮件、广播触达导出、会话异常登录提醒（新 IP/UA 通知）。
 - 未决：无。
@@ -15,6 +17,23 @@
 
 - **所有构建/测试/打包必须带 `-Direct`**：git 全局代理 `http://127.0.0.1:10810` 已失效，直连 crates.io 正常。
 - 打包同步：`.\scripts\package.ps1 -Direct`（脚本自带质量门禁：clippy → test → release build → 同步 `Up/`）。
+- **产物重建顺序（关键坑）**：`package.ps1` 只**拷贝** `dist/` 产物，**不重建** Linux 路由器与 Android。
+  凡 Rust 代码有改动，必须先依次跑：
+  ① `wsl -e bash ./scripts/build-router.sh`（三架构 musl，产物 `dist/router/<triple>/`）
+  ② `.\scripts\build-android.ps1`（三 ABI so → `android/app/src/main/jniLibs/`）
+  ③ `powershell -ExecutionPolicy Bypass -File D:\packageAPK\package-apk.ps1 -ProjectDir E:\ToolDevelop\BoomingRouter\android -BuildType release -OutputFile E:\ToolDevelop\BoomingRouter\dist\android\BoomingRouter.apk`
+  ④ 再跑 `package.ps1 -Direct`。核对产物新鲜度看 `dist/router/*/br-daemon` 与 APK 的 LastWriteTime
+  是否晚于最近一次 Rust 提交；哈希复核脚本：`D:\Temp\opencode\verify-up-sync.js`（console+Windows+RelayServer）
+  与 `verify-up-router-android.js`（Linux+BE6500 tar.gz+APK）。
+- **Windows 门禁编译不到 Linux-only 代码**：`br-daemon/src/tun/network.rs` 的 `mod linux` 块
+  （`#[cfg(target_os = "linux")]`，Android 目标也走 `all(unix, not(target_os="linux"))` 分支不编译）
+  只在 WSL 交叉构建时才检查——改动此类文件必须跑一次 `build-router.sh` 验证。
+  历史：2026-12-27 曾因两处 `&self.bypass` 遍历中调用 `&mut self` 方法 E0502 失败
+  （已修复：先 `collect` 待删列表 / `std::mem::take` 掏空再遍历，提交 `cbfb77c`）。
+- **已知 flaky 测试**：`protocol::anytls::tests::large_writes_reach_the_wire_complete_and_in_order`
+  （padding waste frame 时序敏感）偶发首跑失败、重跑即过；build.ps1 自动重试 8 次，非阻塞。
+- **瞬时文件锁 os error 32**：Windows 下 cargo 编译/测试偶发目标文件被占用
+  （杀毒/索引服务），build.ps1 自动 30s 重试即可，无需干预。
 - **PowerShell 传参坑**：`.\scripts\build.ps1` 的 param 块会把裸 `--`/`-D`/`-p` 吞掉当参数绑定，
   必须加引号：`.\scripts\build.ps1 -Direct test '-p' br-core '--test' pool_client`；
   clippy 透传：`... clippy --workspace --all-targets '--' '-D' warnings`。
@@ -33,8 +52,10 @@
 
 ### 2026-12-27 · B/C/D 轮：通知增强 + 备份增强 + 管理员补强（已完成，提交 `ac2e527`，Up/ 已同步）
 
-- `Up/` 更新时间：**2026/12/27 10:43:59，47 文件 / 124.6 MB**（较上轮 +1：console/mailer.js）。
-- 全部改动仅 console/（Rust 无改动，无 schema 破坏性变更；新列均走 `ensureColumns` 幂等迁移）：
+- `Up/` 更新时间：**2026/12/27 11:45:15，47 文件 / 132.6 MB**（含 A 轮后重建的
+  Linux 三架构 musl、Android 三 ABI APK、`tun/network.rs` 借用修复 `cbfb77c`；
+  体积较 124.6 MB 增长主要来自新 APK 与新 Linux 二进制）。
+- 全部改动仅 console/（Rust 无 schema 变更；新列均走 `ensureColumns` 幂等迁移）：
 
 **B · 通知增强**
 1. 分页：`GET /api/my/notifications?limit=30&before_id=<游标>`，多取 1 条算 `has_more`；
