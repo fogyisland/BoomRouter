@@ -4,10 +4,14 @@
 //! 非 Windows 平台提供空实现，返回 `None` 保持接口一致。
 
 #[cfg(windows)]
-pub use self::windows_impl::{is_ready, register_ctx, set_web_url, show_balloon, spawn, TrayEvent};
+pub use self::windows_impl::{
+    is_ready, register_ctx, set_tooltip, set_web_url, show_balloon, spawn, TrayEvent,
+};
 
 #[cfg(not(windows))]
-pub use self::other_impl::{is_ready, register_ctx, set_web_url, show_balloon, spawn, TrayEvent};
+pub use self::other_impl::{
+    is_ready, register_ctx, set_tooltip, set_web_url, show_balloon, spawn, TrayEvent,
+};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -45,6 +49,8 @@ mod windows_impl {
     static EVENT_TX: OnceLock<mpsc::Sender<TrayEvent>> = OnceLock::new();
     /// 网页管理面板 URL（来自 BOOMRouter.conf 的 api 地址，启动时注入）。
     static WEB_URL: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
+    /// 托盘悬浮提示（当前代理地址与端口）。
+    static TOOLTIP: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
     /// egui 上下文（窗口隐藏到托盘时用于立即唤醒 UI 线程处理 Show/Exit 事件）。
     static UI_CTX: OnceLock<egui::Context> = OnceLock::new();
     /// 托盘图标是否已注册成功：UI 据此决定「关闭 = 隐藏到托盘」还是降级为最小化到任务栏。
@@ -127,6 +133,38 @@ mod windows_impl {
         let lock = WEB_URL.get_or_init(|| std::sync::Mutex::new(String::new()));
         if let Ok(mut guard) = lock.lock() {
             *guard = web_url.to_string();
+        }
+    }
+
+    /// 更新托盘**悬浮提示**（鼠标停在图标上时显示）。
+    ///
+    /// 例如「代理 127.0.0.1:10808 / 全局 · 节点 香港 B04」。
+    /// 内部走 `Shell_NotifyIconW(NIM_MODIFY)`（只带 `NIF_TIP`，不碰图标本身）。
+    pub fn set_tooltip(text: &str) {
+        let lock = TOOLTIP.get_or_init(|| std::sync::Mutex::new(String::new()));
+        if let Ok(mut guard) = lock.lock() {
+            *guard = text.to_string();
+        }
+        if !is_ready() {
+            return;
+        }
+        unsafe {
+            let Ok(hwnd) = FindWindowW(w!("BOOMRouterDesktopTray"), PCWSTR::null()) else {
+                return;
+            };
+            if hwnd.0.is_null() {
+                return;
+            }
+            let mut data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                // 只带 NIF_TIP：只改悬浮提示，不影响图标与回调消息。
+                uFlags: NIF_TIP,
+                ..Default::default()
+            };
+            set_wide(&mut data.szTip, text);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
         }
     }
 
@@ -460,6 +498,9 @@ mod other_impl {
     pub fn register_ctx(_ctx: &egui::Context) {}
 
     pub fn set_web_url(_web_url: &str) {}
+
+    /// 非 Windows 平台没有托盘，悬浮提示为空操作。
+    pub fn set_tooltip(_text: &str) {}
 
     /// 非 Windows 平台没有 Shell_NotifyIcon，明确不支持。
     pub fn spawn(web_url: &str) -> mpsc::Receiver<TrayEvent> {

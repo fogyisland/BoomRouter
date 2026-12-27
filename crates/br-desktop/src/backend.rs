@@ -385,6 +385,8 @@ async fn poll_once(
             push_event(event_tx, ctx, UiEvent::Nodes(nodes.clone()));
             push_event(event_tx, ctx, UiEvent::Stats(*stats));
             push_event(event_tx, ctx, UiEvent::SysProxy(sysproxy.clone()));
+            // 托盘悬浮提示：当前代理地址与端口。
+            crate::tray::set_tooltip(&tray_tooltip(status, sysproxy));
             // 旁路探测结果一并带上；老版本 daemon 没有该端点时静默忽略。
             if let Ok(extra) = client.extra_probe().await {
                 push_event(event_tx, ctx, UiEvent::ExtraProbe(extra));
@@ -428,6 +430,8 @@ async fn poll_once(
             true
         }
         _ => {
+            // daemon 不可达时，悬浮提示改成「未连接」。
+            crate::tray::set_tooltip("BOOMRouter · 未连接守护进程");
             if !was_offline {
                 let reason = first_error(&status, &nodes, &stats, &sysproxy);
                 eprintln!("[backend] poll failed: {reason}");
@@ -440,6 +444,23 @@ async fn poll_once(
             false
         }
     }
+}
+
+/// 托盘悬浮提示文本：当前代理地址与端口 + 模式 + 选中节点。
+fn tray_tooltip(status: &StatusSnapshot, sysproxy: &SysProxySnapshot) -> String {
+    let mode = match sysproxy.mode.as_str() {
+        "global" => "全局",
+        "pac" => "规则",
+        "geo" => "非国内",
+        _ => "已关闭",
+    };
+    let listen = if status.listen.is_empty() {
+        "(未知)".to_string()
+    } else {
+        status.listen.clone()
+    };
+    let node = status.effective.as_deref().unwrap_or("-");
+    format!("代理 {listen}\r\n{mode} · 节点 {node}")
 }
 
 /// 取第一个错误信息用于提示。
@@ -1382,4 +1403,38 @@ async fn offline_update_subscriptions(
             .collect(),
     };
     Ok((offline_nodes_snapshot(&config), subs, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_tooltip_shows_proxy_address_and_port() {
+        let status = StatusSnapshot {
+            listen: "127.0.0.1:10808".to_string(),
+            effective: Some("香港 B04".to_string()),
+            ..StatusSnapshot::default()
+        };
+        let sysproxy = SysProxySnapshot {
+            mode: "global".to_string(),
+            pac_url: None,
+        };
+        let text = tray_tooltip(&status, &sysproxy);
+        // 悬浮提示必须带上代理地址与端口。
+        assert!(text.contains("127.0.0.1:10808"), "{text}");
+        assert!(text.contains("全局"), "{text}");
+        assert!(text.contains("香港 B04"), "{text}");
+
+        // 非国内模式的名字也要对。
+        let geo = SysProxySnapshot {
+            mode: "geo".to_string(),
+            pac_url: None,
+        };
+        assert!(tray_tooltip(&status, &geo).contains("非国内"));
+
+        // 监听地址缺失时给出占位，不能空着。
+        let empty = StatusSnapshot::default();
+        assert!(tray_tooltip(&empty, &sysproxy).contains("(未知)"));
+    }
 }

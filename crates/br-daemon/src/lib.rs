@@ -186,7 +186,8 @@ fn start_tray(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
 
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<win::tray::TrayAction>();
     let options = win::tray::TrayOptions {
-        tip: format!("BOOMRouter (面板 http://{api}/ui)"),
+        // 悬浮提示带上**当前代理地址与端口**（面板地址放第二行）。
+        tip: format!("BOOMRouter · 代理 {listen}\r\n面板 http://{api}/ui"),
         panel_url: format!("http://{api}/ui"),
     };
     let thread_state = tray_state.clone();

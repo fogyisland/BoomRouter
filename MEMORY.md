@@ -1,7 +1,8 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 23:10（节点来源扩展轮 + 例外即时生效修复，Up/ 已同步，提交 `0fd20eb`）
+> 最后更新：2026-12-27 23:45（节点来源扩展 + 例外即时生效 + 例外独立文件 + 托盘悬浮提示，
+> 提交 `0fd20eb` / `19a32fd` / 待提交的托盘轮）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -21,6 +22,8 @@
   裸 IP 例外归一成 `/32`；daemon 不再抢别的实例的系统代理。
 - 候选方向（未排期）：① TUN 嗅探 SNI/HTTP Host（fake-ip 已覆盖大部分场景）② 域名规则集（geosite 等价）
   ③ 策略组/负载均衡（select/url-test/fallback/load-balance）④ DoH（需先给 http_client 补 HTTP/2）。
+- **托盘悬浮提示已加**（2026-12-27）：悬停图标显示「代理 127.0.0.1:10808 / 全局 · 节点 XXX」，
+  daemon 不可达时显示「未连接守护进程」。
 - 未决：无。
 
 ## 环境与命令硬规则
@@ -67,6 +70,21 @@
   `smoke-d.js`（会话/广播触达，用 `BR_CONSOLE_PORT` 环境变量换端口）、`run-all.js`（等端口编排）、
   `contract-check.js`（网关错误契约）、`check-html-js.js`（index.html 内嵌 JS 语法提取检查）。
   server 用 spawn 托管并 kill，避免 PowerShell 管道杀进程坑。
+- **清理测试进程务必按 PID 精确杀**（2026-12-27 踩坑）：用
+  `Get-Process BOOMRouter-daemon | Where-Object { $_.Path -like "*BoomingRouter*" }` 会把
+  仓库里的 `E:\ToolDevelop\BoomingRouter\Up\Windows\BOOMRouter-daemon.exe` 也一起杀掉——
+  **用户本机正在跑的 `D:\BoomingRouter\BOOMRouter-daemon.exe` 被误杀**（代理当场断）。
+  正确做法：`Get-CimInstance Win32_Process -Filter "Name LIKE 'BOOMRouter%'"` 看 CommandLine，
+  只按**确认过的 PID** 结束；误杀后恢复：`Start-Process D:\BoomingRouter\BOOMRouter-daemon.exe
+  -ArgumentList "--config","D:\BoomingRouter\BOOMRouter.conf" -WorkingDirectory D:\BoomingRouter`。
+- **PowerShell 脚本要纯 ASCII 或带 UTF-8 BOM**：PS 5.1 没有 BOM 时按 ANSI(GBK) 解码，
+  脚本里的中文注释会让后面的**单引号配对错乱**（报「缺少 using 指令」「参数为空」）。
+  写 .ps1 时用纯英文，或用 Node 写文件时加 `\uFEFF` 前缀。
+- **UI Automation 读托盘 tooltip 在本机不可行**（Win11 + 多显示器）：通知区域图标在
+  「显示隐藏的图标」XAML 溢出面板里，UIA 遍历拿不到它们的 Name（托盘 tooltip 本来就是 Name）；
+  `Shell_TrayWnd` 下能读到 chevron 按钮（name=显示隐藏的图标，AutomationId=SystemTrayIcon）
+  并能 Invoke 打开面板，但面板内元素仍不暴露名字 → 只能靠用户肉眼确认。
+  托盘 tooltip 更新走 `Shell_NotifyIconW(NIM_MODIFY)`（与已验证可用的气泡提示同一路径）。
 - **测试实例绝不能改系统代理**（2026-12-27 踩坑）：daemon 在 `POST /proxy-bypass/set` 后会
   「重新应用」系统代理（PAC 写 `AutoConfigURL`、全局写 `ProxyServer`）——**测试实例会把用户正在用的
   AutoConfigURL 顶成自己的端口**，进程一停浏览器就再也取不到 PAC 脚本，PAC 与 GEO（非国内）两种模式
