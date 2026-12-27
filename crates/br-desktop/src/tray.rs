@@ -24,10 +24,12 @@ mod windows_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        FindWindowW, GetMessageW, GetCursorPos, LoadIconW, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, TrackPopupMenu, TranslateMessage, HMENU, MENU_ITEM_FLAGS, MSG,
-        SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
-        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, IDI_APPLICATION,
+        FindWindowW, GetMessageW, GetCursorPos, LoadIconW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HMENU,
+        MENU_ITEM_FLAGS, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, CS_DBLCLKS,
+        IDI_APPLICATION,
     };
 
     /// 托盘自定义消息基址。
@@ -83,7 +85,7 @@ mod windows_impl {
             return;
         }
         unsafe {
-            let Ok(hwnd) = FindWindowW(w!("BoomingRouterTray"), PCWSTR::null()) else {
+            let Ok(hwnd) = FindWindowW(w!("BoomingRouterDesktopTray"), PCWSTR::null()) else {
                 return;
             };
             if hwnd.0.is_null() {
@@ -138,8 +140,12 @@ mod windows_impl {
                     return;
                 }
             };
-            let class_name = w!("BoomingRouterTray");
+            // 桌面端专用类名：br-daemon 的托盘类名同为 BoomingRouterTray，
+            // 跨进程 FindWindowW 会命中守护进程的窗口（气泡提示会打到错误图标上）。
+            let class_name = w!("BoomingRouterDesktopTray");
             let class = WNDCLASSW {
+                // CS_DBLCLKS：不注册该类样式，系统永远不会发 WM_LBUTTONDBLCLK（双击只会被当成两次单击）。
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(tray_wnd_proc),
                 hInstance: instance.into(),
                 lpszClassName: class_name,
@@ -212,7 +218,7 @@ mod windows_impl {
                 hIcon: icon,
                 ..Default::default()
             };
-            set_wide(&mut data.szTip, "BoomingRouter");
+            set_wide(&mut data.szTip, "BoomingRouter 桌面端");
             if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
                 return Err("Shell_NotifyIconW NIM_ADD failed".to_string());
             }
@@ -256,31 +262,21 @@ mod windows_impl {
             TRAY_CALLBACK => {
                 // 托盘回调：lparam 低位是鼠标消息，wparam 是图标 ID。
                 // 左键单击 / 双击唤出主窗口；右键弹菜单。
+                // WM_CONTEXTMENU 必须一并处理：新版 Windows 任务栏在不少环境下只发它、不发 WM_RBUTTONUP。
                 let mouse = (lparam.0 as u32) & 0xFFFF;
                 if mouse == WM_LBUTTONUP || mouse == WM_LBUTTONDBLCLK {
                     send_tray_event(TrayEvent::Show);
-                } else if mouse == WM_RBUTTONUP {
-                    show_context_menu(hwnd);
+                } else if mouse == WM_RBUTTONUP || mouse == WM_CONTEXTMENU {
+                    let chosen = show_context_menu(hwnd);
+                    if chosen != 0 {
+                        handle_menu_command(hwnd, chosen);
+                    }
                 }
                 LRESULT(0)
             }
             WM_COMMAND => {
-                let item = (wparam.0 & 0xFFFF) as u16;
-                match item {
-                    MENU_SHOW => send_tray_event(TrayEvent::Show),
-                    MENU_WEB => open_web_panel(),
-                    MENU_EXIT => {
-                        let _ = remove_tray_icon(hwnd);
-                        send_tray_event(TrayEvent::Exit);
-                        PostQuitMessage(0);
-                        // 若主窗口处于隐藏状态导致 eframe 未立即退出，1.5s 后兜底结束进程（留足停止 daemon 的时间）。
-                        std::thread::spawn(|| {
-                            std::thread::sleep(std::time::Duration::from_millis(1500));
-                            std::process::exit(0);
-                        });
-                    }
-                    _ => {}
-                }
+                // 兜底：未使用 TPM_RETURNCMD 的路径仍会走 WM_COMMAND。
+                handle_menu_command(hwnd, (wparam.0 & 0xFFFF) as u16);
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -318,13 +314,36 @@ mod windows_impl {
         }
     }
 
-    /// 弹出右键菜单；菜单命令经 WM_COMMAND 回到窗口过程。
-    unsafe fn show_context_menu(hwnd: HWND) {
+    /// 处理菜单命令（右键菜单经 TPM_RETURNCMD 直接返回，或经 WM_COMMAND 回调）。
+    unsafe fn handle_menu_command(hwnd: HWND, item: u16) {
+        match item {
+            MENU_SHOW => send_tray_event(TrayEvent::Show),
+            MENU_WEB => open_web_panel(),
+            MENU_EXIT => {
+                let _ = remove_tray_icon(hwnd);
+                send_tray_event(TrayEvent::Exit);
+                PostQuitMessage(0);
+                // 若主窗口处于隐藏状态导致 eframe 未立即退出，1.5s 后兜底结束进程（留足停止 daemon 的时间）。
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    std::process::exit(0);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// 弹出右键菜单并返回选中的命令 ID（0 = 用户取消或创建失败）。
+    ///
+    /// - `TPM_RETURNCMD`：直接拿返回值派发，不依赖 WM_COMMAND（隐藏窗口未获前台时命令会丢）。
+    /// - `TPM_RIGHTBUTTON`：菜单项响应右键。
+    /// - 菜单关闭后补发 `WM_NULL`：不补会出现「菜单残留 / 下次弹不出来」的经典问题。
+    unsafe fn show_context_menu(hwnd: HWND) -> u16 {
         let menu: HMENU = match CreatePopupMenu() {
             Ok(menu) => menu,
             Err(error) => {
                 eprintln!("托盘菜单创建失败: {error}");
-                return;
+                return 0;
             }
         };
         let append_result = AppendMenuW(menu, MENU_ITEM_FLAGS(0u32), MENU_SHOW as usize, w!("显示主窗口"))
@@ -333,22 +352,24 @@ mod windows_impl {
         if let Err(error) = append_result {
             eprintln!("托盘菜单填充失败: {error}");
             let _ = DestroyMenu(menu);
-            return;
+            return 0;
         }
         let mut point = POINT::default();
         let _ = GetCursorPos(&mut point);
         // TrackPopupMenu 需要前台窗口才能正确接收点击关闭。
         let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
+        let chosen = TrackPopupMenu(
             menu,
-            TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+            TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
             point.x,
             point.y,
             Some(0),
             hwnd,
             None,
         );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+        (chosen.0 as i64 & 0xFFFF) as u16
     }
 }
 

@@ -317,6 +317,8 @@ impl DesktopApp {
         while let Ok(event) = self.tray_rx.try_recv() {
             match event {
                 TrayEvent::Show => {
+                    // 托盘唤出：先解除最小化再显示，避免窗口停在最小化状态。
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
