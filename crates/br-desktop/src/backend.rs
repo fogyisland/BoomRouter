@@ -211,9 +211,7 @@ async fn loop_body(
             Err(mpsc::TryRecvError::Disconnected)
         ) {
             if daemon.is_child_alive() {
-                let _ = client.shutdown().await;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                daemon.kill_and_wait();
+                shutdown_daemon(&client, &mut daemon).await;
             }
             return;
         }
@@ -251,9 +249,7 @@ async fn loop_body(
             Err(mpsc::TryRecvError::Disconnected)
         ) {
             if daemon.is_child_alive() {
-                let _ = client.shutdown().await;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                daemon.kill_and_wait();
+                shutdown_daemon(&client, &mut daemon).await;
             }
             return;
         }
@@ -340,15 +336,25 @@ async fn start_daemon_and_wait(
     false
 }
 
+/// 停止守护进程：先取消系统代理「代理」那一行的勾选，再请求优雅退出，
+/// 留出时间让守护进程自己清理注册表，最后才强杀。
+async fn shutdown_daemon(client: &DaemonClient, daemon: &mut DaemonManager) {
+    // 显式关系统代理：不依赖守护进程能否及时退出，Windows 的代理设置必须清干净
+    // （否则 PAC 脚本地址失效会回落到「自动代理」）。
+    let _ = client.set_proxy_mode("off").await;
+    let _ = client.shutdown().await;
+    // 守护进程退出时会再清一次（幂等）；留足时间让它写完注册表，避免中途被强杀留下脏状态。
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    daemon.kill_and_wait();
+}
+
 async fn stop_daemon_and_wait(
     client: &DaemonClient,
     daemon: &mut DaemonManager,
     event_tx: &mpsc::Sender<UiEvent>,
     ctx: &Context,
 ) {
-    let _ = client.shutdown().await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    daemon.kill_and_wait();
+    shutdown_daemon(client, daemon).await;
     push_event(event_tx, ctx, UiEvent::DaemonState(false));
     push_event(event_tx, ctx, UiEvent::Notice("代理已停止".to_string()));
 }

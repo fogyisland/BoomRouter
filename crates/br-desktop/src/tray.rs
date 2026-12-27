@@ -15,7 +15,7 @@ mod windows_impl {
     use std::sync::mpsc;
     use std::sync::OnceLock;
 
-    use windows::core::{w, PCWSTR};
+    use windows::core::{w, BOOL, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
@@ -24,12 +24,13 @@ mod windows_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        FindWindowW, GetMessageW, GetCursorPos, LoadIconW, PostMessageW, PostQuitMessage,
-        RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HMENU,
-        MENU_ITEM_FLAGS, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, CS_DBLCLKS,
-        IDI_APPLICATION,
+        EnumWindows, FindWindowW, GetMessageW, GetCursorPos, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, LoadIconW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HMENU,
+        MENU_ITEM_FLAGS, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        CS_DBLCLKS, IDI_APPLICATION,
     };
 
     /// 托盘自定义消息基址。
@@ -52,6 +53,64 @@ mod windows_impl {
     /// 注册 egui 上下文，便于托盘事件立即触发重绘。
     pub fn register_ctx(ctx: &egui::Context) {
         let _ = UI_CTX.set(ctx.clone());
+    }
+
+    /// 主窗口标题（与 eframe::run_native / ViewportBuilder 保持一致）。
+    const MAIN_WINDOW_TITLE: &str = "BoomingRouter";
+
+    /// 在**本进程内**按标题查找主窗口句柄。
+    ///
+    /// 用 EnumWindows + GetWindowThreadProcessId 过滤当前进程，避免命中同名窗口
+    /// （例如 WPF 客户端的主窗口标题也是 BoomingRouter）。
+    fn find_main_window() -> Option<HWND> {
+        struct Search {
+            pid: u32,
+            title: Vec<u16>,
+            found: Option<HWND>,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let search = &mut *(lparam.0 as *mut Search);
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != search.pid {
+                return BOOL(1);
+            }
+            let mut buffer = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut buffer);
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buffer[..len as usize]);
+                if title == String::from_utf16_lossy(&search.title) {
+                    search.found = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut search = Search {
+            pid: std::process::id(),
+            title: MAIN_WINDOW_TITLE.encode_utf16().collect(),
+            found: None,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut search as *mut Search as isize));
+        }
+        search.found
+    }
+
+    /// 直接把主窗口显示出来。
+    ///
+    /// 必须走 Win32 而不是 egui 的 viewport 命令：窗口被隐藏后 paint 事件停止，
+    /// eframe 不再执行 App::update()，UI 线程收不到托盘事件，egui 命令永远发不出去。
+    fn show_main_window() {
+        let Some(hwnd) = find_main_window() else {
+            return;
+        };
+        unsafe {
+            let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 
     fn send_tray_event(event: TrayEvent) {
@@ -265,6 +324,8 @@ mod windows_impl {
                 // WM_CONTEXTMENU 必须一并处理：新版 Windows 任务栏在不少环境下只发它、不发 WM_RBUTTONUP。
                 let mouse = (lparam.0 as u32) & 0xFFFF;
                 if mouse == WM_LBUTTONUP || mouse == WM_LBUTTONDBLCLK {
+                    // 直接用 Win32 唤出窗口（egui 隐藏后事件循环已停），再通知 UI 同步状态。
+                    show_main_window();
                     send_tray_event(TrayEvent::Show);
                 } else if mouse == WM_RBUTTONUP || mouse == WM_CONTEXTMENU {
                     let chosen = show_context_menu(hwnd);
@@ -317,7 +378,11 @@ mod windows_impl {
     /// 处理菜单命令（右键菜单经 TPM_RETURNCMD 直接返回，或经 WM_COMMAND 回调）。
     unsafe fn handle_menu_command(hwnd: HWND, item: u16) {
         match item {
-            MENU_SHOW => send_tray_event(TrayEvent::Show),
+            MENU_SHOW => {
+                // 同左键单击：直接 Win32 唤出，egui 事件循环停摆时只有这条路有效。
+                show_main_window();
+                send_tray_event(TrayEvent::Show);
+            }
             MENU_WEB => open_web_panel(),
             MENU_EXIT => {
                 let _ = remove_tray_icon(hwnd);

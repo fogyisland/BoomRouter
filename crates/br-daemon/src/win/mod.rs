@@ -100,6 +100,18 @@ pub fn disable_system_proxy() -> Result<SystemProxyState> {
     }
 }
 
+/// 退出时清理系统代理（仅清理指向本实例的设置；非 Windows 为空操作）。
+pub fn cleanup_system_proxy_on_exit(listen: &str, api: &str) {
+    #[cfg(windows)]
+    {
+        sysproxy::cleanup_on_exit(listen, api);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (listen, api);
+    }
+}
+
 /// 查询开机自启状态。
 pub fn autostart_state() -> Result<AutostartState> {
     #[cfg(windows)]

@@ -148,6 +148,15 @@ async fn run_inner(
     if flushed > 0 {
         br_core::info!("flushed {flushed} log record(s) before exit");
     }
+    // 退出前清理系统代理：只清理「指向本实例」的代理设置。
+    // PAC 脚本地址随进程失效后，WinINET 会回落到 WPAD（Internet 选项里「自动代理」被勾上），
+    // 而不是把「代理」那一行取消勾选——这里显式清干净。
+    {
+        let listen = state.runtime().config.listen.clone();
+        let api = state.runtime().config.api.clone();
+        win::cleanup_system_proxy_on_exit(&listen, &api);
+    }
+
     br_core::info!("daemon stopped");
     result
 }

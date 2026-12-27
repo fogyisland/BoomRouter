@@ -18,6 +18,11 @@ const VALUE_ENABLE: &str = "ProxyEnable";
 const VALUE_SERVER: &str = "ProxyServer";
 const VALUE_OVERRIDE: &str = "ProxyOverride";
 const VALUE_AUTO_CONFIG: &str = "AutoConfigURL";
+/// 「自动检测设置」（WPAD）开关，1 = 勾选。
+///
+/// 代理由本程序接管时必须显式置 0：PAC 脚本地址一旦失效，WinINET 会回落到 WPAD，
+/// Internet 选项里就变成「自动代理」被勾上，而不是「代理」那一行被取消勾选。
+const VALUE_AUTO_DETECT: &str = "AutoDetect";
 const DEFAULT_BYPASS: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*;<local>";
 
 fn wide(text: &str) -> Vec<u16> {
@@ -204,6 +209,8 @@ pub fn enable(server: &str, bypass_extra: &str) -> Result<SystemProxyState> {
     let handle = open_key(KEY_SET_VALUE | KEY_QUERY_VALUE)?;
     let result = (|| -> Result<()> {
         write_dword(handle, VALUE_ENABLE, 1)?;
+        // 接管代理时关掉「自动检测设置」，保证手动代理确定生效。
+        write_dword(handle, VALUE_AUTO_DETECT, 0)?;
         write_string(handle, VALUE_SERVER, server)?;
         write_string(handle, VALUE_OVERRIDE, &override_value)?;
         // 切到全局模式时清掉 PAC 配置，避免两种模式互相干扰。
@@ -239,6 +246,8 @@ pub fn enable_pac(pac_url: &str) -> Result<SystemProxyState> {
     let result = (|| -> Result<()> {
         // PAC 模式下 ProxyEnable 必须为 0，浏览器只看 AutoConfigURL。
         write_dword(handle, VALUE_ENABLE, 0)?;
+        // 关掉「自动检测设置」：WPAD 与显式 PAC 同时存在时行为不可预期。
+        write_dword(handle, VALUE_AUTO_DETECT, 0)?;
         write_string(handle, VALUE_AUTO_CONFIG, pac_url)?;
         delete_value(handle, VALUE_SERVER)?;
         delete_value(handle, VALUE_OVERRIDE)?;
@@ -256,7 +265,10 @@ pub fn enable_pac(pac_url: &str) -> Result<SystemProxyState> {
 pub fn disable() -> Result<SystemProxyState> {
     let handle = open_key(KEY_SET_VALUE | KEY_QUERY_VALUE)?;
     let result = (|| -> Result<()> {
+        // 取消「为 LAN 使用代理」勾选（Internet 选项里的「代理」那一行）。
         write_dword(handle, VALUE_ENABLE, 0)?;
+        // 显式取消「自动检测设置 / 自动代理」，不要让它被顶上来。
+        write_dword(handle, VALUE_AUTO_DETECT, 0)?;
         delete_value(handle, VALUE_SERVER)?;
         delete_value(handle, VALUE_OVERRIDE)?;
         delete_value(handle, VALUE_AUTO_CONFIG)?;
@@ -268,4 +280,35 @@ pub fn disable() -> Result<SystemProxyState> {
     result?;
     broadcast_change();
     state()
+}
+
+/// 退出时清理系统代理：仅当当前代理指向本实例时才清理。
+///
+/// 背景：PAC 脚本地址（`AutoConfigURL`）指向本机控制端口，进程退出后地址失效，
+/// WinINET 会回落到 WPAD——Internet 选项里就变成「自动检测设置 / 自动代理」被勾上，
+/// 浏览器反而走自动代理。退出时必须把「代理」那一行取消勾选。
+///
+/// 只清理指向本实例的设置（`server == listen`，或 `pac_url` 指向本实例的 `/pac`），
+/// 避免误伤用户自己配置的系统代理。
+pub fn cleanup_on_exit(listen: &str, api: &str) {
+    let Ok(state) = state() else {
+        return;
+    };
+    let listen = listen.trim();
+    let api = api.trim();
+    let ours = state
+        .server
+        .as_deref()
+        .is_some_and(|server| server.eq_ignore_ascii_case(listen))
+        || state
+            .pac_url
+            .as_deref()
+            .is_some_and(|url| url.contains(api) && url.contains("/pac"));
+    if !ours {
+        return;
+    }
+    match disable() {
+        Ok(_) => br_core::info!("system proxy disabled on exit (was pointing to this instance)"),
+        Err(error) => br_core::warn!("failed to clean up system proxy on exit: {error}"),
+    }
 }
