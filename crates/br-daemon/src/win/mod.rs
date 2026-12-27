@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod autostart;
 #[cfg(windows)]
+mod lan;
+#[cfg(windows)]
 mod process;
 #[cfg(windows)]
 mod shortcut;
@@ -42,6 +44,60 @@ pub fn enable_pac_system_proxy(pac_url: &str) -> Result<SystemProxyState> {
         let _ = pac_url;
         Err(Error::unsupported(
             "system proxy is only available on Windows",
+        ))
+    }
+}
+
+/// 本机局域网 IPv4 地址列表（给「局域网共享」界面显示）。
+pub fn local_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
+    #[cfg(windows)]
+    {
+        lan::local_ipv4_addresses()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// 防火墙里是否已有局域网入站放行规则。
+pub fn lan_rule_exists(port: u16) -> bool {
+    #[cfg(windows)]
+    {
+        lan::lan_rule_exists(port)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        false
+    }
+}
+
+/// 放行局域网入站端口（需要管理员权限）。
+pub fn allow_lan_port(port: u16) -> Result<()> {
+    #[cfg(windows)]
+    {
+        lan::allow_lan_port(port)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        Err(Error::unsupported(
+            "firewall rule is only available on Windows",
+        ))
+    }
+}
+
+/// 撤销局域网入站放行规则（需要管理员权限）。
+pub fn remove_lan_rule() -> Result<()> {
+    #[cfg(windows)]
+    {
+        lan::remove_lan_rule()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(Error::unsupported(
+            "firewall rule is only available on Windows",
         ))
     }
 }

@@ -40,37 +40,68 @@ impl Inbound {
     }
 }
 
-/// 启动监听循环。`listen` 地址变更需要重启进程才能生效。
+/// 启动监听循环。
+///
+/// `listen` 地址**热生效**：配置变更（改监听地址）后本循环会重新绑定，
+/// 不需要重启进程——「允许局域网设备使用本机代理」就是靠这个做到无感切换。
 pub async fn serve(state: Arc<AppState>) -> Result<()> {
-    let address = state.runtime().config.listen.clone();
-    let listener = TcpListener::bind(&address)
-        .await
-        .map_err(|e| Error::Io(e).context(&format!("bind inbound {address}")))?;
-    let local = listener
-        .local_addr()
-        .map_err(|e| Error::Io(e).context("inbound local_addr"))?;
-    br_core::info!("inbound listening on {local} (socks5 + http proxy)");
+    let mut first = true;
     loop {
-        match listener.accept().await {
-            Ok((stream, peer)) => {
-                let state = state.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, peer, state).await {
-                        if !error.is_benign() {
-                            br_core::debug!("inbound connection from {peer} ended: {error}");
+        let address = state.runtime().config.listen.clone();
+        let listener = match TcpListener::bind(&address).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                if first {
+                    return Err(Error::Io(error).context(&format!("bind inbound {address}")));
+                }
+                // 重新绑定失败（例如端口被别的程序占住）：退避后重试，
+                // 不能让代理服务就此停摆。
+                br_core::warn!("bind inbound {address} failed: {error}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        first = false;
+        let local = listener
+            .local_addr()
+            .map_err(|e| Error::Io(e).context("inbound local_addr"))?;
+        br_core::info!("inbound listening on {local} (socks5 + http proxy)");
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, peer)) => {
+                            let state = state.clone();
+                            tokio::spawn(async move {
+                                if let Err(error) = handle_connection(stream, peer, state).await {
+                                    if !error.is_benign() {
+                                        br_core::debug!("inbound connection from {peer} ended: {error}");
+                                    }
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            // 文件句柄耗尽等瞬时错误：短暂退避，避免空转占满 CPU
+                            br_core::warn!("inbound accept failed: {error}");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     }
-                });
-            }
-            Err(error) => {
-                // 文件句柄耗尽等瞬时错误：短暂退避，避免空转占满 CPU
-                br_core::warn!("inbound accept failed: {error}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                _ = state.wait_config_change() => {
+                    // 配置变了：只有监听地址真的变了才重新绑定；
+                    // 其余配置变化（换节点、改规则）不影响监听，继续accept。
+                    let current = state.runtime().config.listen.clone();
+                    if current != address {
+                        br_core::info!("inbound address changed: {address} -> {current}");
+                        break;
+                    }
+                }
             }
         }
+        // 走到这里说明监听地址变了：旧监听器随作用域结束而释放，随后绑定新地址。
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
-
 async fn handle_connection(
     mut stream: TcpStream,
     peer: SocketAddr,

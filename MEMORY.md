@@ -1,8 +1,8 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 23:45（节点来源扩展 + 例外即时生效 + 例外独立文件 + 托盘悬浮提示，
-> 提交 `0fd20eb` / `19a32fd` / 待提交的托盘轮）
+> 最后更新：2026-12-28 00:45（节点来源扩展 + 例外即时生效 + 例外独立文件 + 托盘悬浮提示 +
+> **局域网共享**，提交 `0fd20eb` / `19a32fd` / `c08e247` / 局域网共享轮）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -24,6 +24,11 @@
   ③ 策略组/负载均衡（select/url-test/fallback/load-balance）④ DoH（需先给 http_client 补 HTTP/2）。
 - **托盘悬浮提示已加**（2026-12-27）：悬停图标显示「代理 127.0.0.1:10808 / 全局 · 节点 XXX」，
   daemon 不可达时显示「未连接守护进程」。
+- **局域网共享已实现**（2026-12-28）：面板「系统代理 → 局域网共享」开关把入站监听地址
+  在 `127.0.0.1:<port>` 与 `0.0.0.0:<port>` 之间切换（**热生效**，不用重启进程）；
+  同网络其它设备把代理填成「本机 IP:10808」即可（SOCKS5 / HTTP 都支持）。
+  Windows 防火墙需放行入站端口（需管理员权限，界面弹 UAC 提权执行 netsh）。
+  透明网关/旁路由仍只有 **Linux 路由器版**（`Up/Linux/be6500`）支持，Windows 版做不到。
 - 未决：无。
 
 ## 环境与命令硬规则
@@ -70,6 +75,10 @@
   `smoke-d.js`（会话/广播触达，用 `BR_CONSOLE_PORT` 环境变量换端口）、`run-all.js`（等端口编排）、
   `contract-check.js`（网关错误契约）、`check-html-js.js`（index.html 内嵌 JS 语法提取检查）。
   server 用 spawn 托管并 kill，避免 PowerShell 管道杀进程坑。
+- **EnvOverrides::restore 的坑（2026-12-28 修复）**：`restore()` 原来**无条件**把
+  `listen/api/api_token` 还原成启动时的原值，导致「运行期改过的监听地址」在下一次保存配置时
+  被悄悄改回去（配置文件热重载后又变回去）。现在只还原 `.env` 真正接管了的字段。
+  症状：`POST /listen/set` 返回成功、运行期也对，但 1 秒后配置文件监视器重载又给改回去。
 - **清理测试进程务必按 PID 精确杀**（2026-12-27 踩坑）：用
   `Get-Process BOOMRouter-daemon | Where-Object { $_.Path -like "*BoomingRouter*" }` 会把
   仓库里的 `E:\ToolDevelop\BoomingRouter\Up\Windows\BOOMRouter-daemon.exe` 也一起杀掉——
@@ -792,6 +801,10 @@
   另外替换片段时若用 `slice(0, first) + new + slice(first + anchor.length)`，
   **必须确认 anchor 是否要保留**——曾把测试函数的 `#[test] fn xxx() {` 头连同后面的 `}` 拆散。
   稳妥做法：用 `edit` 工具做精确替换，或在替换文本里把 anchor 原样带上。
+- **JS 里的箭头函数体尾部逗号是语法错误**：
+  `res.on('end', () => resolve({...})),` 单行写法里那个逗号落在**函数体**里 →
+  「Expression expected」。要写成两行：
+  `res.on('end', () =>\n  resolve({...}),\n);`（逗号变成实参列表的尾逗号才合法）。
 - **Node 的 `tls.connect` 不能把 IP 当 servername**（`ERR_INVALID_ARG_VALUE`）：探测 IP 的证书时
   传 `{ host, port, rejectUnauthorized: false }` 且**不设** `servername`。
 - **跑 PAC 脚本**验证用 `new Function(...keys, script + 'return FindProxyForURL;')(...)` 注入

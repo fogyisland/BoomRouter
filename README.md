@@ -192,7 +192,12 @@ rule domain:cn direct
 rule process:chrome.exe direct
 ```
 
-- `listen <addr>`：混合 SOCKS5 / HTTP 代理监听地址，修改后需重启守护进程生效。
+- `listen <addr>`：混合 SOCKS5 / HTTP 代理监听地址。
+  默认 `127.0.0.1:10808`（只本机可用）；改成 `0.0.0.0:10808` 即**对局域网开放**，
+  同一网络的其它设备把代理指向「本机 IP:10808」即可使用（SOCKS5 与 HTTP 都支持）。
+  面板「系统代理 → 局域网共享」开关可一键切换（**热生效，无需重启**）；
+  Windows 防火墙需要放行入站端口（需管理员权限，界面会弹 UAC 提权执行）。
+  注意：代理入口没有鉴权，能连上本机的设备都能借用你的节点，建议只在可信网络里开启。
 - `api <addr>`：本地控制接口监听地址。
 - `selected <name>`：当前选中节点名；`proxy` 的流量使用该节点。
 - `subscription <url>`：订阅地址（`BOOMRouter-cli sub update` 拉取并替换节点）。
@@ -259,6 +264,8 @@ rule process:chrome.exe direct
   - `domain:example.com` / `.example.com`（等价写法）
   - `ip:192.168.0.0/16`（IPv4 CIDR）
   - 桌面端「例外规则」页与 `POST /proxy-bypass/set?items=...` 改的是同一份配置。
+  - 例外名单另存一份独立文件 `BOOMRouter-bypass.conf`（与配置文件同目录）：
+    配置文件被整体覆盖（切换档案、换配置、恢复备份）时例外不会丢。
 - `geoip_file <路径>`：加载**外部**中国地址段表（每行一条 CIDR，IPv4 / IPv6 可混排），
   覆盖内置表。用途：**更新分流数据不必重新编译**——用
   `scripts/update-geoip.ps1 -RuntimeDir` 生成数据后在配置里指向它，重启守护进程即可生效。
@@ -333,6 +340,8 @@ BOOMRouter-cli [--config <path>] <command> [args]
 | GET | `/stats` | 流量与连接统计 |
 | GET | `/pool` | 节点池（跳板）状态：开关、WiFi、注册状态、限流策略 |
 | GET | `/nodes` | 节点列表、选中项与健康状态 |
+| GET | `/listen` | 入站监听信息：监听地址、端口、局域网 IP 列表、防火墙规则状态 |
+| POST | `/listen/set` | 切换入站监听地址（`?address=0.0.0.0:10808&lan=1`，**热生效**；`lan=1` 同时尝试放行防火墙） |
 | GET | `/logs` | 环形日志（`?since=&limit=`） |
 | GET | `/history/logs` | 历史日志（`?level=&since_ms=&limit=`） |
 | GET | `/history/traffic` | 流量采样（`?since_secs=&until_secs=&limit=`） |

@@ -685,6 +685,8 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
         ("POST", "/history/clear") => clear_history_response(state, wants_text),
         ("GET", "/system-proxy") => system_proxy_response(wants_text),
         ("GET", "/pac") => pac_response(state, &request.query),
+        ("GET", "/listen") => listen_response(state, wants_text),
+        ("POST", "/listen/set") => listen_set_response(state, request, wants_text),
         ("GET", "/proxy-bypass") => proxy_bypass_response(state, wants_text),
         ("POST", "/proxy-bypass/set") => proxy_bypass_set_response(state, request, wants_text),
         ("GET", "/config") => config_response(state, wants_text),
@@ -745,6 +747,8 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
             | "/system-proxy/disable"
             | "/proxy-bypass"
             | "/proxy-bypass/set"
+            | "/listen"
+            | "/listen/set"
             | "/config"
             | "/config/set"
             | "/config/process-rules"
@@ -1446,6 +1450,112 @@ fn proxy_bypass_response(state: &AppState, wants_text: bool) -> Response {
         .map(|entry| json::string(entry))
         .collect();
     Response::json(200, "OK", format!("{{\"bypass\":[{}]}}", items.join(",")))
+}
+
+/// 监听信息（`GET /listen`）：当前监听地址、端口、局域网地址列表、防火墙规则状态。
+fn listen_response(state: &AppState, wants_text: bool) -> Response {
+    let config = &state.runtime().config;
+    let (host, port) = match br_core::config::parse_host_port(&config.listen) {
+        Ok((host, port)) => (host, port),
+        Err(_) => (String::new(), 0),
+    };
+    let addresses: Vec<String> = crate::win::local_ipv4_addresses()
+        .into_iter()
+        .map(|address| address.to_string())
+        .collect();
+    // 监听在回环地址上就是「只本机可用」，否则算局域网已开放。
+    let lan_open = !host.is_empty() && host != "127.0.0.1" && host != "localhost";
+    let firewall = port > 0 && crate::win::lan_rule_exists(port);
+    if wants_text {
+        let text = format!(
+            "listen: {}\nport: {}\nlan_open: {}\nfirewall: {}\naddresses: {}\n",
+            config.listen,
+            port,
+            lan_open,
+            firewall,
+            addresses.join(", ")
+        );
+        return Response::text(200, "OK", text);
+    }
+    let body = format!(
+        "{{\"listen\":{},\"host\":{},\"port\":{},\"lan_open\":{},\"firewall\":{},\"addresses\":[{}]}}",
+        json::string(&config.listen),
+        json::string(&host),
+        port,
+        lan_open,
+        firewall,
+        addresses
+            .iter()
+            .map(|address| json::string(address))
+            .collect::<Vec<String>>()
+            .join(",")
+    );
+    Response::json(200, "OK", body)
+}
+
+/// 切换入站监听地址（`POST /listen/set?address=0.0.0.0:10808&lan=1`）。
+///
+/// - `address`：`host:port`，`0.0.0.0` 表示对局域网开放，`127.0.0.1` 表示只本机；
+/// - `lan=1`：同时尝试放行 Windows 防火墙入站端口（需要管理员权限）。
+///
+/// 监听地址**热生效**：入站循环会重新绑定，不需要重启进程。
+fn listen_set_response(state: &Arc<AppState>, request: &Request, wants_text: bool) -> Response {
+    let address = match query_param(&request.query, "address") {
+        Some(address) if !address.trim().is_empty() => address.trim().to_string(),
+        _ => return Response::error(400, "Bad Request", "missing 'address' query parameter"),
+    };
+    let (host, port) = match br_core::config::parse_host_port(&address) {
+        Ok(parsed) => parsed,
+        Err(error) => return Response::error(400, "Bad Request", &error.to_string()),
+    };
+    // 端口由 .env 管理时，改配置文件不生效——直接提示去改 .env。
+    if state.env_overrides().listen.is_some() {
+        return Response::error(
+            400,
+            "Bad Request",
+            "listen port is managed by .env; edit .env and restart",
+        );
+    }
+    let want_firewall = query_param(&request.query, "lan")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let lan_open = host != "127.0.0.1" && host != "localhost";
+    if let Err(error) = state.set_listen(&address) {
+        return Response::error(500, "Internal Server Error", &error.to_string());
+    }
+    br_core::info!("inbound listen address changed to {address} (lan_open={lan_open})");
+    // 防火墙规则：能放行就放行；权限不足时如实回报，由界面提示用户。
+    let mut firewall = if port > 0 && crate::win::lan_rule_exists(port) {
+        "present".to_string()
+    } else {
+        "missing".to_string()
+    };
+    if want_firewall && lan_open && firewall != "present" {
+        match crate::win::allow_lan_port(port) {
+            Ok(()) => firewall = "added".to_string(),
+            Err(error) => {
+                br_core::warn!("failed to add firewall rule: {error}");
+                firewall = "elevated_required".to_string();
+            }
+        }
+    }
+    if !lan_open && port > 0 {
+        // 收回到只本机：顺手撤掉放行规则（失败只记日志）。
+        if let Err(error) = crate::win::remove_lan_rule() {
+            br_core::debug!("failed to remove firewall rule: {error}");
+        }
+    }
+    if wants_text {
+        let text = format!("ok listen={address} firewall={firewall}\n");
+        return Response::text(200, "OK", text);
+    }
+    let body = format!(
+        "{{\"ok\":true,\"listen\":{},\"port\":{},\"firewall\":{}}}",
+        json::string(&address),
+        port,
+        json::string(&firewall)
+    );
+    Response::json(200, "OK", body)
 }
 
 /// 更新代理例外列表（`POST /proxy-bypass/set?items=a.com,ip:10.0.0.0/8`）。

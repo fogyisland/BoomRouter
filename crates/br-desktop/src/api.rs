@@ -91,6 +91,46 @@ pub struct SysProxySnapshot {
     pub pac_url: Option<String>,
 }
 
+/// 监听信息快照（`GET /listen`）：入站监听地址与局域网共享状态。
+#[derive(Debug, Clone, Default)]
+pub struct ListenSnapshot {
+    /// 当前监听地址（如 `127.0.0.1:10808`）。
+    pub listen: String,
+    /// 监听主机部分。
+    #[allow(dead_code)]
+    pub host: String,
+    /// 监听端口。
+    pub port: u16,
+    /// 是否对局域网开放（监听地址不是回环）。
+    pub lan_open: bool,
+    /// Windows 防火墙里是否已有放行规则。
+    pub firewall: bool,
+    /// 本机局域网 IPv4 地址列表。
+    pub addresses: Vec<String>,
+}
+
+impl ListenSnapshot {
+    /// 解析 `/listen` 响应。
+    pub fn parse(value: &crate::json::Json) -> Result<Self, String> {
+        let mut snapshot = ListenSnapshot {
+            listen: value.str_field("listen").unwrap_or("").to_string(),
+            host: value.str_field("host").unwrap_or("").to_string(),
+            port: value.num_field("port").unwrap_or(0.0) as u16,
+            lan_open: value.bool_field("lan_open").unwrap_or(false),
+            firewall: value.bool_field("firewall").unwrap_or(false),
+            addresses: Vec::new(),
+        };
+        if let Some(crate::json::Json::Arr(items)) = value.get("addresses") {
+            for item in items {
+                if let crate::json::Json::Str(address) = item {
+                    snapshot.addresses.push(address.clone());
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
 /// 单个节点的地区判定结果（`GET /probe/region`）。
 #[derive(Debug, Clone, Default)]
 pub struct RegionNode {
@@ -808,6 +848,31 @@ impl DaemonClient {
     pub async fn remove_node(&self, name: &str) -> Result<(), String> {
         let path = format!("/nodes/remove?name={}", percent_encode(name));
         self.call("POST", &path, REQUEST_TIMEOUT).await.map(|_| ())
+    }
+
+    /// 监听信息（`GET /listen`）。
+    pub async fn listen(&self) -> Result<ListenSnapshot, String> {
+        let value = self.call_json("GET", "/listen", REQUEST_TIMEOUT).await?;
+        ListenSnapshot::parse(&value)
+    }
+
+    /// 切换入站监听地址（`POST /listen/set?address=&lan=`）。
+    ///
+    /// 返回防火墙状态：`added` / `present` / `missing` / `elevated_required`。
+    pub async fn set_listen(&self, address: &str, firewall: bool) -> Result<String, String> {
+        let path = format!(
+            "/listen/set?address={}&lan={}",
+            percent_encode(address),
+            if firewall { "1" } else { "0" }
+        );
+        let value = self.call("POST", &path, REQUEST_TIMEOUT).await?;
+        let json = crate::json::Json::parse(&value)
+            .map_err(|error| format!("daemon returned invalid JSON: {error}"))?;
+        Ok(json
+            .get("firewall")
+            .and_then(|item| item.as_str())
+            .unwrap_or("missing")
+            .to_string())
     }
 
     /// 切换选路策略（`POST /strategy?value=auto|manual`）。

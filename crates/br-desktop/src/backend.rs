@@ -17,7 +17,7 @@ use egui::Context;
 
 use crate::api::{
     ConfigSnapshot, ConnectionSnapshot, ContributorNode, DaemonClient, ExtraProbeSnapshot,
-    LauncherSnapshot, LogEntrySnapshot, NodeSnapshot, NodesSnapshot, PoolSnapshot,
+    LauncherSnapshot, ListenSnapshot, LogEntrySnapshot, NodeSnapshot, NodesSnapshot, PoolSnapshot,
     ProfilesSnapshot, ProxyBypassSnapshot, RegionSnapshot, StatsSnapshot, StatusSnapshot,
     SubscriptionsSnapshot, SysProxySnapshot,
 };
@@ -38,6 +38,8 @@ pub enum UiCommand {
     /// 设置系统代理模式：off / global / pac / geo。
     SetProxyMode(&'static str),
     /// 对所有节点做一轮 Gemini 连通性评估（旁路探测）。
+    /// 切换入站监听地址（局域网共享）：address + 是否尝试放行防火墙。
+    SetListen { address: String, firewall: bool },
     /// 覆盖代理例外列表（总是直连的目标）。
     SetBypass(Vec<String>),
     /// 更新单个配置字段（key/value）。
@@ -119,6 +121,8 @@ pub enum UiEvent {
     Nodes(NodesSnapshot),
     Stats(StatsSnapshot),
     SysProxy(SysProxySnapshot),
+    /// 入站监听信息（局域网共享状态）。
+    Listen(ListenSnapshot),
     ExtraProbe(ExtraProbeSnapshot),
     Bypass(ProxyBypassSnapshot),
     Config(ConfigSnapshot),
@@ -385,6 +389,10 @@ async fn poll_once(
             push_event(event_tx, ctx, UiEvent::Nodes(nodes.clone()));
             push_event(event_tx, ctx, UiEvent::Stats(*stats));
             push_event(event_tx, ctx, UiEvent::SysProxy(sysproxy.clone()));
+            // 监听信息（局域网共享状态）。
+            if let Ok(listen) = client.listen().await {
+                push_event(event_tx, ctx, UiEvent::Listen(listen));
+            }
             // 托盘悬浮提示：当前代理地址与端口。
             crate::tray::set_tooltip(&tray_tooltip(status, sysproxy));
             // 旁路探测结果一并带上；老版本 daemon 没有该端点时静默忽略。
@@ -550,6 +558,45 @@ async fn handle_command(
                 );
             }
         },
+        UiCommand::SetListen { address, firewall } => {
+            match client.set_listen(&address, firewall).await {
+                Ok(status) => {
+                    let text = match status.as_str() {
+                        "added" => format!("已开放局域网访问（{address}），防火墙已放行"),
+                        "present" => format!("已开放局域网访问（{address}）"),
+                        "elevated_required" => format!(
+                            "已开放局域网访问（{address}），但防火墙需要管理员权限放行"
+                        ),
+                        _ => format!("监听地址已改为 {address}"),
+                    };
+                    push_event(event_tx, ctx, UiEvent::Notice(text));
+                    // 权限不足时提权重试一次（弹 UAC）。
+                    if status == "elevated_required" {
+                        let port = address
+                            .rsplit_once(':')
+                            .and_then(|(_, port)| port.parse::<u16>().ok())
+                            .unwrap_or(0);
+                        if port > 0 {
+                            if let Err(error) = crate::firewall::allow_lan_port_elevated(port) {
+                                eprintln!("[backend] elevated firewall failed: {error}");
+                            }
+                        }
+                    }
+                    // 刷新监听信息（回读防火墙规则状态）。
+                    if let Ok(listen) = client.listen().await {
+                        push_event(event_tx, ctx, UiEvent::Listen(listen));
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[backend] set listen FAILED: {error}");
+                    push_event(
+                        event_tx,
+                        ctx,
+                        UiEvent::Notice(format!("切换监听地址失败: {error}")),
+                    );
+                }
+            }
+        }
         UiCommand::SetBypass(items) => match client.set_proxy_bypass(&items).await {
             Ok(bypass) => {
                 push_event(

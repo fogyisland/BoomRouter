@@ -148,10 +148,19 @@ impl EnvOverrides {
     }
 
     /// 保存配置前还原 `BOOMRouter.conf` 的原值：端口以 `.env` 为准，不该被回写进配置文件。
+    ///
+    /// **只还原 `.env` 真正接管了的字段**：没有覆盖项时必须保留运行期改过的值，
+    /// 否则「改了监听地址 / 控制端口」会在下一次保存配置时被悄悄改回去。
     pub fn restore(&self, config: &mut Config) {
-        config.api = self.base_api.clone();
-        config.listen = self.base_listen.clone();
-        config.api_token = self.base_api_token.clone();
+        if self.api.is_some() {
+            config.api = self.base_api.clone();
+        }
+        if self.listen.is_some() {
+            config.listen = self.base_listen.clone();
+        }
+        if self.api_token.is_some() {
+            config.api_token = self.base_api_token.clone();
+        }
     }
 
     /// 人类可读的覆盖说明（用于启动日志）。
@@ -237,6 +246,30 @@ mod tests {
     fn missing_env_yields_no_overrides() {
         let overrides = EnvOverrides::from_env(&BTreeMap::new(), &base_config());
         assert!(overrides.is_empty());
+    }
+
+    #[test]
+    fn restore_keeps_runtime_changes_when_env_does_not_manage_the_field() {
+        // 没有 .env 覆盖时，保存配置**不能**把运行期改过的监听地址/端口改回去。
+        let overrides = EnvOverrides::from_env(&BTreeMap::new(), &base_config());
+        let mut config = base_config();
+        config.listen = "0.0.0.0:10808".to_string();
+        config.api = "127.0.0.1:19091".to_string();
+        overrides.restore(&mut config);
+        assert_eq!(config.listen, "0.0.0.0:10808");
+        assert_eq!(config.api, "127.0.0.1:19091");
+
+        // 只有 .env 真的接管了 listen 时，才还原成配置文件里的原值。
+        let mut env = BTreeMap::new();
+        env.insert("BR_LISTEN".to_string(), "0.0.0.0:10888".to_string());
+        let overrides = EnvOverrides::from_env(&env, &base_config());
+        let mut config = base_config();
+        overrides.apply(&mut config);
+        assert_eq!(config.listen, "0.0.0.0:10888");
+        overrides.restore(&mut config);
+        assert_eq!(config.listen, "127.0.0.1:10810");
+        // api 没被 .env 接管 → 保持运行期的值。
+        assert_eq!(config.api, "127.0.0.1:19091");
     }
 
     #[test]

@@ -378,6 +378,16 @@ impl AppState {
         Ok(info)
     }
 
+    /// 修改入站监听地址（**热生效**：入站循环会重新绑定，无需重启进程）。
+    ///
+    /// 把 `127.0.0.1:10808` 改成 `0.0.0.0:10808` 就能让局域网设备连本机代理。
+    pub fn set_listen(&self, address: &str) -> Result<()> {
+        let address = address.trim();
+        br_core::config::parse_host_port(address)
+            .map_err(|error| error.context("listen address"))?;
+        self.update_config(|config| config.listen = address.to_string())
+    }
+
     /// 切换选中节点：写回配置文件并立即生效。
     pub fn select(&self, name: &str) -> Result<()> {
         let mut guard = match self.runtime.write() {

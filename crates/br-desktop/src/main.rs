@@ -19,6 +19,7 @@ mod backend;
 mod config_view;
 mod daemon;
 mod file_picker;
+mod firewall;
 mod fonts;
 mod icon;
 mod json;

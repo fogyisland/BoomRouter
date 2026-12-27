@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Context, Label, RichText, Sense, TextEdit, ViewportCommand};
 
+use crate::api::ListenSnapshot;
 use crate::api::{
     ConnectionSnapshot, ContributorNode, ExtraProbeSnapshot, LauncherSnapshot, LogEntrySnapshot,
     NodeSnapshot, NodesSnapshot, PoolSnapshot, ProxyBypassSnapshot, RegionSnapshot,
@@ -83,6 +84,8 @@ pub struct DesktopApp {
     nodes: Option<NodesSnapshot>,
     stats: Option<StatsSnapshot>,
     sysproxy: Option<SysProxySnapshot>,
+    /// 入站监听信息（局域网共享状态）。
+    listen: Option<ListenSnapshot>,
     bypass: Option<ProxyBypassSnapshot>,
     extra: Option<ExtraProbeSnapshot>,
     /// 地区可用性判定结果（Gemini / Antigravity）。
@@ -182,6 +185,7 @@ impl DesktopApp {
             bypass: None,
             extra: None,
             region: None,
+            listen: None,
             notice: None,
             filter: String::new(),
             sort_by_speed: false,
@@ -264,6 +268,7 @@ impl DesktopApp {
                     }
                     self.sysproxy = Some(sysproxy);
                 }
+                UiEvent::Listen(listen) => self.listen = Some(listen),
                 UiEvent::ExtraProbe(extra) => self.extra = Some(extra),
                 UiEvent::Region(region) => self.region = Some(region),
                 UiEvent::Subscriptions(subscriptions) => {
@@ -1193,6 +1198,98 @@ impl DesktopApp {
                 .small()
                 .color(palette.text_weak),
         );
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        self.lan_share_section(ui, palette);
+    }
+
+    /// 局域网共享区块：让**同网络的其它设备**用本机当代理（显式代理，非透明网关）。
+    ///
+    /// 开启方式：监听地址改成 `0.0.0.0:端口`（热生效，无需重启），
+    /// 并放行 Windows 防火墙入站端口（需要管理员权限）。
+    fn lan_share_section(&mut self, ui: &mut egui::Ui, palette: &theme::Palette) {
+        ui.label(RichText::new("局域网共享").strong());
+        ui.weak(
+            RichText::new(
+                "开启后，同一局域网里的其它设备可以把本机当成代理服务器：\
+                 在设备的代理设置里填下面的地址（支持 SOCKS5 与 HTTP）。\
+                 注意：代理入口没有密码，能连上本机的设备都能借用你的节点，\
+                 建议只在可信的家庭/办公网络里开启。",
+            )
+            .small()
+            .color(palette.text_weak),
+        );
+        ui.add_space(4.0);
+
+        let snapshot = self.listen.clone();
+        let port = snapshot.as_ref().map(|item| item.port).unwrap_or(0);
+        let lan_open = snapshot.as_ref().map(|item| item.lan_open).unwrap_or(false);
+        let mut switch_on = lan_open;
+        let response = ui.add(
+            egui::Checkbox::new(
+                &mut switch_on,
+                RichText::new("允许局域网设备使用本机代理").strong().color(palette.text),
+            ),
+        );
+        if response.changed() && port > 0 {
+            let address = if switch_on {
+                format!("0.0.0.0:{port}")
+            } else {
+                format!("127.0.0.1:{port}")
+            };
+            let _ = self.command_tx.send(UiCommand::SetListen {
+                address,
+                firewall: switch_on,
+            });
+        }
+
+        // 当前状态与别的设备该填的地址。
+        if let Some(snapshot) = &snapshot {
+            ui.weak(
+                RichText::new(match (snapshot.lan_open, snapshot.firewall) {
+                    (true, true) => format!(
+                        "已开放 · 监听 {} · 防火墙已放行",
+                        snapshot.listen
+                    ),
+                    (true, false) => format!(
+                        "已开放 · 监听 {} · **防火墙未放行**，其它设备可能连不上",
+                        snapshot.listen
+                    ),
+                    (false, _) => format!("未开放 · 监听 {}（仅本机可用）", snapshot.listen),
+                })
+                .small()
+                .color(palette.text_weak),
+            );
+            if snapshot.lan_open && !snapshot.addresses.is_empty() {
+                ui.label(
+                    RichText::new("其它设备请填写：")
+                        .small()
+                        .color(palette.text_weak),
+                );
+                for address in &snapshot.addresses {
+                    ui.monospace(format!("{address}:{}", snapshot.port));
+                }
+            }
+            if snapshot.lan_open
+                && !snapshot.firewall
+                && ui.button("放行防火墙（需要管理员权限）").clicked()
+                && port > 0
+            {
+                // 提权执行（弹 UAC）；daemon 侧会回读规则状态确认是否生效。
+                match crate::firewall::allow_lan_port_elevated(port) {
+                    Ok(()) => {
+                        self.notice = Some((
+                            "已请求管理员权限放行防火墙，请在弹窗里点「是」".to_string(),
+                            Instant::now(),
+                        ));
+                    }
+                    Err(error) => {
+                        self.notice = Some((format!("放行防火墙失败: {error}"), Instant::now()));
+                    }
+                }
+            }
+        }
     }
 
     /// 节点池页：把本机节点共享给池内其他设备（经云端 BOOMRouter-relay 中转）。
