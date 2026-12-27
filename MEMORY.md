@@ -1,7 +1,7 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-27 16:10（托盘唤出 + 系统代理收尾轮，Up/ 已同步）
+> 最后更新：2026-12-27 16:40（端口 .env 轮 + 评估绕过代理，Up/ 已同步）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -65,6 +65,38 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-27 · 端口 .env 轮 + 评估绕过代理（已完成，提交 `06b8a18`，Up/ 已同步）
+
+- `Up/` 更新时间：**2026/12/27 16:33:20，52 文件 / 141.6 MB**（新增 `Windows\br.env.sample`）。
+- **① 端口统一走 `.env`**（用户诉求：br-relay 端口放 .env → 交给前端 → 按端口拉起）：
+  - 新增 `crates/br-core/src/dotenv.rs`（极简 .env 解析 + `EnvOverrides`，6 个单测）：
+    `KEY=VALUE`、`#` 注释、`export` 前缀、引号、键名大写归一；`env_path(config_path)` = 与配置文件同目录的 `.env`。
+  - **br-relay**：`Config::load_with_env` 读同目录 `.env`，支持
+    `BR_RELAY_LISTEN(_PORT)` / `BR_RELAY_TUNNEL(_PORT)` / `BR_RELAY_AGENT_TOKEN` / `BR_RELAY_API_TOKEN` /
+    `BR_RELAY_TICKET_KEY` / `BR_RELAY_DB`。**数据面地址本就随注册 / 心跳 / 票据响应下发，前端自动跟随**，
+    客户端不需要知道端口；服务器上只有控制台的 `relay_url` 要对齐（install.sh 自动按 .env 生成）。
+  - **br-daemon**：`.env` 覆盖 `api` / `listen` / `api_token`；保存 br.conf 前用 `restore()` 还原原值
+    （端口不固化进配置文件）；设置页改 api/listen 时若由 .env 管理则报错提示去改 .env。
+  - **桌面端（egui + WPF）**：读同一份 `.env`（`BR_API` / `BR_API_PORT` / `BR_API_TOKEN`）连接守护进程；
+    首次运行自动写 `.env` 模板（`br.env.sample` → `%APPDATA%\BoomingRouter\.env`）。
+  - **install.sh**：读部署包 `.env` → 生成 `br-relay.conf` 的 listen/tunnel/密钥 与 `console/config.json` 的
+    `relay_url`（WSL 实测：.env 里 19099/19443/三个密钥全部正确落地，relay_url 与控制面一致）。
+  - 文档：README 新增「端口配置（.env）」章节。
+- **② 评估 / 面板请求必须绕过已设置的代理**（用户提示）：
+  - 排查结论：探测本身走 `outbound::connect(node, ...)`（经候选节点出站，不碰系统代理 ✓），
+    **真正的坑在 PAC 脚本**：规则模式 PAC（`pac.rs`）缺本地地址直连规则 → 浏览器访问本机控制接口
+    `127.0.0.1:19091` 被导进代理 → 代理再按规则把它送到远端节点 → 节点访问不到本机 → 面板与
+    「地区评估」拿不到正确结果。geo 模式本来就有 `isPrivateIp` ✓，全局模式有 ProxyOverride ✓。
+  - 修复：`pac.rs` 生成脚本时先输出本地直连（`isPlainHostName`/localhost/::1 + 127/8 + 10/8 + 172.16/12 +
+    192.168/16），排在用户规则之前；`br-core::router` 对**回环目标一律直连**（把本机回环送远端节点必然失败）。
+- 坑记档：
+  - 迁移脚本**非幂等**：同一脚本二次运行会把已应用片段再应用一次（`pub mod dotenv;` ×2、`pub pub fn`）。
+    每个脚本只跑一次，或先确认文件状态再跑。
+  - 往测试模块**插入新测试**时若锚点只取 `fn xxx()`（不含其 `#[test]`），原属性会落到新函数上 →
+    报 `duplicate_macro_attributes` 且原测试变 dead_code；锚点要连 `#[test]` 一起取。
+- 门禁：clippy 0 error、全量测试通过（新增 dotenv 6 + pac 本地直连 + router 回环用例）、WPF 一致性门禁通过、
+  三套哈希核验 22/31/8 全绿。
 
 ### 2026-12-27 · 托盘唤出 + 系统代理收尾轮（已完成，提交 `39be9b4`，Up/ 已同步）
 
