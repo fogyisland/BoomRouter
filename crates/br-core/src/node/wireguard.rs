@@ -14,6 +14,45 @@ use super::params::Security;
 use super::uri::{percent_decode, percent_encode, preview, UriParts};
 use super::{NodeConfig, ProtocolAuth, ProtocolKind};
 
+/// AmneziaWG 混淆扩展参数（所有字段缺省时退化为标准 WireGuard）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmneziaWgConfig {
+    /// 握手前发送的垃圾 UDP 包数量
+    pub jc: u16,
+    /// 垃圾包最小长度（字节）
+    pub jmin: u16,
+    /// 垃圾包最大长度（字节）
+    pub jmax: u16,
+    /// Initiation 握手包前缀随机填充长度（字节）
+    pub s1: u16,
+    /// Response 握手包前缀随机填充长度（字节）
+    pub s2: u16,
+    /// 自定义 Initiation 消息类型（默认 1）
+    pub h1: u32,
+    /// 自定义 Response 消息类型（默认 2）
+    pub h2: u32,
+    /// 自定义 Cookie Reply 消息类型（默认 3）
+    pub h3: u32,
+    /// 自定义 Transport Data 消息类型（默认 4）
+    pub h4: u32,
+}
+
+impl Default for AmneziaWgConfig {
+    fn default() -> Self {
+        Self {
+            jc: 0,
+            jmin: 0,
+            jmax: 0,
+            s1: 0,
+            s2: 0,
+            h1: 1,
+            h2: 2,
+            h3: 3,
+            h4: 4,
+        }
+    }
+}
+
 /// WireGuard 节点参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireGuardConfig {
@@ -33,6 +72,8 @@ pub struct WireGuardConfig {
     pub mtu: u16,
     /// 本端监听端口（0 表示由内核随机选择）
     pub listen_port: u16,
+    /// AmneziaWG 混淆扩展参数（可选）
+    pub amnezia: Option<AmneziaWgConfig>,
 }
 
 /// 解析 `wireguard://` 链接。
@@ -106,6 +147,7 @@ pub fn parse(uri: &str) -> Result<NodeConfig> {
             .map_err(|_| Error::config(format!("invalid wireguard listen_port {text:?}")))?,
         None => 0,
     };
+    let amnezia = parse_amnezia(&get)?;
 
     let name = match parts.fragment_text()? {
         Some(text) if !text.is_empty() => text,
@@ -126,6 +168,7 @@ pub fn parse(uri: &str) -> Result<NodeConfig> {
             reserved,
             mtu,
             listen_port,
+            amnezia,
         }),
         transport: super::params::Transport::Tcp,
         security: Security::None,
@@ -160,9 +203,73 @@ pub fn to_uri(node: &NodeConfig) -> String {
         uri.push_str("&listen_port=");
         uri.push_str(&config.listen_port.to_string());
     }
+    if let Some(awg) = &config.amnezia {
+        if awg.jc != 0 {
+            uri.push_str(&format!("&jc={}", awg.jc));
+        }
+        if awg.jmin != 0 {
+            uri.push_str(&format!("&jmin={}", awg.jmin));
+        }
+        if awg.jmax != 0 {
+            uri.push_str(&format!("&jmax={}", awg.jmax));
+        }
+        if awg.s1 != 0 {
+            uri.push_str(&format!("&s1={}", awg.s1));
+        }
+        if awg.s2 != 0 {
+            uri.push_str(&format!("&s2={}", awg.s2));
+        }
+        if awg.h1 != 1 {
+            uri.push_str(&format!("&h1={}", awg.h1));
+        }
+        if awg.h2 != 2 {
+            uri.push_str(&format!("&h2={}", awg.h2));
+        }
+        if awg.h3 != 3 {
+            uri.push_str(&format!("&h3={}", awg.h3));
+        }
+        if awg.h4 != 4 {
+            uri.push_str(&format!("&h4={}", awg.h4));
+        }
+    }
     uri.push('#');
     uri.push_str(&percent_encode(&node.name));
     uri
+}
+
+fn parse_amnezia(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<AmneziaWgConfig>> {
+    let keys = ["jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"];
+    if !keys.iter().any(|k| get(k).is_some()) {
+        return Ok(None);
+    }
+    let parse_u16 = |name: &str| -> Result<u16> {
+        match get(name) {
+            Some(v) => v
+                .parse::<u16>()
+                .map_err(|_| Error::config(format!("invalid amneziawg {name} {v:?}"))),
+            None => Ok(0),
+        }
+    };
+    let parse_u32 = |name: &str, default: u32| -> Result<u32> {
+        match get(name) {
+            Some(v) => v
+                .parse::<u32>()
+                .map_err(|_| Error::config(format!("invalid amneziawg {name} {v:?}"))),
+            None => Ok(default),
+        }
+    };
+    let awg = AmneziaWgConfig {
+        jc: parse_u16("jc")?,
+        jmin: parse_u16("jmin")?,
+        jmax: parse_u16("jmax")?,
+        s1: parse_u16("s1")?,
+        s2: parse_u16("s2")?,
+        h1: parse_u32("h1", 1)?,
+        h2: parse_u32("h2", 2)?,
+        h3: parse_u32("h3", 3)?,
+        h4: parse_u32("h4", 4)?,
+    };
+    Ok(Some(awg))
 }
 
 /// 解析 32 字节密钥（base64）。
@@ -218,5 +325,24 @@ mod tests {
     fn rejects_missing_fields() {
         assert!(parse("wireguard://@vpn.example.com:51820?address=10.0.0.2/32").is_err());
         assert!(parse("wireguard://abc@vpn.example.com:51820").is_err());
+    }
+
+    #[test]
+    fn parses_and_round_trips_amneziawg_params() {
+        let private = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+        let public = base64::engine::general_purpose::STANDARD.encode([2u8; 32]);
+        let uri = format!(
+            "wireguard://{private}@vpn.example.com:51820?public_key={public}&address=10.0.0.2/32&jc=4&jmin=50&jmax=1000&s1=64&s2=32&h1=1001&h2=1002&h3=1003&h4=1004#awg"
+        );
+        let node = parse(&uri).unwrap();
+        let back = to_uri(&node);
+        let reparsed = parse(&back).unwrap();
+        assert_eq!(node.auth, reparsed.auth);
+        let ProtocolAuth::WireGuard(wg) = &reparsed.auth else {
+            panic!("expected wireguard");
+        };
+        let awg = wg.amnezia.as_ref().expect("expected amneziawg");
+        assert_eq!((awg.jc, awg.jmin, awg.jmax, awg.s1, awg.s2), (4, 50, 1000, 64, 32));
+        assert_eq!((awg.h1, awg.h2, awg.h3, awg.h4), (1001, 1002, 1003, 1004));
     }
 }

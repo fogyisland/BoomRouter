@@ -20,6 +20,7 @@
       <button type="button" data-view="connections"><i aria-hidden="true">⇄</i>连接<kbd aria-hidden="true">3</kbd></button>
       <button type="button" data-view="logs"><i aria-hidden="true">≡</i>日志<kbd aria-hidden="true">4</kbd></button>
       <button type="button" data-view="settings"><i aria-hidden="true">⚙</i>设置<kbd aria-hidden="true">5</kbd></button>
+      <button type="button" data-view="help"><i aria-hidden="true">?</i>帮助<kbd aria-hidden="true">6</kbd></button>
     </nav>
     <div class="side-foot">
       <div class="side-line"><span class="dot" id="health-dot"></span><span id="side-status">连接中…</span></div>
@@ -36,6 +37,7 @@
       <div class="top-actions">
         <span class="pill" id="pill-strategy">-</span>
         <span class="pill" id="pill-listen">-</span>
+        <button type="button" id="btn-help" data-view="help" title="查看使用帮助与协议图解 (6)">? 使用帮助</button>
         <button type="button" id="btn-theme" title="切换主题 (t)" aria-label="切换主题">◐</button>
         <button type="button" id="btn-refresh" title="立即刷新 (r)">刷新</button>
       </div>
@@ -96,11 +98,26 @@
             <button type="button" data-strategy="manual">手动指定</button>
           </div>
           <input id="node-filter" placeholder="筛选名称 / 地址 / 协议…" aria-label="筛选节点" autocomplete="off">
+          <button type="button" id="btn-sort-speed" title="按延迟从低到高排序">速度排序</button>
+          <span class="muted" id="node-count"></span>
           <span class="grow"></span>
           <button type="button" class="primary" data-action="probe">立即测速</button>
           <button type="button" data-action="probe-gemini">Gemini 评估</button>
           <button type="button" data-action="sub-update">更新订阅</button>
         </div>
+        <details class="panel add-node-panel" id="add-node-panel">
+          <summary>添加 / 导入节点 <span class="muted">（支持单条链接、批量链接、base64 与 Clash YAML，不会被订阅刷新覆盖）</span></summary>
+          <div class="add-node-body">
+            <div class="bypass-add">
+              <input type="text" id="node-uri-input" placeholder="单条链接：vless://… / trojan://… / ss://…" autocomplete="off">
+              <button type="button" class="primary" data-action="node-add">添加节点</button>
+            </div>
+            <div class="bypass-add">
+              <textarea id="node-import-input" rows="3" placeholder="批量导入：每行一条链接，或整段 base64 / Clash YAML"></textarea>
+              <button type="button" data-action="node-import">批量导入</button>
+            </div>
+          </div>
+        </details>
         <div class="panel table-wrap">
           <table>
             <thead>
@@ -159,6 +176,12 @@
                 <button type="button" data-action="sysproxy-geo" data-mode="geo">非国内</button>
                 <button type="button" data-action="sysproxy-global" data-mode="global">全局</button>
               </div>
+            </div>
+          </div>
+          <div class="setting">
+            <div><strong>局域网共享</strong><small id="lan-state">-</small></div>
+            <div class="actions">
+              <button type="button" id="btn-lan-toggle" data-action="lan-toggle">开启共享</button>
             </div>
           </div>
           <div class="setting">
@@ -278,6 +301,141 @@
         <div class="panel">
           <div class="panel-head"><h2>运行信息</h2></div>
           <dl class="kv" id="settings-info"></dl>
+        </div>
+      </section>
+
+      <section class="view" id="view-help">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>1. 连接与分流原理图解</h2>
+            <span class="muted">系统代理与 TUN 共用同一套分流规则与节点出站</span>
+          </div>
+          <div class="diagram-box">
+            <svg viewBox="0 0 820 170" class="help-svg" role="img" aria-label="连接与分流流程图">
+              <defs>
+                <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" opacity="0.65"/>
+                </marker>
+              </defs>
+              <rect x="12" y="45" width="140" height="72" rx="10" class="svg-box"/>
+              <text x="82" y="75" text-anchor="middle" class="svg-title">本机 / 局域网设备</text>
+              <text x="82" y="96" text-anchor="middle" class="svg-sub">浏览器 · 终端 · App</text>
+
+              <line x1="152" y1="81" x2="196" y2="81" class="svg-line" marker-end="url(#arr)"/>
+
+              <rect x="200" y="30" width="170" height="102" rx="10" class="svg-box accent"/>
+              <text x="285" y="56" text-anchor="middle" class="svg-title">流量入口 (入站)</text>
+              <text x="285" y="78" text-anchor="middle" class="svg-sub">系统代理 PAC / 非国内 / 全局</text>
+              <text x="285" y="97" text-anchor="middle" class="svg-sub">TUN 透明网卡 · 局域网共享</text>
+              <text x="285" y="116" text-anchor="middle" class="svg-sub">127.0.0.1 / 0.0.0.0:10808</text>
+
+              <line x1="370" y1="81" x2="414" y2="81" class="svg-line" marker-end="url(#arr)"/>
+
+              <rect x="418" y="38" width="165" height="86" rx="10" class="svg-box"/>
+              <text x="500" y="64" text-anchor="middle" class="svg-title">分流引擎 (Router)</text>
+              <text x="500" y="85" text-anchor="middle" class="svg-sub">例外规则 → 总是直连</text>
+              <text x="500" y="104" text-anchor="middle" class="svg-sub">域名 / GeoIP / 进程规则</text>
+
+              <line x1="583" y1="62" x2="635" y2="42" class="svg-line ok" marker-end="url(#arr)"/>
+              <line x1="583" y1="100" x2="635" y2="120" class="svg-line accent" marker-end="url(#arr)"/>
+
+              <rect x="640" y="16" width="168" height="52" rx="10" class="svg-box ok"/>
+              <text x="724" y="39" text-anchor="middle" class="svg-title">直接连接 (DIRECT)</text>
+              <text x="724" y="57" text-anchor="middle" class="svg-sub">国内站点 · 内网 · 例外</text>
+
+              <rect x="640" y="94" width="168" height="60" rx="10" class="svg-box accent"/>
+              <text x="724" y="118" text-anchor="middle" class="svg-title">加密代理节点出站</text>
+              <text x="724" y="137" text-anchor="middle" class="svg-sub">VLESS · Hy2 · Naive · AWG</text>
+            </svg>
+          </div>
+          <div class="help-grid">
+            <div class="help-card">
+              <h3>快速上手（3 步）</h3>
+              <ol>
+                <li>在<strong>节点</strong>页导入节点链接或更新订阅。</li>
+                <li>点击<strong>立即测速</strong>，确认有延迟正常的节点（或开启自动选择）。</li>
+                <li>在<strong>设置 → 系统代理</strong>选择 <code>PAC</code> / <code>非国内</code> / <code>全局</code>，即可开始使用。</li>
+              </ol>
+            </div>
+            <div class="help-card">
+              <h3>四大代理模式区别</h3>
+              <ul>
+                <li><strong>直连</strong>：关闭系统代理，仅保留本地 <code>10808</code> 监听端口。</li>
+                <li><strong>PAC</strong>：按配置里的 <code>rule</code> 规则生成 PAC 脚本，仅规则命中目标走代理。</li>
+                <li><strong>非国内</strong>：内置中国 IP 表，国内直连、境外自动走代理（推荐日常使用）。</li>
+                <li><strong>全局</strong>：除私网与例外名单外，全部浏览器流量经代理转发。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>2. 怎么导入、怎么粘贴节点</h2>
+            <button type="button" class="link" data-goto="nodes">前往节点页 →</button>
+          </div>
+          <div class="diagram-box">
+            <svg viewBox="0 0 820 110" class="help-svg" role="img" aria-label="节点导入三步流程">
+              <defs>
+                <marker id="arr2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" opacity="0.65"/>
+                </marker>
+              </defs>
+              <rect x="12" y="18" width="235" height="74" rx="10" class="svg-box"/>
+              <text x="129" y="44" text-anchor="middle" class="svg-title">① 复制任意格式节点内容</text>
+              <text x="129" y="65" text-anchor="middle" class="svg-sub">单条链接 · 多行混排 · Base64 · Clash YAML</text>
+
+              <line x1="247" y1="55" x2="290" y2="55" class="svg-line" marker-end="url(#arr2)"/>
+
+              <rect x="294" y="18" width="235" height="74" rx="10" class="svg-box accent"/>
+              <text x="411" y="44" text-anchor="middle" class="svg-title">② 节点页 → 添加 / 导入节点</text>
+              <text x="411" y="65" text-anchor="middle" class="svg-sub">粘贴后点「添加/导入」或从本地文件读取</text>
+
+              <line x1="529" y1="55" x2="572" y2="55" class="svg-line" marker-end="url(#arr2)"/>
+
+              <rect x="576" y="18" width="232" height="74" rx="10" class="svg-box ok"/>
+              <text x="692" y="44" text-anchor="middle" class="svg-title">③ 自动去重并永久保留</text>
+              <text x="692" y="65" text-anchor="middle" class="svg-sub">记入 manual_node，订阅刷新不覆盖</text>
+            </svg>
+          </div>
+          <div class="help-examples">
+            <div class="help-example">
+              <div class="ex-head"><strong>VLESS (REALITY + Vision)</strong><button type="button" data-copy-target="ex-vless">复制示例</button></div>
+              <code id="ex-vless">vless://uuid@example.com:443?encryption=none&amp;flow=xtls-rprx-vision&amp;security=reality&amp;sni=www.microsoft.com&amp;fp=chrome&amp;pbk=公钥&amp;sid=shortId&amp;type=tcp#VLESS-REALITY</code>
+            </div>
+            <div class="help-example">
+              <div class="ex-head"><strong>Hysteria2 (Salamander 混淆 + 端口跳跃)</strong><button type="button" data-copy-target="ex-hy2">复制示例</button></div>
+              <code id="ex-hy2">hy2://你的密码@example.com:443?obfs=salamander&amp;obfs-password=混淆密码&amp;mport=20000-30000&amp;sni=example.com#Hy2-Salamander</code>
+            </div>
+            <div class="help-example">
+              <div class="ex-head"><strong>NaïveProxy (HTTP/2 CONNECT)</strong><button type="button" data-copy-target="ex-naive">复制示例</button></div>
+              <code id="ex-naive">naive+https://用户名:密码@example.com:443?sni=example.com&amp;fp=chrome#Naive节点</code>
+            </div>
+            <div class="help-example">
+              <div class="ex-head"><strong>AmneziaWG / WireGuard</strong><button type="button" data-copy-target="ex-awg">复制示例</button></div>
+              <code id="ex-awg">wireguard://私钥Base64@example.com:51820?public_key=公钥Base64&amp;address=10.0.0.2/32&amp;jc=4&amp;jmin=50&amp;jmax=1000&amp;s1=64&amp;s2=32&amp;h1=1001&amp;h2=1002&amp;h3=1003&amp;h4=1004#AmneziaWG</code>
+            </div>
+            <div class="help-example">
+              <div class="ex-head"><strong>批量导入支持格式</strong><button type="button" data-copy-target="ex-yaml">复制示例</button></div>
+              <code id="ex-yaml">proxies:
+- { name: Naive节点, type: naive, server: example.com, port: 443, username: user, password: pass }
+- { name: Hy2节点, type: hysteria2, server: example.com, port: 443, password: secret, obfs: salamander, obfs-password: obfs }</code>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>3. 进阶功能说明</h2></div>
+          <div class="help-grid">
+            <div class="help-card">
+              <h3>局域网共享</h3>
+              <p>在<strong>设置 → 系统集成 → 局域网共享</strong>一键开启后，监听地址会切换为 <code>0.0.0.0:10808</code>。同一 Wi-Fi 下的手机或其它电脑只需将代理设置为提示中的「本机局域网 IP:10808」（SOCKS5/HTTP 通用）。</p>
+            </div>
+            <div class="help-card">
+              <h3>Gemini / Antigravity 地区评估</h3>
+              <p>在节点页点击<strong>Gemini 评估</strong>，内核会通过各节点实际探测出口地区与 Google 后端位置资格，并在节点行展示结果，避免仅测 TCP 延迟导致登录后提示地区不支持。</p>
+            </div>
+          </div>
         </div>
       </section>
     </main>

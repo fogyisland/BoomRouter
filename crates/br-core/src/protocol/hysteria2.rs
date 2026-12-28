@@ -10,13 +10,13 @@
 //!   （RFC: PROTOCOL.md "Proxy Requests / TCP"）。
 //! - **UDP relay**：QUIC Unreliable Datagram 承载 `UDPMessage`，支持分片重组
 //!   （RFC 9221 datagram + Hysteria2 会话/分片头）。
-//! - **Salamander 混淆**：明确不支持（连接时报 [`Error::Unsupported`]）。
+//! - **Salamander 混淆**：支持 `obfs=salamander`（8 字节随机盐 + `BLAKE2b-256(psk || salt)`
+//!   流式异或封装，通过自定义 `quinn::AsyncUdpSocket` 透明包裹）。
 //!
-//! 限定：每条 [`connect`] / [`connect_udp`] 隧道独占一个 QUIC 连接
-//! （与本 crate 其他协议「一条隧道一条物理连接」的模型一致）；
+//! 限定：每条 [`connect`] / [`connect_udp`] 隧道复用或新建 QUIC 连接；
 //! 带宽参数只用于认证协商，不做 BRUTAL 拥塞控制（依赖 quinn 默认 cubic）。
 
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -25,6 +25,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
@@ -69,8 +70,7 @@ const QUIC_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 /// Hysteria2 节点配置。
 ///
-/// [`QuicConfig`] 字段语义见其文档；`obfs` / `obfs_password` 在此实现中
-/// 触发明确的「不支持」错误。
+/// [`QuicConfig`] 字段语义见其文档；支持 `obfs=salamander`。
 fn node_quic_config(node: &NodeConfig) -> Result<&QuicConfig> {
     match &node.auth {
         crate::node::ProtocolAuth::Hysteria2(config) => Ok(config),
@@ -109,12 +109,14 @@ fn hy2_pool() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, q
 
 fn hy2_pool_key(node: &NodeConfig, config: &QuicConfig) -> String {
     format!(
-        "{}:{}|{}|{}|{}",
+        "{}:{}|{}|{}|{}|{}|{}",
         node.server,
         node.port,
         config.sni.as_deref().unwrap_or(""),
         config.allow_insecure,
-        config.auth
+        config.auth,
+        config.obfs.as_deref().unwrap_or(""),
+        config.obfs_password.as_deref().unwrap_or("")
     )
 }
 
@@ -181,10 +183,21 @@ async fn establish(
     deadline: tokio::time::Instant,
 ) -> Result<(quinn::Connection, H3Response)> {
     let config = node_quic_config(node)?;
-    if config.obfs.is_some() {
-        return Err(Error::unsupported(
-            "hysteria2 salamander obfuscation is not supported yet",
-        ));
+    if let Some(obfs) = config.obfs.as_deref() {
+        if !obfs.eq_ignore_ascii_case("salamander") {
+            return Err(Error::unsupported(format!(
+                "hysteria2 obfs {obfs:?} is not supported"
+            )));
+        }
+        if config
+            .obfs_password
+            .as_deref()
+            .is_none_or(|p| p.is_empty())
+        {
+            return Err(Error::config(
+                "hysteria2 salamander obfs requires non-empty obfs-password",
+            ));
+        }
     }
     let connection = connect_quic(node, config, deadline).await?;
     let rx_bps = config.down_mbps.unwrap_or(0) as u64 * 1_000_000 / 8;
@@ -197,13 +210,19 @@ async fn establish(
     Ok((connection, response))
 }
 
-/// 建立 QUIC 连接（复用全局客户端 endpoint，支持 `mport` 端口跳跃）。
+/// 建立 QUIC 连接（复用全局客户端 endpoint，支持 `mport` 端口跳跃与 Salamander 混淆）。
 async fn connect_quic(
     node: &NodeConfig,
     config: &QuicConfig,
     deadline: tokio::time::Instant,
 ) -> Result<quinn::Connection> {
-    let endpoint = shared_endpoint()?;
+    let endpoint = match config.obfs.as_deref() {
+        Some(obfs) if obfs.eq_ignore_ascii_case("salamander") => {
+            let password = config.obfs_password.as_deref().unwrap_or_default();
+            salamander_endpoint(password).await?
+        }
+        _ => shared_endpoint()?.clone(),
+    };
     let port = pick_hop_port(node.port, config.ports.as_deref());
     let remote = resolve_server(&node.server, port, deadline).await?;
     let client_config = quinn_client_config(config)?;
@@ -813,6 +832,231 @@ fn random_u32() -> u32 {
     }
 }
 
+/// 按 Salamander 密码缓存的 QUIC endpoint 池。
+fn salamander_endpoints(
+) -> &'static tokio::sync::Mutex<std::collections::HashMap<String, quinn::Endpoint>> {
+    static POOL: OnceLock<tokio::sync::Mutex<std::collections::HashMap<String, quinn::Endpoint>>> =
+        OnceLock::new();
+    POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+async fn salamander_endpoint(password: &str) -> Result<quinn::Endpoint> {
+    let mut guard = salamander_endpoints().lock().await;
+    if let Some(ep) = guard.get(password) {
+        return Ok(ep.clone());
+    }
+    let std_sock = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+        .map_err(|error| Error::Io(io::Error::new(error.kind(), format!("salamander bind: {error}"))))?;
+    std_sock
+        .set_nonblocking(true)
+        .map_err(|error| Error::Io(io::Error::new(error.kind(), format!("salamander nonblocking: {error}"))))?;
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let inner = runtime
+        .wrap_udp_socket(std_sock)
+        .map_err(|error| Error::Io(io::Error::new(error.kind(), format!("salamander wrap: {error}"))))?;
+    let wrapped = Arc::new(SalamanderUdpSocket {
+        inner,
+        psk: password.as_bytes().to_vec(),
+        rng: SystemRandom::new(),
+    });
+    let ep = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        wrapped,
+        runtime,
+    )
+    .map_err(|error| Error::Io(io::Error::new(error.kind(), format!("salamander endpoint: {error}"))))?;
+    guard.insert(password.to_string(), ep.clone());
+    Ok(ep)
+}
+
+#[derive(Debug)]
+struct SalamanderUdpSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    psk: Vec<u8>,
+    rng: SystemRandom,
+}
+
+impl quinn::AsyncUdpSocket for SalamanderUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        let mut salt = [0u8; 8];
+        self.rng
+            .fill(&mut salt)
+            .map_err(|_| io::Error::other("salamander random salt failed"))?;
+        let sealed = salamander_seal(&self.psk, &salt, transmit.contents);
+        let wrapped = quinn::udp::Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            contents: &sealed,
+            segment_size: None,
+            src_ip: transmit.src_ip,
+        };
+        self.inner.try_send(&wrapped)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        match self.inner.poll_recv(cx, bufs, meta) {
+            Poll::Ready(Ok(count)) => {
+                for i in 0..count {
+                    let len = meta[i].len;
+                    if let Some(plain_len) = salamander_open_in_place(&self.psk, &mut bufs[i][..len]) {
+                        meta[i].len = plain_len;
+                        meta[i].stride = plain_len;
+                    } else {
+                        meta[i].len = 0;
+                        meta[i].stride = 0;
+                    }
+                }
+                Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        1
+    }
+}
+
+/// Salamander 出站封装：`[8 字节随机盐] || [payload ^ BLAKE2b-256(psk || salt)]`。
+fn salamander_seal(psk: &[u8], salt: &[u8; 8], payload: &[u8]) -> Vec<u8> {
+    let key = blake2b_256(&[psk, salt]);
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(salt);
+    for (idx, &byte) in payload.iter().enumerate() {
+        out.push(byte ^ key[idx % 32]);
+    }
+    out
+}
+
+/// Salamander 入站解封（原地修改缓冲区），返回明文长度；报文过短时返回 `None`。
+fn salamander_open_in_place(psk: &[u8], packet: &mut [u8]) -> Option<usize> {
+    if packet.len() < 8 {
+        return None;
+    }
+    let mut salt = [0u8; 8];
+    salt.copy_from_slice(&packet[..8]);
+    let key = blake2b_256(&[psk, &salt]);
+    let plain_len = packet.len() - 8;
+    for i in 0..plain_len {
+        packet[i] = packet[8 + i] ^ key[i % 32];
+    }
+    Some(plain_len)
+}
+
+// -------------------- BLAKE2b-256（RFC 7693）--------------------
+
+const BLAKE2B_IV: [u64; 8] = [
+    0x6A09_E667_F3BC_C908,
+    0xBB67_AE85_84CA_A73B,
+    0x3C6E_F372_FE94_F82B,
+    0xA54F_F53A_5F1D_36F1,
+    0x510E_527F_ADE6_82D1,
+    0x9B05_688C_2B3E_6C1F,
+    0x1F83_D9AB_FB41_BD6B,
+    0x5BE0_CD19_137E_2179,
+];
+
+const BLAKE2B_SIGMA: [[usize; 16]; 12] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+];
+
+fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
+    let mut v = [0u64; 16];
+    v[..8].copy_from_slice(h);
+    v[8..].copy_from_slice(&BLAKE2B_IV);
+    v[12] ^= t as u64;
+    v[13] ^= (t >> 64) as u64;
+    if last {
+        v[14] = !v[14];
+    }
+    let mut m = [0u64; 16];
+    for (i, chunk) in block.chunks_exact(8).enumerate() {
+        m[i] = u64::from_le_bytes(chunk.try_into().unwrap());
+    }
+    macro_rules! g {
+        ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {
+            v[$a] = v[$a].wrapping_add(v[$b]).wrapping_add($x);
+            v[$d] = (v[$d] ^ v[$a]).rotate_right(32);
+            v[$c] = v[$c].wrapping_add(v[$d]);
+            v[$b] = (v[$b] ^ v[$c]).rotate_right(24);
+            v[$a] = v[$a].wrapping_add(v[$b]).wrapping_add($y);
+            v[$d] = (v[$d] ^ v[$a]).rotate_right(16);
+            v[$c] = v[$c].wrapping_add(v[$d]);
+            v[$b] = (v[$b] ^ v[$c]).rotate_right(63);
+        };
+    }
+    for s in BLAKE2B_SIGMA {
+        g!(0, 4, 8, 12, m[s[0]], m[s[1]]);
+        g!(1, 5, 9, 13, m[s[2]], m[s[3]]);
+        g!(2, 6, 10, 14, m[s[4]], m[s[5]]);
+        g!(3, 7, 11, 15, m[s[6]], m[s[7]]);
+        g!(0, 5, 10, 15, m[s[8]], m[s[9]]);
+        g!(1, 6, 11, 12, m[s[10]], m[s[11]]);
+        g!(2, 7, 8, 13, m[s[12]], m[s[13]]);
+        g!(3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+    for i in 0..8 {
+        h[i] ^= v[i] ^ v[i + 8];
+    }
+}
+
+fn blake2b_256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = BLAKE2B_IV;
+    h[0] ^= 0x0101_0000 ^ 32;
+    let total_len: usize = parts.iter().map(|p| p.len()).sum();
+    if total_len == 0 {
+        blake2b_compress(&mut h, &[0u8; 128], 0, true);
+    } else {
+        let mut buf = Vec::with_capacity(total_len);
+        for part in parts {
+            buf.extend_from_slice(part);
+        }
+        let chunks = buf.chunks(128);
+        let n_chunks = chunks.len();
+        let mut offset = 0u128;
+        for (idx, chunk) in chunks.enumerate() {
+            let mut block = [0u8; 128];
+            block[..chunk.len()].copy_from_slice(chunk);
+            offset += chunk.len() as u128;
+            blake2b_compress(&mut h, &block, offset, idx + 1 == n_chunks);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h[..4].iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -951,5 +1195,32 @@ mod tests {
                 (":method".to_string(), "POST".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn blake2b_256_matches_rfc_vector() {
+        let digest = blake2b_256(&[b"abc"]);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+        );
+    }
+
+    #[test]
+    fn salamander_round_trips_and_rejects_short_packets() {
+        let psk = b"my-salamander-secret";
+        let salt = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let payload = b"QUIC initial packet payload for hysteria2 salamander test";
+        let mut sealed = salamander_seal(psk, &salt, payload);
+        assert_eq!(sealed.len(), 8 + payload.len());
+        assert_ne!(&sealed[8..], payload);
+
+        let plain_len = salamander_open_in_place(psk, &mut sealed).expect("valid packet");
+        assert_eq!(plain_len, payload.len());
+        assert_eq!(&sealed[..plain_len], payload);
+
+        let mut short = [0u8; 7];
+        assert!(salamander_open_in_place(psk, &mut short).is_none());
     }
 }

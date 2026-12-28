@@ -10,6 +10,7 @@
     connections: ['活跃连接', '实时 TCP 连接与流量'],
     logs: ['日志', '内存环形缓冲实时日志'],
     settings: ['设置', '系统集成与配置维护'],
+    help: ['使用帮助', '连接架构图解、导入方式与全协议示例'],
   };
   const state = {
     view: 'overview',
@@ -18,6 +19,7 @@
     stats: null,
     nodesMeta: null,
     nodesKey: '',
+    sortBySpeed: false,
     connectionsKey: '',
     connections: [],
     logs: [],
@@ -29,6 +31,7 @@
     chartPending: false,
     infoKey: '',
     sysproxy: null,
+    listen: null,
     bypass: [],
     processRules: [],
     profiles: [],
@@ -103,7 +106,13 @@
     const timer = setTimeout(() => controller.abort(), opts.timeout || 10000);
     let resp;
     try {
-      resp = await fetch(path, { method: opts.method || 'GET', headers, signal: controller.signal, cache: 'no-store' });
+      resp = await fetch(path, {
+        method: opts.method || 'GET',
+        headers,
+        body: opts.body,
+        signal: controller.signal,
+        cache: 'no-store',
+      });
     } catch (error) {
       if (error && error.name === 'AbortError') throw new Error('请求超时：' + path);
       throw new Error('网络错误：' + (error && error.message ? error.message : error));
@@ -417,25 +426,47 @@
     return td;
   }
 
+  function speedCompare(a, b) {
+    const rank = (n) => {
+      if (n.ok && n.latency_ms != null) return [0, Number(n.latency_ms)];
+      if (n.ok) return [1, Number.MAX_SAFE_INTEGER];
+      return [2, Number.MAX_SAFE_INTEGER];
+    };
+    const [ra, la] = rank(a);
+    const [rb, lb] = rank(b);
+    return ra !== rb ? ra - rb : la - lb;
+  }
+
   function renderNodes() {
     const meta = state.nodesMeta;
     if (!meta) return;
     const filter = ($('node-filter').value || '').trim().toLowerCase();
-    const key = JSON.stringify(meta) + '|' + filter;
+    const key = JSON.stringify(meta) + '|' + filter + '|' + state.sortBySpeed;
     if (key === state.nodesKey) return;
     state.nodesKey = key;
     for (const btn of document.querySelectorAll('#strategy-seg button')) {
       btn.classList.toggle('active', btn.dataset.strategy === meta.strategy);
     }
+    const sortBtn = $('btn-sort-speed');
+    if (sortBtn) sortBtn.classList.toggle('active', state.sortBySpeed);
     const body = $('nodes-body');
-    const nodes = (meta.nodes || []).filter((node) => {
+    const allNodes = meta.nodes || [];
+    const onlineCount = allNodes.filter((n) => n.ok).length;
+    const nodes = allNodes.filter((node) => {
       if (!filter) return true;
       return (node.name + ' ' + node.server + ' ' + (node.protocol || '') + ' ' + node.transport + ' ' + node.security + ' ' + (node.flow || ''))
         .toLowerCase().includes(filter);
     });
+    if (state.sortBySpeed) nodes.sort(speedCompare);
+    const countEl = $('node-count');
+    if (countEl) {
+      countEl.textContent = filter
+        ? `显示 ${nodes.length} / ${allNodes.length}（在线 ${onlineCount}）`
+        : `共 ${allNodes.length} 个（在线 ${onlineCount}）`;
+    }
     if (!nodes.length) {
       const tr = document.createElement('tr');
-      const td = cell((meta.nodes || []).length ? '没有匹配的节点' : '尚未配置节点', 'empty');
+      const td = cell(allNodes.length ? '没有匹配的节点' : '尚未配置节点', 'empty');
       td.colSpan = 8;
       tr.appendChild(td);
       body.replaceChildren(tr);
@@ -464,12 +495,20 @@
       statusTd.appendChild(pill);
       tr.append(statusTd, cell(node.last_error || '-', 'err'));
       const actionTd = document.createElement('td');
+      const wrap = document.createElement('div');
+      wrap.className = 'node-actions';
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = node.effective ? '当前' : '切换';
       btn.dataset.select = node.name;
       btn.disabled = !!node.effective && meta.strategy === 'manual';
-      actionTd.appendChild(btn);
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'danger';
+      del.textContent = '删除';
+      del.dataset.removeNode = node.name;
+      wrap.append(btn, del);
+      actionTd.appendChild(wrap);
       tr.appendChild(actionTd);
       frag.appendChild(tr);
     }
@@ -622,7 +661,12 @@
   }
 
   async function loadIntegration() {
-    const results = await Promise.allSettled([api('/system-proxy'), api('/autostart'), api('/proxy-bypass')]);
+    const results = await Promise.allSettled([
+      api('/system-proxy'),
+      api('/autostart'),
+      api('/proxy-bypass'),
+      api('/listen'),
+    ]);
     if (results[0].status === 'fulfilled') {
       state.sysproxy = results[0].value;
       const modeText = { off: '直连', pac: 'PAC', geo: '非国内（GEO）', global: '全局' };
@@ -647,6 +691,21 @@
     if (results[2].status === 'fulfilled') {
       state.bypass = results[2].value.bypass || [];
       renderBypassList();
+    }
+    if (results[3] && results[3].status === 'fulfilled') {
+      state.listen = results[3].value;
+      const lanEl = $('lan-state');
+      const lanBtn = $('btn-lan-toggle');
+      if (lanEl) {
+        const addrs = (state.listen.addresses || []).map((ip) => ip + ':' + state.listen.port).join('、');
+        lanEl.textContent = state.listen.lan_open
+          ? '已对局域网开放 · ' + (addrs || state.listen.listen) + (state.listen.firewall ? '（防火墙已放行）' : '（需放行入站端口）')
+          : '仅本机可用 · ' + state.listen.listen;
+      }
+      if (lanBtn) {
+        lanBtn.textContent = state.listen.lan_open ? '关闭共享' : '开启共享';
+        lanBtn.classList.toggle('active', !!state.listen.lan_open);
+      }
     }
   }
 
@@ -963,6 +1022,14 @@
     await Promise.all([loadNodes(), loadStatus()]);
   }
 
+  async function removeNode(name) {
+    if (!window.confirm('确定删除节点「' + name + '」？')) return;
+    await api('/nodes/remove?name=' + encodeURIComponent(name), { method: 'POST' });
+    toast('已删除节点：' + name);
+    state.nodesKey = '';
+    await Promise.all([loadNodes(), loadStatus()]);
+  }
+
   const ACTIONS = {
     async probe() {
       const result = await api('/probe', { method: 'POST', timeout: 60000 });
@@ -1078,6 +1145,36 @@
     async 'probe-save'() {
       await saveProbeSettings();
     },
+    async 'node-add'() {
+      const input = $('node-uri-input');
+      const uri = (input ? input.value : '').trim();
+      if (!uri) { toast('请输入节点链接', true); return; }
+      const result = await api('/nodes/add?uri=' + encodeURIComponent(uri), { method: 'POST' });
+      if (input) input.value = '';
+      toast('已添加节点：' + (result.name || '成功'));
+      state.nodesKey = '';
+      await Promise.all([loadNodes(), loadStatus()]);
+    },
+    async 'node-import'() {
+      const input = $('node-import-input');
+      const body = (input ? input.value : '').trim();
+      if (!body) { toast('请粘贴节点内容', true); return; }
+      const result = await api('/nodes/import', { method: 'POST', body });
+      if (input) input.value = '';
+      const skipped = (result.skipped || []).length;
+      toast(`导入完成：新增 ${result.added || 0} 个` + (skipped ? `，跳过 ${skipped} 条` : ''));
+      state.nodesKey = '';
+      await Promise.all([loadNodes(), loadStatus()]);
+    },
+    async 'lan-toggle'() {
+      if (!state.listen) await loadIntegration();
+      const port = (state.listen && state.listen.port) || 10808;
+      const open = !!(state.listen && state.listen.lan_open);
+      const nextAddr = (open ? '127.0.0.1:' : '0.0.0.0:') + port;
+      const result = await api('/listen/set?address=' + encodeURIComponent(nextAddr) + '&lan=' + (open ? '0' : '1'), { method: 'POST' });
+      toast(open ? '已关闭局域网共享（仅本机可用）' : '已开启局域网共享：' + (result.listen || nextAddr));
+      await Promise.all([loadIntegration(), loadStatus()]);
+    },
   };
 
   async function runAction(name, button) {
@@ -1120,6 +1217,25 @@
         withButtonLock(button, () => selectNode(button.dataset.select));
         return;
       }
+      if (button.dataset.removeNode) {
+        withButtonLock(button, () => removeNode(button.dataset.removeNode));
+        return;
+      }
+      if (button.dataset.copyTarget) {
+        const target = $(button.dataset.copyTarget);
+        if (target) {
+          const text = target.textContent || '';
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(
+              () => toast('已复制示例到剪贴板'),
+              () => toast('复制失败，请手动选中复制', true),
+            );
+          } else {
+            toast('当前环境不支持自动复制，请手动选中', true);
+          }
+        }
+        return;
+      }
       if (button.dataset.action === 'bypass-remove') {
         withButtonLock(button, () => removeBypassEntry(Number(button.dataset.index)));
         return;
@@ -1153,6 +1269,7 @@
       ['bypass-input', 'bypass-add'],
       ['process-input', 'process-add'],
       ['profile-input', 'profile-save'],
+      ['node-uri-input', 'node-add'],
     ]) {
       const el = $(inputId);
       if (el) {
@@ -1167,6 +1284,13 @@
     }
 
     $('node-filter').addEventListener('input', renderNodes);
+    const sortBtn = $('btn-sort-speed');
+    if (sortBtn) {
+      sortBtn.addEventListener('click', () => {
+        state.sortBySpeed = !state.sortBySpeed;
+        renderNodes();
+      });
+    }
     $('conn-filter').addEventListener('input', renderConnections);
     for (const id of ['pool-url', 'pool-token', 'pool-name']) {
       $(id).addEventListener('input', () => { state.poolFormTouched = true; });
@@ -1181,8 +1305,8 @@
     document.addEventListener('keydown', (event) => {
       const tag = (event.target && event.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.ctrlKey || event.metaKey || event.altKey) return;
-      const views = ['overview', 'nodes', 'connections', 'logs', 'settings'];
-      if (event.key >= '1' && event.key <= '5') { switchView(views[Number(event.key) - 1]); return; }
+      const views = ['overview', 'nodes', 'connections', 'logs', 'settings', 'help'];
+      if (event.key >= '1' && event.key <= '6') { switchView(views[Number(event.key) - 1]); return; }
       if (event.key === 't' || event.key === 'T') { toggleTheme(); return; }
       if (event.key === 'r' || event.key === 'R') { tick(true); toast('已刷新'); return; }
       if (event.key === '/') {

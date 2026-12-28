@@ -44,7 +44,7 @@ body {
   font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
-button, input, select { font: inherit; color: inherit; }
+button, input, select, textarea { font: inherit; color: inherit; }
 button {
   background: var(--panel-2);
   border: 1px solid var(--border);
@@ -56,17 +56,18 @@ button {
 button:hover { border-color: var(--accent); }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 button.primary { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+button.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 button.danger { background: rgba(248, 81, 73, .12); border-color: rgba(248, 81, 73, .45); color: var(--bad); }
 button.link { background: none; border: none; color: var(--accent); padding: 2px 4px; }
 button:disabled { opacity: .5; cursor: not-allowed; }
-input, select {
+input, select, textarea {
   background: var(--bg-soft);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 6px 10px;
   min-width: 0;
 }
-input::placeholder { color: var(--muted); }
+input::placeholder, textarea::placeholder { color: var(--muted); }
 .muted { color: var(--muted); }
 .grow { flex: 1; }
 
@@ -213,8 +214,49 @@ main { padding: 20px 24px 48px; max-width: 1320px; width: 100%; }
 .bypass-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .bypass-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: var(--panel, rgba(255,255,255,0.04)); border: 1px solid var(--border); border-radius: 8px; }
 .bypass-list li code { font-size: 12px; }
-.bypass-add { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
-.bypass-add input { flex: 1 1 180px; }
+.bypass-add { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; align-items: flex-start; }
+.bypass-add input, .bypass-add textarea { flex: 1 1 220px; }
+.bypass-add textarea { resize: vertical; font: 12px/1.45 var(--mono); }
+.add-node-panel { margin-top: 10px; padding: 10px 14px; }
+.add-node-panel summary { cursor: pointer; font-weight: 500; font-size: 13px; user-select: none; list-style: none; }
+.add-node-panel summary::-webkit-details-marker { display: none; }
+.add-node-panel summary::before { content: "▸ "; color: var(--muted); }
+.add-node-panel[open] summary::before { content: "▾ "; }
+.add-node-body { margin-top: 8px; }
+.node-actions { display: flex; gap: 6px; justify-content: flex-end; white-space: nowrap; }
+
+/* 帮助页与 SVG 图解 */
+.diagram-box {
+  background: var(--bg-soft); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px; overflow-x: auto; margin-bottom: 14px;
+}
+.help-svg { width: 100%; min-width: 640px; height: auto; display: block; color: var(--text); }
+.svg-box { fill: var(--panel); stroke: var(--border-strong); stroke-width: 1.5; }
+.svg-box.accent { fill: var(--accent-soft); stroke: var(--accent); }
+.svg-box.ok { fill: rgba(63, 185, 80, .12); stroke: var(--ok); }
+.svg-title { fill: var(--text); font-size: 13px; font-weight: 600; }
+.svg-sub { fill: var(--muted); font-size: 11px; }
+.svg-line { stroke: var(--muted); stroke-width: 1.8; fill: none; }
+.svg-line.accent { stroke: var(--accent); }
+.svg-line.ok { stroke: var(--ok); }
+.help-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.help-card {
+  background: var(--bg-soft); border: 1px solid var(--border); border-radius: 8px;
+  padding: 12px 14px; font-size: 13px;
+}
+.help-card h3 { margin: 0 0 8px; font-size: 13.5px; color: var(--accent); }
+.help-card p, .help-card ol, .help-card ul { margin: 0; padding-left: 18px; line-height: 1.7; }
+.help-card p { padding-left: 0; }
+.help-card code { font-family: var(--mono); font-size: 12px; background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+.help-examples { display: flex; flex-direction: column; gap: 10px; }
+.help-example {
+  background: var(--bg-soft); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+}
+.help-example .ex-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12.5px; }
+.help-example code {
+  display: block; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-all;
+  color: var(--muted); user-select: all;
+}
 .chart-wrap { position: relative; height: 190px; }
 .chart-wrap canvas { width: 100%; height: 100%; display: block; }
 

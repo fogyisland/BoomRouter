@@ -17,6 +17,7 @@ pub mod relay;
 pub mod shadowsocks;
 pub mod socks;
 pub mod anytls;
+pub mod naive;
 pub mod trojan;
 pub mod uri;
 pub mod vless;
@@ -58,6 +59,8 @@ pub enum ProtocolKind {
     Hysteria2,
     /// TUIC
     Tuic,
+    /// NaïveProxy（HTTP/2 CONNECT over TLS）
+    Naive,
     /// 经云端中继使用跳板出口
     Relay,
 }
@@ -75,6 +78,7 @@ impl ProtocolKind {
             ProtocolKind::WireGuard => "wireguard",
             ProtocolKind::Hysteria2 => "hysteria2",
             ProtocolKind::Tuic => "tuic",
+            ProtocolKind::Naive => "naive",
             ProtocolKind::Relay => "relay",
         }
     }
@@ -92,6 +96,7 @@ impl ProtocolKind {
             ProtocolKind::WireGuard => "wireguard",
             ProtocolKind::Hysteria2 => "hy2",
             ProtocolKind::Tuic => "tuic",
+            ProtocolKind::Naive => "naive+https",
             ProtocolKind::Relay => "relay",
         }
     }
@@ -141,6 +146,12 @@ pub enum ProtocolAuth {
     Hysteria2(QuicConfig),
     /// TUIC 参数。
     Tuic(QuicConfig),
+    /// NaïveProxy 凭据与填充选项。
+    Naive {
+        username: Option<String>,
+        password: Option<String>,
+        padding: bool,
+    },
     /// 跳板节点：控制面地址与凭据。
     Relay(RelayAuth),
 }
@@ -185,6 +196,7 @@ impl NodeConfig {
             "wireguard" | "wg" => wireguard::parse(trimmed)?,
             "hy2" | "hysteria2" => quic::parse_hysteria2(trimmed)?,
             "tuic" => quic::parse_tuic(trimmed)?,
+            "naive" | "naive+https" | "naive+http" => naive::parse(trimmed)?,
             other => {
                 return Err(Error::config(format!(
                     "unsupported node link scheme {other:?}: {}",
@@ -207,6 +219,7 @@ impl NodeConfig {
             ProtocolKind::Socks5 | ProtocolKind::Http => socks::to_uri(self),
             ProtocolKind::WireGuard => wireguard::to_uri(self),
             ProtocolKind::Hysteria2 | ProtocolKind::Tuic => quic::to_uri(self),
+            ProtocolKind::Naive => naive::to_uri(self),
             ProtocolKind::Relay => relay::to_uri(self),
         }
     }
@@ -495,6 +508,20 @@ impl NodeConfig {
                         "node {:?}: {} requires an authentication string",
                         self.name,
                         self.protocol.as_str()
+                    )));
+                }
+            }
+            ProtocolAuth::Naive { .. } => {
+                if !matches!(self.transport, Transport::Tcp) {
+                    return Err(Error::unsupported(format!(
+                        "node {:?}: naive proxy only supports tcp transport",
+                        self.name
+                    )));
+                }
+                if !matches!(self.security, Security::None | Security::Tls { .. }) {
+                    return Err(Error::unsupported(format!(
+                        "node {:?}: naive proxy only supports tls or plain tcp",
+                        self.name
                     )));
                 }
             }

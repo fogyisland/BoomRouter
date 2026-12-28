@@ -49,6 +49,8 @@ enum Page {
     Monitor,
     /// 系统设置（运行参数 / 集成维护 / 多配置档案）。
     Settings,
+    /// 使用帮助（连接原理图解 / 导入教程 / 全协议示例）。
+    Help,
 }
 
 impl Page {
@@ -61,6 +63,7 @@ impl Page {
             Page::Pool => "节点共享",
             Page::Monitor => "连接监控",
             Page::Settings => "系统设置",
+            Page::Help => "使用帮助",
         }
     }
 }
@@ -485,6 +488,7 @@ impl DesktopApp {
             Page::Pool,
             Page::Monitor,
             Page::Settings,
+            Page::Help,
         ] {
             let is_current = self.page == page;
             let (rect, response) = ui
@@ -532,6 +536,32 @@ impl DesktopApp {
             let count = self.bypass_draft.len();
             ui.label(RichText::new(format!("例外条目 {count} 条")).small().color(palette.text_weak));
             ui.add_space(8.0);
+        }
+
+        if let Some(status) = &self.status {
+            let current_node = status
+                .effective
+                .as_deref()
+                .or(status.selected.as_deref())
+                .unwrap_or("(未选择)");
+            let listen = status.listen.clone();
+            ui.label(RichText::new("当前节点").small().color(palette.text_weak));
+            ui.add(egui::Label::new(RichText::new(current_node).strong().color(palette.accent)).truncate());
+            let copy_resp = ui
+                .add(
+                    egui::Button::new(RichText::new(format!("📋 {listen}")).small().color(palette.text_weak))
+                        .fill(Color32::TRANSPARENT)
+                        .frame(false),
+                )
+                .on_hover_text("点击复制代理地址");
+            if copy_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if copy_resp.clicked() {
+                ui.ctx().copy_text(listen.clone());
+                self.notice = Some((format!("已复制代理地址：{listen}"), Instant::now()));
+            }
+            ui.add_space(6.0);
         }
 
         // 1 分钟实时流量迷你趋势图（每 2 秒采样一次，取最近 30 个点）。
@@ -1719,6 +1749,10 @@ impl DesktopApp {
                             .striped(true)
                             .spacing([12.0, 4.0])
                             .show(ui, |ui| {
+                                for header in ["#", "目标", "动作", "路由", "进程", "流量"] {
+                                    ui.label(RichText::new(header).small().strong().color(palette.text_weak));
+                                }
+                                ui.end_row();
                                 for c in filtered {
                                     ui.label(
                                         RichText::new(format!("#{}", c.id))
@@ -1773,6 +1807,9 @@ impl DesktopApp {
                             .desired_width(200.0)
                             .hint_text("搜索日志…"),
                     );
+                    if ui.small_button("清空").on_hover_text("清空当前面板日志显示").clicked() {
+                        self.logs.clear();
+                    }
                 });
                 let needle = self.log_filter.trim().to_ascii_lowercase();
                 egui::ScrollArea::vertical()
@@ -1790,6 +1827,7 @@ impl DesktopApp {
                             let color = match rec.level.as_str() {
                                 "ERROR" => palette.bad,
                                 "WARN" => palette.warn,
+                                "DEBUG" | "TRACE" => palette.text_weak,
                                 _ => palette.text,
                             };
                             ui.label(
@@ -1949,9 +1987,22 @@ impl DesktopApp {
     fn filter_box(&mut self, ui: &mut egui::Ui) {
         let palette = theme::palette(self.theme_mode);
         ui.horizontal(|ui| {
-            let total = self.nodes.as_ref().map(|snapshot| snapshot.nodes.len()).unwrap_or(0);
+            let (total, online, shown) = self
+                .nodes
+                .as_ref()
+                .map(|snapshot| {
+                    let total = snapshot.nodes.len();
+                    let online = snapshot.nodes.iter().filter(|n| n.ok).count();
+                    let shown = snapshot
+                        .nodes
+                        .iter()
+                        .filter(|n| matches_filter(n, &self.filter))
+                        .count();
+                    (total, online, shown)
+                })
+                .unwrap_or((0, 0, 0));
             ui.label(RichText::new("节点").strong());
-            ui.weak(RichText::new(format!("{total} 个")).color(palette.text_weak));
+            ui.weak(RichText::new(format!("{total} 个（在线 {online}）")).color(palette.text_weak));
             ui.add(
                 TextEdit::singleline(&mut self.filter)
                     .desired_width(220.0)
@@ -1969,11 +2020,6 @@ impl DesktopApp {
             if ui.add(speed_button).clicked() {
                 self.sort_by_speed = !self.sort_by_speed;
             }
-            let shown = self
-                .nodes
-                .as_ref()
-                .map(|snapshot| filtered_nodes(snapshot, &self.filter).len())
-                .unwrap_or(0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.weak(
                     RichText::new(format!("显示 {shown}/{total}"))
@@ -1988,65 +2034,74 @@ impl DesktopApp {
     ///
     /// 手动添加的节点在配置文件里记为 `manual_node`，**订阅刷新不会把它们冲掉**。
     fn add_node_section(&mut self, ui: &mut egui::Ui, palette: &theme::Palette) {
-        ui.heading("添加节点");
-        ui.weak(
-            RichText::new(
-                "除在线订阅外，也可以手动添加、粘贴或从本地文件导入。                 支持 vless / vmess / trojan / ss / hysteria2 / tuic / anytls 等链接，                 也支持整段 base64 订阅内容与 Clash YAML。手动添加的节点不会被订阅刷新覆盖。",
-            )
-            .color(palette.text_weak),
-        );
-        ui.add_space(4.0);
+        let no_nodes = self
+            .nodes
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.nodes.is_empty());
+        egui::CollapsingHeader::new(RichText::new("添加节点（单条 / 批量 / 文件）").strong())
+            .id_salt("nodes_add_section")
+            .default_open(no_nodes)
+            .show(ui, |ui| {
+                ui.weak(
+                    RichText::new(
+                        "除在线订阅外，也可以手动添加、粘贴或从本地文件导入。支持 vless / vmess / trojan / ss / hysteria2 / tuic / anytls 等链接，也支持整段 base64 订阅内容与 Clash YAML。手动添加的节点不会被订阅刷新覆盖。",
+                    )
+                    .small()
+                    .color(palette.text_weak),
+                );
+                ui.add_space(4.0);
 
-        // 单条链接。
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("链接").color(palette.text_weak));
-            ui.add(
-                TextEdit::singleline(&mut self.node_uri_input)
-                    .desired_width(420.0)
-                    .hint_text("vless://… / trojan://… / ss://…"),
-            );
-            let add = egui::Button::new(RichText::new("添加").strong().color(palette.text));
-            if ui.add(add).clicked() {
-                let uri = self.node_uri_input.trim().to_string();
-                if !uri.is_empty() {
-                    let _ = self.command_tx.send(UiCommand::AddNode(uri));
-                    self.node_uri_input.clear();
-                }
-            }
-        });
-        ui.add_space(4.0);
-
-        // 批量粘贴 / 从文件导入。
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("批量").color(palette.text_weak));
-            ui.add(
-                TextEdit::multiline(&mut self.node_import_input)
-                    .desired_width(420.0)
-                    .desired_rows(4)
-                    .hint_text("每行一条链接；也可直接粘贴 base64 订阅内容或 Clash YAML"),
-            );
-            ui.vertical(|ui| {
-                if ui.button("导入粘贴内容").clicked() {
-                    let body = self.node_import_input.trim().to_string();
-                    if !body.is_empty() {
-                        let _ = self.command_tx.send(UiCommand::ImportNodes(body));
-                        self.node_import_input.clear();
-                    }
-                }
-                if ui.button("从文件导入…").clicked() {
-                    if let Some(path) = crate::file_picker::pick_open_file("选择节点文件") {
-                        match std::fs::read_to_string(&path) {
-                            Ok(body) => {
-                                let _ = self.command_tx.send(UiCommand::ImportNodes(body));
-                            }
-                            Err(error) => {
-                                self.notice = Some((format!("读取文件失败: {error}"), Instant::now()));
-                            }
+                // 单条链接。
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("链接").color(palette.text_weak));
+                    ui.add(
+                        TextEdit::singleline(&mut self.node_uri_input)
+                            .desired_width(420.0)
+                            .hint_text("vless://… / trojan://… / ss://…"),
+                    );
+                    let add = egui::Button::new(RichText::new("添加").strong().color(palette.text));
+                    if ui.add(add).clicked() {
+                        let uri = self.node_uri_input.trim().to_string();
+                        if !uri.is_empty() {
+                            let _ = self.command_tx.send(UiCommand::AddNode(uri));
+                            self.node_uri_input.clear();
                         }
                     }
-                }
+                });
+                ui.add_space(4.0);
+
+                // 批量粘贴 / 从文件导入。
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("批量").color(palette.text_weak));
+                    ui.add(
+                        TextEdit::multiline(&mut self.node_import_input)
+                            .desired_width(420.0)
+                            .desired_rows(4)
+                            .hint_text("每行一条链接；也可直接粘贴 base64 订阅内容或 Clash YAML"),
+                    );
+                    ui.vertical(|ui| {
+                        if ui.button("导入粘贴内容").clicked() {
+                            let body = self.node_import_input.trim().to_string();
+                            if !body.is_empty() {
+                                let _ = self.command_tx.send(UiCommand::ImportNodes(body));
+                                self.node_import_input.clear();
+                            }
+                        }
+                        if ui.button("从文件导入…").clicked() {
+                            if let Some(path) = crate::file_picker::pick_open_file("选择节点文件") {
+                                match std::fs::read_to_string(&path) {
+                                    Ok(body) => {
+                                        let _ = self.command_tx.send(UiCommand::ImportNodes(body));
+                                    }
+                                    Err(error) => {
+                                        self.notice = Some((format!("读取文件失败: {error}"), Instant::now()));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
             });
-        });
     }
 
     /// 节点列表（卡片行）。
@@ -2124,16 +2179,24 @@ impl DesktopApp {
                 .add(
                     Label::new(name_text)
                         .selectable(false)
-                        .sense(Sense::hover()),
+                        .sense(Sense::click()),
                 )
                 .on_hover_text(format!(
-                    "{}:{}  flow: {}",
+                    "{}:{}  flow: {}{}",
                     node.server,
                     node.port,
-                    node.flow.as_deref().unwrap_or("-")
+                    node.flow.as_deref().unwrap_or("-"),
+                    if is_current { "" } else { "\n点击切换到该节点" }
                 ));
             if response.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Help);
+                ui.ctx().set_cursor_icon(if is_current {
+                    egui::CursorIcon::Default
+                } else {
+                    egui::CursorIcon::PointingHand
+                });
+            }
+            if response.clicked() && !is_current {
+                let _ = self.command_tx.send(UiCommand::Select(node.name.clone()));
             }
             ui.weak(
                 RichText::new(format!("{} / {}", node.protocol, node.security))
@@ -2226,6 +2289,152 @@ impl DesktopApp {
         theme::chip(ui, palette, &format!("G {text}"), fg, bg).on_hover_text(hint);
     }
 
+    /// 顶部快捷菜单栏：快速切换页面，并在右侧固定「? 使用帮助」入口。
+    fn top_menu_bar(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        ui.horizontal(|ui| {
+            for page in [
+                Page::Nodes,
+                Page::Proxy,
+                Page::Launcher,
+                Page::Pool,
+                Page::Monitor,
+                Page::Settings,
+            ] {
+                let active = self.page == page;
+                let text = if active {
+                    RichText::new(page.label()).strong().color(palette.accent)
+                } else {
+                    RichText::new(page.label()).color(palette.text_weak)
+                };
+                if ui.selectable_label(active, text).clicked() {
+                    self.page = page;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let help_active = self.page == Page::Help;
+                let btn = egui::Button::new(
+                    RichText::new("? 使用帮助")
+                        .strong()
+                        .color(if help_active {
+                            Color32::WHITE
+                        } else {
+                            palette.accent
+                        }),
+                )
+                .fill(if help_active {
+                    palette.accent
+                } else {
+                    palette.accent_soft
+                })
+                .rounding(egui::Rounding::same(6.0));
+                if ui.add(btn).on_hover_text("查看连接原理图解、导入教程与协议示例").clicked() {
+                    self.page = Page::Help;
+                }
+            });
+        });
+    }
+
+    /// 使用帮助页：连接与分流原理图解、导入/粘贴教程与全协议示例。
+    fn help_page(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::palette(self.theme_mode);
+        ui.horizontal(|ui| {
+            ui.heading("使用帮助与协议图解");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("前往节点管理 →").clicked() {
+                    self.page = Page::Nodes;
+                }
+            });
+        });
+        ui.weak(
+            RichText::new("集中展示连接原理、导入粘贴方法、系统代理/TUN 区别与最新协议链接示例。")
+                .color(palette.text_weak),
+        );
+        ui.add_space(8.0);
+
+        // 1. 连接与分流流程图
+        ui.label(RichText::new("1. 连接与分流原理图解").strong().size(15.0));
+        ui.add_space(4.0);
+        draw_architecture_diagram(ui, palette);
+        ui.add_space(6.0);
+
+        egui::Frame::none()
+            .fill(palette.row_a)
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("快速上手（3 步）").strong().color(palette.accent));
+                ui.label("① 在「节点管理」展开「添加节点」粘贴链接/YAML，或添加在线订阅并更新。");
+                ui.label("② 点击「全部测速」确认节点可用（可点「速度排序」或开启「自动」策略）。");
+                ui.label("③ 在左侧点击「启用代理」（推荐「非国内」模式）；游戏/终端等全局流量可勾选「启用 TUN 透明代理」。");
+            });
+        ui.add_space(10.0);
+
+        // 2. 怎么导入、怎么粘贴
+        ui.label(RichText::new("2. 怎么导入、怎么粘贴节点").strong().size(15.0));
+        ui.add_space(4.0);
+        draw_import_diagram(ui, palette);
+        ui.add_space(6.0);
+
+        egui::Frame::none()
+            .fill(palette.row_a)
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("支持的粘贴与导入方式").strong().color(palette.accent));
+                ui.label("• 单条粘贴：直接粘贴 vless:// / hy2:// / naive+https:// / wireguard:// / trojan:// / ss:// / vmess:// / tuic:// 链接。");
+                ui.label("• 批量混排：一次粘贴多行链接、整段 Base64 订阅内容或 Clash / Clash Meta YAML（含 proxies: 段），坏行自动跳过。");
+                ui.label("• 文件导入：点击「从文件导入…」选择本地 .txt / .yaml 配置文件；手动添加的节点记为 manual_node，订阅刷新不会覆盖。");
+            });
+        ui.add_space(10.0);
+
+        // 3. 常用协议链接示例（可一键复制）
+        ui.label(RichText::new("3. 全协议链接示例（点击可复制）").strong().size(15.0));
+        ui.add_space(4.0);
+        let examples = [
+            (
+                "VLESS (REALITY + Vision)",
+                "vless://uuid@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=公钥&sid=shortId&type=tcp#VLESS-REALITY",
+            ),
+            (
+                "Hysteria2 (Salamander 混淆 + mport 端口跳跃)",
+                "hy2://你的密码@example.com:443?obfs=salamander&obfs-password=混淆密码&mport=20000-30000&sni=example.com#Hy2-Salamander",
+            ),
+            (
+                "NaïveProxy (HTTP/2 CONNECT over TLS)",
+                "naive+https://用户名:密码@example.com:443?sni=example.com&fp=chrome#Naive节点",
+            ),
+            (
+                "WireGuard / AmneziaWG (抗 DPI 混淆参数)",
+                "wireguard://私钥Base64@example.com:51820?public_key=公钥Base64&address=10.0.0.2/32&jc=4&jmin=50&jmax=1000&s1=64&s2=32&h1=1001&h2=1002&h3=1003&h4=1004#AmneziaWG",
+            ),
+            (
+                "Clash YAML 批量导入片段",
+                "proxies:\n- { name: Naive节点, type: naive, server: example.com, port: 443, username: user, password: pass }\n- { name: Hy2节点, type: hysteria2, server: example.com, port: 443, password: secret, obfs: salamander, obfs-password: obfs }",
+            ),
+        ];
+        for (title, sample) in examples {
+            if let Some(copied) = help_example_card(ui, palette, title, sample) {
+                ui.ctx().copy_text(copied);
+                self.notice = Some((format!("已复制示例：{title}"), Instant::now()));
+            }
+            ui.add_space(4.0);
+        }
+        ui.add_space(6.0);
+
+        // 4. 进阶功能速查
+        ui.label(RichText::new("4. 进阶功能说明").strong().size(15.0));
+        ui.add_space(4.0);
+        egui::Frame::none()
+            .fill(palette.row_a)
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.label("• 局域网共享：在「系统代理 → 局域网共享」开启后，同 Wi-Fi 的手机或其它设备将代理设为「本机局域网 IP:10808」即可共享使用。");
+                ui.label("• 按应用分流：在「程序代理」页面可指定程序启动或配置 process:chrome.exe direct 等规则（Windows TCP/UDP 均生效）。");
+                ui.label("• 地区可用性评估：点击节点页顶部的 Gemini / Antigravity 芯片，内核会并发探测真实出口地区，防止仅测 TCP 延迟导致的地区拦截。");
+            });
+    }
+
     /// 底部状态栏：流量与连接数（所有页面可见）。
     fn footer(&self, ui: &mut egui::Ui) {
         let palette = theme::palette(self.theme_mode);
@@ -2291,6 +2500,17 @@ impl eframe::App for DesktopApp {
 
         let palette = theme::palette(self.theme_mode);
 
+        // 顶部快捷菜单栏（含「使用帮助」入口）。
+        egui::TopBottomPanel::top("top_menu")
+            .frame(
+                egui::Frame::none()
+                    .fill(palette.sidebar_bg)
+                    .inner_margin(egui::Margin::symmetric(14.0f32, 6.0f32)),
+            )
+            .show(ctx, |ui| {
+                self.top_menu_bar(ui, palette);
+            });
+
         // 左侧导航栏。
         egui::SidePanel::left("sidebar")
             .exact_width(196.0)
@@ -2316,16 +2536,38 @@ impl eframe::App for DesktopApp {
 
         // 中央内容区：按当前页面渲染。
         egui::CentralPanel::default().show(ctx, |ui| {
-            // 操作提示条（有通知时才占位）。
+            // 操作提示条（有通知时才占位，按语义区分成功/警告/错误）。
+            let mut dismiss_notice = false;
             if let Some((text, _)) = &self.notice {
+                let (fg, bg) = if text.contains("失败")
+                    || text.contains("错误")
+                    || text.contains("异常")
+                    || text.contains("超时")
+                {
+                    (palette.bad, palette.bad_soft)
+                } else if text.contains("警告") || text.contains("风险") || text.contains("需") {
+                    (palette.warn, palette.warn_soft)
+                } else {
+                    (palette.ok, palette.ok_soft)
+                };
                 egui::Frame::none()
-                    .fill(palette.warn_soft)
+                    .fill(bg)
                     .rounding(egui::Rounding::same(6.0))
                     .inner_margin(egui::Margin::symmetric(8.0f32, 4.0f32))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(text.clone()).color(palette.warn));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(text.as_str()).color(fg));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button(RichText::new("×").color(fg)).clicked() {
+                                    dismiss_notice = true;
+                                }
+                            });
+                        });
                     });
                 ui.add_space(4.0);
+            }
+            if dismiss_notice {
+                self.notice = None;
             }
             match self.page {
                 Page::Nodes => {
@@ -2401,6 +2643,13 @@ impl eframe::App for DesktopApp {
                             );
                         });
                 }
+                Page::Help => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.help_page(ui);
+                        });
+                }
             }
         });
     }
@@ -2446,15 +2695,6 @@ fn speed_cmp(a: &NodeSnapshot, b: &NodeSnapshot) -> std::cmp::Ordering {
         .cmp(&rank_b)
         .then_with(|| latency_a.total_cmp(&latency_b))
         .then_with(|| a.name.cmp(&b.name))
-}
-
-/// 过滤后的节点列表（用于计数显示）。
-fn filtered_nodes<'a>(snapshot: &'a NodesSnapshot, filter: &str) -> Vec<&'a NodeSnapshot> {
-    snapshot
-        .nodes
-        .iter()
-        .filter(|node| matches_filter(node, filter))
-        .collect()
 }
 
 /// 字节数格式化。
@@ -2687,6 +2927,198 @@ fn draw_traffic_sparkline(
         );
     }
     max_rate
+}
+
+/// 帮助页协议示例卡片，点击「复制示例」时返回示例文本。
+fn help_example_card(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    title: &str,
+    sample: &str,
+) -> Option<String> {
+    let mut copied = None;
+    egui::Frame::none()
+        .fill(palette.row_a)
+        .rounding(egui::Rounding::same(8.0))
+        .inner_margin(egui::Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("复制示例").clicked() {
+                        copied = Some(sample.to_string());
+                    }
+                });
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(sample)
+                        .small()
+                        .monospace()
+                        .color(palette.text_weak),
+                )
+                .wrap(),
+            );
+        });
+    copied
+}
+
+/// 绘制「连接与分流原理」矢量示意图。
+fn draw_architecture_diagram(ui: &mut egui::Ui, palette: &Palette) {
+    let width = ui.available_width().max(520.0);
+    let height = 128.0_f32;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, egui::Rounding::same(8.0), palette.row_a);
+
+    let pad = 12.0_f32;
+    let gap = 18.0_f32;
+    let box_w = ((width - pad * 2.0 - gap * 3.0) / 4.0).max(95.0);
+    let box_h = 74.0_f32;
+    let cy = rect.center().y;
+
+    let draw_box = |x: f32, y: f32, w: f32, h: f32, title: &str, sub: &str, fg: Color32, bg: Color32| {
+        let r = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+        painter.rect(r, egui::Rounding::same(8.0), bg, egui::Stroke::new(1.2_f32, fg));
+        painter.text(
+            egui::pos2(r.center().x, r.center().y - 10.0),
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(13.0),
+            palette.text,
+        );
+        painter.text(
+            egui::pos2(r.center().x, r.center().y + 11.0),
+            egui::Align2::CENTER_CENTER,
+            sub,
+            egui::FontId::proportional(11.0),
+            palette.text_weak,
+        );
+    };
+    let draw_arrow = |x1: f32, y1: f32, x2: f32, y2: f32, color: Color32| {
+        painter.line_segment([egui::pos2(x1, y1), egui::pos2(x2, y2)], egui::Stroke::new(1.6_f32, color));
+        painter.line_segment(
+            [egui::pos2(x2 - 5.0, y2 - 4.0), egui::pos2(x2, y2)],
+            egui::Stroke::new(1.6_f32, color),
+        );
+        painter.line_segment(
+            [egui::pos2(x2 - 5.0, y2 + 4.0), egui::pos2(x2, y2)],
+            egui::Stroke::new(1.6_f32, color),
+        );
+    };
+
+    let x0 = rect.left() + pad;
+    let x1 = x0 + box_w + gap;
+    let x2 = x1 + box_w + gap;
+    let x3 = x2 + box_w + gap;
+
+    draw_box(
+        x0,
+        cy - box_h * 0.5,
+        box_w,
+        box_h,
+        "本机 / 局域网设备",
+        "浏览器 · 终端 · App",
+        palette.text_weak,
+        palette.widget_bg,
+    );
+    draw_arrow(x0 + box_w, cy, x1 - 2.0, cy, palette.text_weak);
+
+    draw_box(
+        x1,
+        cy - box_h * 0.5,
+        box_w,
+        box_h,
+        "入站接管",
+        "系统代理 / TUN / 10808",
+        palette.accent,
+        palette.accent_soft,
+    );
+    draw_arrow(x1 + box_w, cy, x2 - 2.0, cy, palette.accent);
+
+    draw_box(
+        x2,
+        cy - box_h * 0.5,
+        box_w,
+        box_h,
+        "分流引擎",
+        "例外 · GeoIP · 进程规则",
+        palette.text_weak,
+        palette.widget_bg,
+    );
+
+    let top_y = rect.top() + 12.0;
+    let bot_y = rect.bottom() - 56.0;
+    draw_arrow(x2 + box_w, cy - 12.0, x3 - 2.0, top_y + 22.0, palette.ok);
+    draw_arrow(x2 + box_w, cy + 12.0, x3 - 2.0, bot_y + 22.0, palette.accent);
+
+    draw_box(
+        x3,
+        top_y,
+        box_w,
+        44.0,
+        "直接连接 (DIRECT)",
+        "国内 · 内网 · 例外",
+        palette.ok,
+        palette.ok_soft,
+    );
+    draw_box(
+        x3,
+        bot_y,
+        box_w,
+        44.0,
+        "加密节点出站",
+        "VLESS / Hy2 / Naive / AWG",
+        palette.accent,
+        palette.accent_soft,
+    );
+}
+
+/// 绘制「节点导入三步流程」矢量示意图。
+fn draw_import_diagram(ui: &mut egui::Ui, palette: &Palette) {
+    let width = ui.available_width().max(520.0);
+    let height = 88.0_f32;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, egui::Rounding::same(8.0), palette.row_a);
+
+    let pad = 12.0_f32;
+    let gap = 22.0_f32;
+    let box_w = ((width - pad * 2.0 - gap * 2.0) / 3.0).max(120.0);
+    let box_h = 62.0_f32;
+    let top = rect.center().y - box_h * 0.5;
+    let steps = [
+        ("① 复制节点内容", "单链接 · 多行 · Base64 · YAML", palette.text_weak, palette.widget_bg),
+        ("② 节点管理 → 添加节点", "粘贴导入或从本地文件读取", palette.accent, palette.accent_soft),
+        ("③ 测速并切换使用", "记入 manual_node，订阅不覆盖", palette.ok, palette.ok_soft),
+    ];
+    for (idx, (title, sub, fg, bg)) in steps.iter().enumerate() {
+        let x = rect.left() + pad + idx as f32 * (box_w + gap);
+        let r = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(box_w, box_h));
+        painter.rect(r, egui::Rounding::same(8.0), *bg, egui::Stroke::new(1.2_f32, *fg));
+        painter.text(
+            egui::pos2(r.center().x, r.center().y - 9.0),
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(13.0),
+            palette.text,
+        );
+        painter.text(
+            egui::pos2(r.center().x, r.center().y + 10.0),
+            egui::Align2::CENTER_CENTER,
+            sub,
+            egui::FontId::proportional(11.0),
+            palette.text_weak,
+        );
+        if idx < 2 {
+            let ax1 = x + box_w;
+            let ax2 = ax1 + gap - 2.0;
+            let ay = rect.center().y;
+            painter.line_segment([egui::pos2(ax1, ay), egui::pos2(ax2, ay)], egui::Stroke::new(1.6_f32, palette.text_weak));
+            painter.line_segment([egui::pos2(ax2 - 5.0, ay - 4.0), egui::pos2(ax2, ay)], egui::Stroke::new(1.6_f32, palette.text_weak));
+            painter.line_segment([egui::pos2(ax2 - 5.0, ay + 4.0), egui::pos2(ax2, ay)], egui::Stroke::new(1.6_f32, palette.text_weak));
+        }
+    }
 }
 
 #[cfg(test)]

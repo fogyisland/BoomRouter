@@ -50,17 +50,20 @@ const MAX_AICODE_BODY: usize = 64 * 1024;
 ///
 /// 只需覆盖黑名单国家与主流节点出口地区；未收录的码按「未知」处理，
 /// 不参与黑名单判定（不误杀）。
-const REGION3_TO_REGION2: [(&str, &str); 48] = [
+const REGION3_TO_REGION2: [(&str, &str); 65] = [
     ("CHN", "CN"), ("RUS", "RU"), ("BLR", "BY"), ("IRN", "IR"), ("PRK", "KP"),
     ("SYR", "SY"), ("CUB", "CU"), ("HKG", "HK"), ("MAC", "MO"), ("SGP", "SG"),
     ("TWN", "TW"), ("JPN", "JP"), ("KOR", "KR"), ("USA", "US"), ("GBR", "GB"),
-    ("DEU", "DE"), ("FRA", "FR"), ("CAN", "CA"), ("AUS", "AU"), ("BRA", "BR"),
-    ("IND", "IN"), ("THA", "TH"), ("VNM", "VN"), ("MYS", "MY"), ("IDN", "ID"),
-    ("PHL", "PH"), ("TUR", "TR"), ("ARE", "AE"), ("SAU", "SA"), ("ITA", "IT"),
-    ("ESP", "ES"), ("NLD", "NL"), ("POL", "PL"), ("UKR", "UA"), ("KAZ", "KZ"),
-    ("ISR", "IL"), ("CHE", "CH"), ("SWE", "SE"), ("NOR", "NO"), ("DNK", "DK"),
-    ("FIN", "FI"), ("IRL", "IE"), ("PRT", "PT"), ("GRC", "GR"), ("CZE", "CZ"),
-    ("HUN", "HU"), ("ROU", "RO"), ("MEX", "MX"),
+    ("DEU", "DE"), ("FRA", "FR"), ("CAN", "CA"), ("AUS", "AU"), ("NZL", "NZ"),
+    ("BRA", "BR"), ("ARG", "AR"), ("CHL", "CL"), ("COL", "CO"), ("IND", "IN"),
+    ("THA", "TH"), ("VNM", "VN"), ("MYS", "MY"), ("IDN", "ID"), ("PHL", "PH"),
+    ("TUR", "TR"), ("ARE", "AE"), ("SAU", "SA"), ("ITA", "IT"), ("ESP", "ES"),
+    ("NLD", "NL"), ("BEL", "BE"), ("AUT", "AT"), ("LUX", "LU"), ("POL", "PL"),
+    ("UKR", "UA"), ("KAZ", "KZ"), ("ISR", "IL"), ("CHE", "CH"), ("SWE", "SE"),
+    ("NOR", "NO"), ("DNK", "DK"), ("FIN", "FI"), ("IRL", "IE"), ("PRT", "PT"),
+    ("GRC", "GR"), ("CZE", "CZ"), ("HUN", "HU"), ("ROU", "RO"), ("BGR", "BG"),
+    ("HRV", "HR"), ("SVK", "SK"), ("LTU", "LT"), ("LVA", "LV"), ("EST", "EE"),
+    ("ISL", "IS"), ("ZAF", "ZA"), ("GEO", "GE"), ("MDA", "MD"), ("MEX", "MX"),
 ];
 
 /// Antigravity 后端位置检查结果。
@@ -102,41 +105,54 @@ impl RegionInfo {
     }
 }
 
-/// 探测单个节点：google 重定向 → Gemini 页面国家码 → Antigravity 位置检查。
+/// 探测单个节点：并发执行 google 重定向 / Gemini 页面国家码 / Antigravity 位置检查。
 ///
 /// 明文 HTTP 已足以完成「出口在香港/澳门」的判定；国家码与 Antigravity
 /// 检查需要 TLS，若自研 TLS 与目标不兼容则按「信号未知」处理，不误杀。
 pub async fn probe_node(node: &NodeConfig, timeout: Duration) -> RegionInfo {
-    // 第一步：www.google.com 是否被降级重定向（明文 HTTP，无需 TLS）。
-    let hk_redirect = match http_get(node, GOOGLE_HOST, 80, false, "/", timeout, 8 * 1024).await {
-        Ok(reply) => is_hk_redirect(&reply),
-        Err(error) => {
-            return RegionInfo {
-                detail: format!("google.com 探测失败: {error}"),
-                ..RegionInfo::default()
-            }
-        }
-    };
-    // 第二步：Gemini 页面国家码（HTTPS）。失败不影响主结论。
-    let region3 = match http_get(node, GEMINI_HOST, 443, true, "/", timeout, MAX_BODY).await {
-        Ok(reply) => extract_region(&reply.body),
-        Err(_) => None,
-    };
+    let (google_res, gemini_res, ag_res) = tokio::join!(
+        http_get(node, GOOGLE_HOST, 80, false, "/", timeout, 0),
+        http_get(node, GEMINI_HOST, 443, true, "/", timeout, MAX_BODY),
+        http_get(
+            node,
+            AICODE_HOST,
+            443,
+            true,
+            AICODE_PATH,
+            timeout,
+            MAX_AICODE_BODY
+        ),
+    );
+    if let (Err(g_err), Err(_), Err(_)) = (&google_res, &gemini_res, &ag_res) {
+        return RegionInfo {
+            detail: format!("Google 服务均无法连通: {g_err}"),
+            ..RegionInfo::default()
+        };
+    }
+    let hk_redirect = google_res.as_ref().is_ok_and(is_hk_redirect);
+    let gemini_reachable = gemini_res.is_ok();
+    let region3 = gemini_res
+        .as_ref()
+        .ok()
+        .and_then(|reply| extract_region(&reply.body));
     let region2 = region3.as_deref().and_then(to_region2);
-    // 第三步：Antigravity 后端位置检查（Google 判定的权威信号）。
-    let ag = probe_antigravity(node, timeout).await;
-    let (gemini, antigravity, mut detail) = evaluate(region2, hk_redirect, &ag);
-    if region3.is_none() && region2.is_none() {
+    let ag = match &ag_res {
+        Ok(reply) => classify_ag_reply(reply),
+        Err(_) => AgProbe::Unknown,
+    };
+    let ag_region = match &ag {
+        AgProbe::Denied(Some(code)) => Some(code.as_str()),
+        _ => None,
+    };
+    let effective_region = region2.or(ag_region);
+    let (gemini, antigravity, mut detail) = evaluate(effective_region, hk_redirect, &ag);
+    if !gemini_reachable {
+        detail.push_str("（Gemini 页面请求失败）");
+    } else if region3.is_none() && region2.is_none() {
         detail.push_str("（Gemini 页面国家码未取到）");
     }
-    let region = region2
-        .map(str::to_string)
-        .or_else(|| match &ag {
-            AgProbe::Denied(Some(code)) => Some(code.clone()),
-            _ => None,
-        });
     RegionInfo {
-        region,
+        region: effective_region.map(str::to_string),
         gemini,
         antigravity,
         available: gemini && antigravity,
@@ -222,24 +238,15 @@ fn is_hk_redirect(reply: &HttpReply) -> bool {
         .is_some_and(|location| location.contains("google.com.hk"))
 }
 
-/// 从响应体里解析国家码（标记后紧跟 3 位大写字母）。
+/// 从响应体里解析国家码（标记后紧跟 3 位大写字母，零分配扫描）。
 pub fn extract_region(body: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(body);
-    let index = text.find(REGION_MARKER)?;
-    let rest = &text[index + REGION_MARKER.len()..];
-    let code: String = rest.chars().take(3).collect();
-    if code.len() == 3 && code.chars().all(|ch| ch.is_ascii_uppercase()) {
-        Some(code)
+    let marker = REGION_MARKER.as_bytes();
+    let index = find_bytes(body, marker)?;
+    let rest = &body[index + marker.len()..];
+    if rest.len() >= 3 && rest[..3].iter().all(u8::is_ascii_uppercase) {
+        Some(String::from_utf8_lossy(&rest[..3]).into_owned())
     } else {
         None
-    }
-}
-
-/// 探测 Antigravity 后端位置检查（无认证请求，读 Google 的位置判定）。
-async fn probe_antigravity(node: &NodeConfig, timeout: Duration) -> AgProbe {
-    match http_get(node, AICODE_HOST, 443, true, AICODE_PATH, timeout, MAX_AICODE_BODY).await {
-        Ok(reply) => classify_ag_reply(&reply),
-        Err(_) => AgProbe::Unknown,
     }
 }
 
@@ -270,15 +277,13 @@ fn classify_ag_reply(reply: &HttpReply) -> AgProbe {
     }
 }
 
-/// 从响应体提取 `Detected location: XX`（Google 判定的 2 位位置码）。
+/// 从响应体提取 `Detected location: XX`（Google 判定的 2 位位置码，零分配扫描）。
 pub fn extract_detected_location(body: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(body);
-    let marker = "Detected location: ";
-    let index = text.find(marker)?;
-    let rest = &text[index + marker.len()..];
-    let code: String = rest.chars().take(2).collect();
-    if code.len() == 2 && code.chars().all(|ch| ch.is_ascii_uppercase()) {
-        Some(code)
+    let marker = b"Detected location: ";
+    let index = find_bytes(body, marker)?;
+    let rest = &body[index + marker.len()..];
+    if rest.len() >= 2 && rest[..2].iter().all(u8::is_ascii_uppercase) {
+        Some(String::from_utf8_lossy(&rest[..2]).into_owned())
     } else {
         None
     }
@@ -291,10 +296,28 @@ struct HttpReply {
     body: Vec<u8>,
 }
 
-/// 经节点发起一次 HTTP(S) GET 并读取响应。
+/// 经节点发起一次 HTTP(S) GET 并读取响应（整段操作受 `timeout` 约束）。
 ///
 /// `use_tls` 为真时先做 TLS 握手；探测用途不校验证书链（只读取公开接口）。
+/// `max_body == 0` 表示仅读取响应头（拿到 `\r\n\r\n` 即结束）。
 async fn http_get(
+    node: &NodeConfig,
+    host: &str,
+    port: u16,
+    use_tls: bool,
+    path: &str,
+    timeout: Duration,
+    max_body: usize,
+) -> Result<HttpReply, String> {
+    tokio::time::timeout(
+        timeout,
+        http_get_inner(node, host, port, use_tls, path, timeout, max_body),
+    )
+    .await
+    .map_err(|_| format!("请求超时（>{}s）", timeout.as_secs()))?
+}
+
+async fn http_get_inner(
     node: &NodeConfig,
     host: &str,
     port: u16,
@@ -332,6 +355,7 @@ close\r\n\r\n"
 
     let mut raw = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
+    let limit = if max_body == 0 { 16 * 1024 } else { max_body * 2 };
     loop {
         let read = match boxed.read(&mut buffer).await {
             Ok(0) => break,
@@ -339,7 +363,10 @@ close\r\n\r\n"
             Err(error) => return Err(format!("读取响应失败: {error}")),
         };
         raw.extend_from_slice(&buffer[..read]);
-        if raw.len() >= max_body * 2 {
+        if max_body == 0 && find_bytes(&raw, b"\r\n\r\n").is_some() {
+            break;
+        }
+        if raw.len() >= limit {
             break;
         }
     }

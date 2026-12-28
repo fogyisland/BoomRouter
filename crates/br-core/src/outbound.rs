@@ -87,6 +87,9 @@ pub async fn connect(
         ProtocolKind::Tuic => {
             crate::protocol::tuic::connect(node, address, port, timeout).await
         }
+        ProtocolKind::Naive => {
+            crate::protocol::naive::connect(node, address, port, timeout).await
+        }
     }
 }
 

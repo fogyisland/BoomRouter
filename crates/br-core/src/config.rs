@@ -1031,6 +1031,9 @@ const NODE_LINK_PREFIXES: &[&str] = &[
     "socks5h://",
     "wireguard://",
     "wg://",
+    "naive://",
+    "naive+https://",
+    "naive+http://",
 ];
 
 /// 判断文本里是否至少有一行是节点链接。
@@ -1410,6 +1413,14 @@ fn clash_entry_to_node(entry: &[(String, String)]) -> Result<NodeConfig> {
                 ports: None,
             })
         }
+        "naive" => ProtocolAuth::Naive {
+            username: non_empty_field(entry, "username"),
+            password: non_empty_field(entry, "password"),
+            padding: !matches!(
+                non_empty_field(entry, "padding").as_deref(),
+                Some("false") | Some("0")
+            ),
+        },
         other => {
             return Err(Error::unsupported(format!(
                 "clash proxy type {other:?} is not supported"
@@ -1424,6 +1435,7 @@ fn clash_entry_to_node(entry: &[(String, String)]) -> Result<NodeConfig> {
         ProtocolAuth::Shadowsocks { .. } => ProtocolKind::Shadowsocks,
         ProtocolAuth::Hysteria2(_) => ProtocolKind::Hysteria2,
         ProtocolAuth::Tuic(_) => ProtocolKind::Tuic,
+        ProtocolAuth::Naive { .. } => ProtocolKind::Naive,
         _ => return Err(Error::internal("clash proxy auth has no protocol kind")),
     };
     Ok(NodeConfig {

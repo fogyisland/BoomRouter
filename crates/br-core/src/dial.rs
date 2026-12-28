@@ -162,6 +162,9 @@ pub fn tls_config_for(node: &NodeConfig) -> Result<TlsConfig> {
             let alpn = if node.protocol == crate::config::ProtocolKind::AnyTls {
                 // ANYTLS 服务端不协商 ALPN（官方客户端即为空）。
                 Vec::new()
+            } else if node.protocol == crate::config::ProtocolKind::Naive {
+                // NaïveProxy 固定协商 HTTP/2。
+                vec!["h2".to_string()]
             } else if alpn.is_empty() {
                 default_alpn(node)
             } else {

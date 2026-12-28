@@ -16,6 +16,7 @@ pub mod anytls;
 pub mod h3;
 pub mod huffman_table;
 pub mod hysteria2;
+pub mod naive;
 pub mod padding;
 pub mod qpack_static_table;
 pub mod relay_client;

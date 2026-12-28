@@ -14,6 +14,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::net::UdpSocket;
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
@@ -21,7 +22,7 @@ use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 use crate::config::NodeConfig;
 use crate::dial::timeout_at;
 use crate::error::{Error, Result};
-use crate::node::wireguard::WireGuardConfig;
+use crate::node::wireguard::{AmneziaWgConfig, WireGuardConfig};
 use crate::node::ProtocolAuth;
 use crate::protocol::address::Address;
 use crate::tun::packet::{
@@ -280,6 +281,7 @@ struct WgTunnel {
     /// 隧道接口的 IPv6 地址（配置里给出时才有，用于 IPv6 目标出站）。
     local_v6: Option<Ipv6Addr>,
     reserved: [u8; 3],
+    amnezia: Option<AmneziaWgConfig>,
     remote_index: u32,
     send_key: [u8; 32],
     recv_key: [u8; 32],
@@ -342,8 +344,17 @@ impl WgTunnel {
 
         let sender_index: u32 = 0x5747_0001;
         let mut init = Vec::with_capacity(148);
-        init.push(MSG_INITIATION);
-        init.extend_from_slice(&config.reserved);
+        if let Some(awg) = &config.amnezia {
+            if awg.h1 != u32::from(MSG_INITIATION) {
+                init.extend_from_slice(&awg.h1.to_le_bytes());
+            } else {
+                init.push(MSG_INITIATION);
+                init.extend_from_slice(&config.reserved);
+            }
+        } else {
+            init.push(MSG_INITIATION);
+            init.extend_from_slice(&config.reserved);
+        }
         init.extend_from_slice(&sender_index.to_le_bytes());
         init.extend_from_slice(&eph_public);
         init.extend_from_slice(&enc_static);
@@ -354,26 +365,31 @@ impl WgTunnel {
         init.extend_from_slice(&mac1);
         init.extend_from_slice(&[0u8; 16]); // mac2
 
+        if let Some(awg) = &config.amnezia {
+            for junk in build_amnezia_junk_packets(awg) {
+                let _ = socket.send(&junk).await;
+            }
+        }
+        let wire_init = wrap_amnezia_init(&init, config.amnezia.as_ref());
         socket
-            .send(&init)
+            .send(&wire_init)
             .await
             .map_err(|e| Error::Io(e).context("wireguard send initiation"))?;
 
-        let mut resp_buf = [0u8; 256];
+        let s2 = config.amnezia.as_ref().map(|a| a.s2 as usize).unwrap_or(0);
+        let mut resp_buf = vec![0u8; 256 + s2];
         let n = socket
             .recv(&mut resp_buf)
             .await
             .map_err(|e| Error::Io(e).context("wireguard recv response"))?;
-        if n < 92 || resp_buf[0] != MSG_RESPONSE {
-            return Err(Error::Auth("wireguard invalid handshake response".to_string()));
-        }
-        let remote_index = u32::from_le_bytes([resp_buf[4], resp_buf[5], resp_buf[6], resp_buf[7]]);
-        let recv_index = u32::from_le_bytes([resp_buf[8], resp_buf[9], resp_buf[10], resp_buf[11]]);
+        let resp = unwrap_amnezia_response(&resp_buf[..n], config.amnezia.as_ref())?;
+        let remote_index = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
+        let recv_index = u32::from_le_bytes([resp[8], resp[9], resp[10], resp[11]]);
         if recv_index != sender_index {
             return Err(Error::Auth("wireguard handshake receiver index mismatch".to_string()));
         }
         let mut peer_eph = [0u8; 32];
-        peer_eph.copy_from_slice(&resp_buf[12..44]);
+        peer_eph.copy_from_slice(&resp[12..44]);
 
         let prk_re = hmac_blake2s(&ck, &peer_eph);
         ck = hmac_blake2s(&prk_re, &[0x01]);
@@ -392,7 +408,7 @@ impl WgTunnel {
         ck = new_ck;
         h = blake2s_hash2(&h, &tau);
 
-        let _nothing = aead_open(&k3, 0, &h, &resp_buf[44..60])?;
+        let _nothing = aead_open(&k3, 0, &h, &resp[44..60])?;
         let (send_key, recv_key) = kdf2(&ck, &[]);
 
         Ok(Self {
@@ -400,6 +416,7 @@ impl WgTunnel {
             local_ip,
             local_v6,
             reserved: config.reserved,
+            amnezia: config.amnezia.clone(),
             remote_index,
             send_key,
             recv_key,
@@ -416,8 +433,17 @@ impl WgTunnel {
         }
         let sealed = aead_seal(&self.send_key, counter, &[], &padded)?;
         let mut msg = Vec::with_capacity(16 + sealed.len());
-        msg.push(MSG_DATA);
-        msg.extend_from_slice(&self.reserved);
+        if let Some(awg) = &self.amnezia {
+            if awg.h4 != u32::from(MSG_DATA) {
+                msg.extend_from_slice(&awg.h4.to_le_bytes());
+            } else {
+                msg.push(MSG_DATA);
+                msg.extend_from_slice(&self.reserved);
+            }
+        } else {
+            msg.push(MSG_DATA);
+            msg.extend_from_slice(&self.reserved);
+        }
         msg.extend_from_slice(&self.remote_index.to_le_bytes());
         msg.extend_from_slice(&counter.to_le_bytes());
         msg.extend_from_slice(&sealed);
@@ -435,7 +461,16 @@ impl WgTunnel {
                 Ok(n) => n,
                 Err(_) => return Ok(None),
             };
-            if n < 32 || buf[0] != MSG_DATA {
+            if n < 32 {
+                continue;
+            }
+            let type_ok = match &self.amnezia {
+                Some(awg) if awg.h4 != u32::from(MSG_DATA) => {
+                    u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) == awg.h4
+                }
+                _ => buf[0] == MSG_DATA,
+            };
+            if !type_ok {
                 continue;
             }
             let counter = u64::from_le_bytes([
@@ -770,6 +805,62 @@ impl AsyncWrite for DuplexAsyncStream {
     }
 }
 
+fn build_amnezia_junk_packets(awg: &AmneziaWgConfig) -> Vec<Vec<u8>> {
+    if awg.jc == 0 {
+        return Vec::new();
+    }
+    let min_len = awg.jmin.min(1400) as usize;
+    let max_len = awg.jmax.max(awg.jmin).min(1400) as usize;
+    let rng = SystemRandom::new();
+    let mut out = Vec::with_capacity(awg.jc as usize);
+    for _ in 0..awg.jc {
+        let mut seed = [0u8; 2];
+        let _ = rng.fill(&mut seed);
+        let span = max_len - min_len + 1;
+        let len = min_len + (u16::from_le_bytes(seed) as usize % span);
+        let mut pkt = vec![0u8; len];
+        let _ = rng.fill(&mut pkt);
+        out.push(pkt);
+    }
+    out
+}
+
+fn wrap_amnezia_init(init: &[u8], awg: Option<&AmneziaWgConfig>) -> Vec<u8> {
+    let s1 = awg.map(|a| a.s1 as usize).unwrap_or(0);
+    if s1 == 0 {
+        return init.to_vec();
+    }
+    let mut out = vec![0u8; s1 + init.len()];
+    let _ = SystemRandom::new().fill(&mut out[..s1]);
+    out[s1..].copy_from_slice(init);
+    out
+}
+
+fn unwrap_amnezia_response<'a>(
+    raw: &'a [u8],
+    awg: Option<&AmneziaWgConfig>,
+) -> Result<&'a [u8]> {
+    let s2 = awg.map(|a| a.s2 as usize).unwrap_or(0);
+    if raw.len() < s2 + 92 {
+        return Err(Error::Auth(
+            "wireguard invalid handshake response".to_string(),
+        ));
+    }
+    let resp = &raw[s2..];
+    let ok = match awg {
+        Some(a) if a.h2 != u32::from(MSG_RESPONSE) => {
+            u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]) == a.h2
+        }
+        _ => resp[0] == MSG_RESPONSE,
+    };
+    if !ok {
+        return Err(Error::Auth(
+            "wireguard invalid handshake response".to_string(),
+        ));
+    }
+    Ok(resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,5 +920,36 @@ mod tests {
 
     fn hex_of(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn amneziawg_wraps_init_and_unwraps_response() {
+        let awg = AmneziaWgConfig {
+            jc: 3,
+            jmin: 40,
+            jmax: 80,
+            s1: 16,
+            s2: 12,
+            h1: 1001,
+            h2: 1002,
+            h3: 1003,
+            h4: 1004,
+        };
+        let junk = build_amnezia_junk_packets(&awg);
+        assert_eq!(junk.len(), 3);
+        for pkt in &junk {
+            assert!((40..=80).contains(&pkt.len()));
+        }
+
+        let init = vec![0xAAu8; 148];
+        let wrapped = wrap_amnezia_init(&init, Some(&awg));
+        assert_eq!(wrapped.len(), 16 + 148);
+        assert_eq!(&wrapped[16..], init.as_slice());
+
+        let mut resp = vec![0x55u8; 12 + 92];
+        resp[12..16].copy_from_slice(&1002u32.to_le_bytes());
+        let unwrapped = unwrap_amnezia_response(&resp, Some(&awg)).unwrap();
+        assert_eq!(unwrapped.len(), 92);
+        assert_eq!(&unwrapped[..4], &1002u32.to_le_bytes());
     }
 }
