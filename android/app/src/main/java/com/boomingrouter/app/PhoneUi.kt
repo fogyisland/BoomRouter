@@ -1,0 +1,869 @@
+package com.boomingrouter.app
+
+import android.app.Activity
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.Executors
+
+/**
+ * 手机端原生界面：状态 / 节点 / 日志 / 设置 四个页面。
+ *
+ * 数据全部来自内置守护进程的控制接口（与 Web 面板同一套端点），
+ * 不加载任何网页；后台线程轮询、主线程刷新。
+ *
+ * @param vpnStarter 请求建立 VPN 隧道（由 Activity 负责系统授权弹窗）。
+ */
+class PhoneUi(
+    private val activity: Activity,
+    private val vpnStarter: () -> Unit,
+) {
+
+    private val context: Context = activity
+    private val handler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
+
+    private val root = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setBackgroundColor(UiKit.BG)
+    }
+    private val pageHost = UiKit.column(context)
+    private val navBar = UiKit.row(context)
+    private val pages = linkedMapOf<String, View>()
+    private val navButtons = linkedMapOf<String, TextView>()
+
+    private val statusNode = UiKit.text(context, "当前节点", 12f, UiKit.MUTED)
+    private val statusValue = UiKit.text(context, "-", 19f, UiKit.TEXT, bold = true)
+    private val statusHint = UiKit.text(context, "", 12f, UiKit.MUTED)
+    private val trafficUp = UiKit.text(context, "-", 15f, UiKit.TEXT, bold = true)
+    private val trafficDown = UiKit.text(context, "-", 15f, UiKit.TEXT, bold = true)
+    private val trafficConn = UiKit.text(context, "-", 15f, UiKit.TEXT, bold = true)
+    private val trafficMeta = UiKit.text(context, "", 12f, UiKit.MUTED)
+    private val connectButton = UiKit.button(context, "连接代理", primary = true)
+
+    /** 长耗时操作的提示条（订阅更新 / 测速可能几十秒，Toast 太短）。 */
+    private val busyText = UiKit.text(context, "", 12f, UiKit.ACCENT).apply {
+        visibility = View.GONE
+    }
+
+    private val nodeSearch = input("按名称 / 地址筛选")
+    private val nodeList = UiKit.column(context)
+    private val nodeSummary = UiKit.text(context, "", 12f, UiKit.MUTED)
+
+    private val logView = UiKit.text(context, "", 11f, UiKit.MUTED).apply {
+        typeface = android.graphics.Typeface.MONOSPACE
+        setTextIsSelectable(true)
+    }
+    private val logCount = UiKit.text(context, "0 条", 12f, UiKit.MUTED)
+
+    private val listenInput = input("127.0.0.1:10808")
+    private val apiInput = input("127.0.0.1:9090")
+    private val dnsInput = input("留空表示使用系统 DNS")
+    private val subscriptionInput = input("订阅地址（可留空）")
+    private val strategyManual = UiKit.button(context, "手动")
+    private val strategyAuto = UiKit.button(context, "自动")
+    private val modeDirect = UiKit.button(context, "直连")
+    private val modeRules = UiKit.button(context, "规则")
+    private val modeGlobal = UiKit.button(context, "全局")
+    private val modeGeo = UiKit.button(context, "非国内")
+    private val bypassInput = input("example.com 或 ip:10.0.0.0/8")
+    private val bypassList = UiKit.column(context)
+    private val rawText = UiKit.text(context, "", 12f, UiKit.TEXT).apply {
+        typeface = android.graphics.Typeface.MONOSPACE
+    }
+    private val rawToggle = UiKit.button(context, "展开编辑")
+    private val rawPath = UiKit.text(context, "", 11f, UiKit.MUTED)
+
+    private var currentPage = "status"
+    private var logSeq = 0L
+    private val logBuffer = ArrayDeque<String>()
+    private var nodeSignature = ""
+    private var polling = false
+    private var tunnelAttached = false
+
+    /** 构建整屏视图。 */
+    fun view(): View {
+        buildHeader()
+        buildPages()
+        buildNav()
+        root.addView(
+            ScrollView(context).apply {
+                isFillViewport = true
+                addView(pageHost)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f,
+                )
+            },
+        )
+        root.addView(navBar)
+        showPage("status")
+        startPolling()
+        return root
+    }
+
+    // ---------- 头部 ----------
+
+    private fun buildHeader() {
+        val header = UiKit.column(context).apply {
+            setPadding(UiKit.dp(context, 16), UiKit.dp(context, 12), UiKit.dp(context, 16), UiKit.dp(context, 8))
+        }
+        val titleRow = UiKit.row(context)
+        titleRow.addView(
+            UiKit.text(context, "BOOMRouter", 18f, UiKit.TEXT, bold = true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        titleRow.addView(statusNode)
+        header.addView(titleRow)
+
+        val card = UiKit.card(context)
+        card.addView(statusValue)
+        card.addView(statusHint)
+        card.addView(UiKit.spaced(context, busyText, top = 6))
+        card.addView(UiKit.spaced(context, connectButton, top = 10))
+        connectButton.setOnClickListener { toggleTunnel() }
+        header.addView(card)
+
+        root.addView(header)
+    }
+
+    // ---------- 页面 ----------
+
+    private fun buildPages() {
+        pages["status"] = buildStatusPage()
+        pages["nodes"] = buildNodesPage()
+        pages["logs"] = buildLogsPage()
+        pages["settings"] = buildSettingsPage()
+        for (page in pages.values) {
+            pageHost.addView(page)
+        }
+    }
+
+    private fun buildStatusPage(): View {
+        val column = UiKit.column(context).apply {
+            setPadding(UiKit.dp(context, 16), 0, UiKit.dp(context, 16), UiKit.dp(context, 24))
+        }
+
+        val traffic = UiKit.card(context)
+        traffic.addView(UiKit.text(context, "实时流量", 13f, UiKit.MUTED))
+        val grid = UiKit.row(context)
+        grid.addView(metric(trafficUp, "上传"), weight(1))
+        grid.addView(metric(trafficDown, "下载"), weight(1))
+        grid.addView(metric(trafficConn, "活跃连接"), weight(1))
+        traffic.addView(UiKit.spaced(context, grid, top = 8))
+        traffic.addView(UiKit.spaced(context, trafficMeta, top = 8))
+        column.addView(traffic)
+
+        val actions = UiKit.card(context)
+        actions.addView(UiKit.text(context, "快速操作", 13f, UiKit.MUTED))
+        val buttonRow = UiKit.row(context)
+        buttonRow.addView(
+            UiKit.button(context, "立即测速") { probeNodes() },
+            weight(1),
+        )
+        buttonRow.addView(
+            UiKit.button(context, "更新订阅") { updateSubscription() },
+            weight(1),
+        )
+        actions.addView(UiKit.spaced(context, buttonRow, top = 8))
+        val buttonRow2 = UiKit.row(context)
+        buttonRow2.addView(
+            UiKit.button(context, "重载配置") { action("重载配置…") { DaemonApi.post(context, "/reload") } },
+            weight(1),
+        )
+        buttonRow2.addView(
+            UiKit.button(context, "重启内核") { restartDaemon() },
+            weight(1),
+        )
+        actions.addView(UiKit.spaced(context, buttonRow2, top = 8))
+        column.addView(actions)
+        return column
+    }
+
+    private fun buildNodesPage(): View {
+        val column = UiKit.column(context).apply {
+            setPadding(UiKit.dp(context, 16), 0, UiKit.dp(context, 16), UiKit.dp(context, 24))
+        }
+        val card = UiKit.card(context)
+        val filterRow = UiKit.row(context)
+        filterRow.addView(nodeSearch, weight(1))
+        filterRow.addView(
+            UiKit.button(context, "测速", primary = true) { probeNodes() },
+        )
+        card.addView(filterRow)
+        card.addView(UiKit.spaced(context, nodeSummary, top = 8))
+        column.addView(card)
+
+        val listCard = UiKit.card(context)
+        listCard.addView(nodeList)
+        column.addView(listCard)
+
+        val actions = UiKit.card(context)
+        val row = UiKit.row(context)
+        row.addView(
+            UiKit.button(context, "添加节点") { prompt("粘贴节点链接") { link -> addNode(link) } },
+            weight(1),
+        )
+        row.addView(
+            UiKit.button(context, "批量导入") {
+                prompt("粘贴节点内容（链接 / base64 / Clash YAML）") { body -> importNodes(body) }
+            },
+            weight(1),
+        )
+        actions.addView(row)
+        column.addView(actions)
+        return column
+    }
+
+    private fun buildLogsPage(): View {
+        val column = UiKit.column(context).apply {
+            setPadding(UiKit.dp(context, 16), 0, UiKit.dp(context, 16), UiKit.dp(context, 24))
+        }
+        val card = UiKit.card(context)
+        val head = UiKit.row(context)
+        head.addView(UiKit.text(context, "运行日志", 13f, UiKit.MUTED), weight(1))
+        head.addView(logCount)
+        card.addView(head)
+        card.addView(UiKit.spaced(context, logView, top = 8))
+        column.addView(card)
+        return column
+    }
+
+    private fun buildSettingsPage(): View {
+        val column = UiKit.column(context).apply {
+            setPadding(UiKit.dp(context, 16), 0, UiKit.dp(context, 16), UiKit.dp(context, 24))
+        }
+
+        val basic = UiKit.card(context)
+        basic.addView(UiKit.text(context, "基础配置", 13f, UiKit.MUTED))
+        val modeRow = UiKit.row(context)
+        modeRow.addView(modeDirect, weight(1))
+        modeRow.addView(modeRules, weight(1))
+        modeRow.addView(modeGlobal, weight(1))
+        modeRow.addView(modeGeo, weight(1))
+        modeDirect.setOnClickListener { setMode("direct") }
+        modeRules.setOnClickListener { setMode("rules") }
+        modeGlobal.setOnClickListener { setMode("global") }
+        modeGeo.setOnClickListener { setMode("geo") }
+        basic.addView(UiKit.spaced(context, field("代理模式", modeRow), top = 10))
+        basic.addView(UiKit.spaced(context, field("本地监听", listenInput), top = 10))
+        basic.addView(UiKit.spaced(context, field("控制接口", apiInput), top = 10))
+        val strategyRow = UiKit.row(context)
+        strategyRow.addView(strategyManual, weight(1))
+        strategyRow.addView(strategyAuto, weight(1))
+        strategyManual.setOnClickListener { setStrategy("manual") }
+        strategyAuto.setOnClickListener { setStrategy("auto") }
+        basic.addView(UiKit.spaced(context, field("选路策略", strategyRow), top = 10))
+        basic.addView(UiKit.spaced(context, field("DNS 服务器", dnsInput), top = 10))
+        basic.addView(
+            UiKit.spaced(
+                context,
+                UiKit.button(context, "保存基础配置", primary = true) { saveBasic() },
+                top = 12,
+            ),
+        )
+        column.addView(basic)
+
+        val subscription = UiKit.card(context)
+        subscription.addView(UiKit.text(context, "订阅", 13f, UiKit.MUTED))
+        subscription.addView(UiKit.spaced(context, field("订阅地址", subscriptionInput), top = 10))
+        subscription.addView(
+            UiKit.spaced(
+                context,
+                UiKit.button(context, "保存订阅") { saveSubscription() },
+                top = 12,
+            ),
+        )
+        column.addView(subscription)
+
+        val bypass = UiKit.card(context)
+        bypass.addView(UiKit.text(context, "例外规则（命中即直连）", 13f, UiKit.MUTED))
+        bypass.addView(UiKit.spaced(context, bypassList, top = 8))
+        val bypassRow = UiKit.row(context)
+        bypassRow.addView(bypassInput, weight(1))
+        bypassRow.addView(UiKit.button(context, "添加") { addBypass() })
+        bypass.addView(UiKit.spaced(context, bypassRow, top = 8))
+        column.addView(bypass)
+
+        val raw = UiKit.card(context)
+        raw.addView(UiKit.text(context, "原始配置", 13f, UiKit.MUTED))
+        raw.addView(UiKit.spaced(context, rawPath, top = 4))
+        raw.addView(UiKit.spaced(context, rawToggle, top = 8))
+        rawToggle.setOnClickListener { toggleRaw() }
+        raw.addView(UiKit.spaced(context, rawText, top = 8))
+        raw.addView(
+            UiKit.spaced(
+                context,
+                UiKit.button(context, "保存并重载", primary = true) { saveRaw() },
+                top = 12,
+            ),
+        )
+        column.addView(raw)
+        return column
+    }
+
+    private fun buildNav() {
+        navBar.setBackgroundColor(UiKit.PANEL)
+        navBar.setPadding(0, UiKit.dp(context, 6), 0, UiKit.dp(context, 8))
+        val labels = listOf(
+            "status" to "状态",
+            "nodes" to "节点",
+            "logs" to "日志",
+            "settings" to "设置",
+        )
+        for ((key, label) in labels) {
+            val button = UiKit.text(context, label, 13f, UiKit.MUTED).apply {
+                gravity = Gravity.CENTER
+                minHeight = UiKit.dp(context, 44)
+                setPadding(UiKit.dp(context, 8), UiKit.dp(context, 10), UiKit.dp(context, 8), UiKit.dp(context, 10))
+                isClickable = true
+                setOnClickListener { showPage(key) }
+            }
+            navButtons[key] = button
+            navBar.addView(button, weight(1))
+        }
+    }
+
+    private fun showPage(key: String) {
+        currentPage = key
+        for ((name, page) in pages) {
+            page.visibility = if (name == key) View.VISIBLE else View.GONE
+        }
+        for ((name, button) in navButtons) {
+            val active = name == key
+            button.setTextColor(if (active) UiKit.ACCENT else UiKit.MUTED)
+            button.background = if (active) UiKit.rounded(0x334C8DFF.toInt(), null, 8) else null
+        }
+        refreshOnce()
+    }
+
+    // ---------- 轮询 ----------
+
+    private fun startPolling() {
+        if (polling) {
+            return
+        }
+        polling = true
+        Thread {
+            while (polling) {
+                val snapshot = fetch()
+                handler.post {
+                    if (polling && snapshot != null) {
+                        apply(snapshot)
+                    }
+                }
+                try {
+                    Thread.sleep(2500)
+                } catch (interrupted: InterruptedException) {
+                    return@Thread
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** 停止轮询（界面销毁时调用）。 */
+    fun stop() {
+        polling = false
+        worker.shutdownNow()
+        handler.removeCallbacksAndMessages(null)
+    }
+
+    private data class Snapshot(
+        val status: JSONObject?,
+        val stats: JSONObject?,
+        val nodes: JSONArray?,
+        val logs: JSONArray?,
+        val config: JSONObject?,
+        val error: String?,
+    )
+
+    private fun fetch(): Snapshot? {
+        return try {
+            val status = DaemonApi.get(context, "/status")
+            val stats = DaemonApi.get(context, "/stats")
+            val nodes = if (currentPage == "nodes") DaemonApi.nodes(context) else null
+            val logs = if (currentPage == "logs") DaemonApi.logs(context, logSeq, 200) else null
+            val config = if (currentPage == "settings") DaemonApi.get(context, "/config") else null
+            Snapshot(status, stats, nodes, logs, config, null)
+        } catch (error: Exception) {
+            Snapshot(null, null, null, null, null, error.message ?: "无法连接控制接口")
+        }
+    }
+
+    private fun refreshOnce() {
+        worker.execute {
+            val snapshot = fetch()
+            handler.post {
+                if (snapshot != null) {
+                    apply(snapshot)
+                }
+            }
+        }
+    }
+
+    private fun apply(snapshot: Snapshot) {
+        connectButton.text = if (BoomingVpnService.isRunning) "断开代理" else "连接代理"
+        if (snapshot.error != null) {
+            statusHint.text = snapshot.error
+            statusValue.text = "内核未就绪"
+            connectButton.text = if (tunnelAttached) "断开代理" else "连接代理"
+            return
+        }
+        snapshot.status?.let { status ->
+            val selected = status.optString("effective").takeIf { it.isNotEmpty() && it != "null" }
+            statusValue.text = selected ?: "未选择"
+            val strategy = if (status.optString("strategy") == "auto") "自动选路" else "手动选路"
+            val mode = modeLabel(status.optString("mode"))
+            statusHint.text = "$mode · $strategy · 监听 ${status.optString("listen")} · " +
+                "节点 ${status.optInt("nodes")} / 规则 ${status.optInt("rules")}"
+            statusNode.text = "v" + status.optString("version")
+            trafficMeta.text = "累计 上 ${UiKit.fmtBytes(snapshot.stats?.optLong("up") ?: 0)}" +
+                " · 下 ${UiKit.fmtBytes(snapshot.stats?.optLong("down") ?: 0)}" +
+                " · 配置代次 ${status.optInt("generation")}"
+        }
+        snapshot.stats?.let { stats ->
+            trafficUp.text = UiKit.fmtBytes(stats.optLong("up_rate")) + "/s"
+            trafficDown.text = UiKit.fmtBytes(stats.optLong("down_rate")) + "/s"
+            trafficConn.text = stats.optInt("conns_active").toString()
+        }
+        snapshot.nodes?.let { renderNodes(it) }
+        snapshot.logs?.let { renderLogs(it) }
+        snapshot.config?.let { renderConfig(it) }
+    }
+
+    // ---------- 节点页 ----------
+
+    private fun renderNodes(nodes: JSONArray) {
+        val filter = nodeSearch.text.toString().trim()
+        val rows = mutableListOf<String>()
+        val container = UiKit.column(context)
+        var total = 0
+        for (index in 0 until nodes.length()) {
+            val node = nodes.optJSONObject(index) ?: continue
+            val name = node.optString("name")
+            total++
+            val signature = buildString {
+                append(name).append('|').append(node.optString("server"))
+                append('|').append(node.optInt("port")).append('|').append(node.optDouble("latency_ms", -1.0))
+                append('|').append(node.optBoolean("effective"))
+            }
+            rows.add(signature)
+            if (filter.isNotEmpty() &&
+                !name.contains(filter, ignoreCase = true) &&
+                !node.optString("server").contains(filter, ignoreCase = true)
+            ) {
+                continue
+            }
+            container.addView(nodeRow(node))
+        }
+        nodeSummary.text = "共 $total 个节点" + if (filter.isEmpty()) "" else " · 命中 ${container.childCount} 个"
+        val signature = rows.joinToString(";")
+        if (signature != nodeSignature) {
+            nodeSignature = signature
+            nodeList.removeAllViews()
+            nodeList.addView(container)
+        }
+    }
+
+    private fun nodeRow(node: JSONObject): View {
+        val card = UiKit.card(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = UiKit.dp(context, 6) }
+        }
+        val head = UiKit.row(context)
+        val name = UiKit.text(context, node.optString("name"), 15f, UiKit.TEXT, bold = true)
+        head.addView(name, weight(1))
+        val latency = node.optDouble("latency_ms", -1.0)
+        val ok = node.optBoolean("ok")
+        val chip = when {
+            node.optBoolean("effective") -> UiKit.chip(context, "使用中", UiKit.OK)
+            latency >= 0 -> UiKit.chip(context, String.format("%.0f ms", latency), UiKit.MUTED)
+            !ok -> UiKit.chip(context, "不可用", UiKit.BAD)
+            else -> UiKit.chip(context, "未测速", UiKit.MUTED)
+        }
+        head.addView(chip)
+        card.addView(head)
+        card.addView(
+            UiKit.spaced(
+                context,
+                UiKit.text(
+                    context,
+                    "${node.optString("server")}:${node.optInt("port")} · " +
+                        "${node.optString("protocol")}/${node.optString("transport")}",
+                    12f,
+                    UiKit.MUTED,
+                ),
+                top = 4,
+            ),
+        )
+        val error = node.optString("last_error")
+        if (error.isNotEmpty() && error != "null") {
+            card.addView(UiKit.spaced(context, UiKit.text(context, error, 12f, UiKit.BAD), top = 4))
+        }
+        val actions = UiKit.row(context)
+        actions.gravity = Gravity.END
+        actions.addView(
+            UiKit.button(context, "选用", primary = node.optBoolean("effective")) {
+                action("切换节点…") { DaemonApi.post(context, "/select?name=" + encode(node.optString("name"))) }
+            },
+        )
+        card.addView(UiKit.spaced(context, actions, top = 8))
+        return card
+    }
+
+    // ---------- 日志页 ----------
+
+    private fun renderLogs(records: JSONArray) {
+        for (index in 0 until records.length()) {
+            val record = records.optJSONObject(index) ?: continue
+            logSeq = maxOf(logSeq, record.optLong("seq"))
+            val line = "${record.optString("time")} ${record.optString("level")} " +
+                "${record.optString("target")} ${record.optString("message")}"
+            logBuffer.addLast(line)
+        }
+        while (logBuffer.size > 300) {
+            logBuffer.removeFirst()
+        }
+        logCount.text = "${logBuffer.size} 条 · seq $logSeq"
+        logView.text = logBuffer.joinToString("\n")
+    }
+
+    // ---------- 设置页 ----------
+
+    private fun renderConfig(config: JSONObject) {
+        if (listenInput.text.isNullOrBlank() || !listenInput.hasFocus()) {
+            listenInput.setText(config.optString("listen"))
+        }
+        if (!apiInput.hasFocus()) {
+            apiInput.setText(config.optString("api"))
+        }
+        if (!dnsInput.hasFocus()) {
+            val servers = config.optJSONArray("dns_servers") ?: JSONArray()
+            val text = (0 until servers.length()).joinToString(",") { servers.optString(it) }
+            dnsInput.setText(text)
+        }
+        if (!subscriptionInput.hasFocus()) {
+            subscriptionInput.setText(config.optString("subscription"))
+        }
+        val strategy = config.optString("strategy")
+        strategyManual.setTextColor(if (strategy == "manual") UiKit.ACCENT else UiKit.TEXT)
+        strategyAuto.setTextColor(if (strategy == "auto") UiKit.ACCENT else UiKit.TEXT)
+        val mode = config.optString("mode").ifEmpty { "rules" }
+        modeDirect.setTextColor(if (mode == "direct") UiKit.ACCENT else UiKit.TEXT)
+        modeRules.setTextColor(if (mode == "rules") UiKit.ACCENT else UiKit.TEXT)
+        modeGlobal.setTextColor(if (mode == "global") UiKit.ACCENT else UiKit.TEXT)
+        modeGeo.setTextColor(if (mode == "geo") UiKit.ACCENT else UiKit.TEXT)
+        renderBypass(config.optJSONArray("bypass") ?: JSONArray())
+        if (rawText.text.isNullOrBlank()) {
+            rawPath.text = config.optString("config_path")
+        }
+    }
+
+    private fun renderBypass(entries: JSONArray) {
+        bypassList.removeAllViews()
+        if (entries.length() == 0) {
+            bypassList.addView(UiKit.text(context, "暂无例外条目", 12f, UiKit.MUTED))
+            return
+        }
+        for (index in 0 until entries.length()) {
+            val entry = entries.optString(index)
+            val row = UiKit.row(context)
+            row.addView(UiKit.text(context, entry, 13f, UiKit.TEXT), weight(1))
+            row.addView(
+                UiKit.button(context, "删除", danger = true) { removeBypass(entry) },
+            )
+            bypassList.addView(row)
+        }
+    }
+
+    // ---------- 操作 ----------
+
+    private fun toggleTunnel() {
+        if (BoomingVpnService.isRunning) {
+            context.startService(
+                android.content.Intent(context, BoomingVpnService::class.java).apply {
+                    action = BoomingVpnService.ACTION_STOP
+                },
+            )
+            return
+        }
+        // 建立隧道需要系统授权，由 Activity 统一处理（弹窗 + 启动服务）。
+        vpnStarter()
+    }
+
+    /** 重启内核（配置与节点全部保留，隧道需要重新连接）。 */
+    private fun restartDaemon() {
+        action("重启内核…") {
+            val code = BoomingCore.nativeStart(ConfigStore.configFile(context).absolutePath)
+            if (code != 0) {
+                throw IllegalStateException(
+                    BoomingCore.nativeLastError().ifEmpty { "内核启动失败（code=$code）" },
+                )
+            }
+        }
+    }
+
+    private fun setStrategy(value: String) {
+        action("切换策略…") { DaemonApi.post(context, "/strategy?value=$value") }
+    }
+
+    /** 切换代理模式（直连 / 规则分流 / 全局代理 / 非国内）。 */
+    private fun setMode(value: String) {
+        val labels = mapOf(
+            "direct" to "直连",
+            "rules" to "规则分流",
+            "global" to "全局代理",
+            "geo" to "非国内",
+        )
+        actionWithResult("切换代理模式…") {
+            val result = DaemonApi.post(context, "/config/set?key=mode&value=$value")
+            "代理模式：" + (labels[result.optString("mode")] ?: value)
+        }
+    }
+
+    private fun saveBasic() {
+        val listen = listenInput.text.toString().trim()
+        val api = apiInput.text.toString().trim()
+        val dns = dnsInput.text.toString().trim()
+        action("保存中…") {
+            if (listen.isNotEmpty()) {
+                DaemonApi.post(context, "/listen/set?address=" + encode(listen))
+            }
+            if (api.isNotEmpty()) {
+                DaemonApi.post(context, "/config/set?key=api&value=" + encode(api))
+            }
+            if (dns.isNotEmpty()) {
+                DaemonApi.post(context, "/config/set?key=dns&value=" + encode(dns))
+            }
+        }
+    }
+
+    private fun saveSubscription() {
+        val value = subscriptionInput.text.toString().trim()
+        action("保存中…") {
+            DaemonApi.post(context, "/config/set?key=subscription&value=" + encode(value))
+        }
+    }
+
+    private fun addBypass() {
+        val entry = bypassInput.text.toString().trim()
+        if (entry.isEmpty()) {
+            toast("请输入例外条目")
+            return
+        }
+        action("添加中…") {
+            val current = DaemonApi.get(context, "/proxy-bypass").optJSONArray("bypass") ?: JSONArray()
+            val items = (0 until current.length()).map { current.optString(it) }.toMutableList()
+            if (!items.contains(entry)) {
+                items.add(entry)
+            }
+            DaemonApi.post(context, "/proxy-bypass/set?items=" + encode(items.joinToString(",")))
+        }
+        bypassInput.setText("")
+    }
+
+    private fun removeBypass(entry: String) {
+        action("删除中…") {
+            val current = DaemonApi.get(context, "/proxy-bypass").optJSONArray("bypass") ?: JSONArray()
+            val items = (0 until current.length())
+                .map { current.optString(it) }
+                .filter { it != entry }
+            DaemonApi.post(context, "/proxy-bypass/set?items=" + encode(items.joinToString(",")))
+        }
+    }
+
+    private fun toggleRaw() {
+        if (rawText.text.isNullOrBlank()) {
+            action("读取配置…") {
+                val data = DaemonApi.get(context, "/config/raw")
+                rawPath.text = data.optString("path")
+                rawText.text = data.optString("text")
+            }
+            rawToggle.text = "收起编辑"
+        } else {
+            rawText.text = ""
+            rawToggle.text = "展开编辑"
+        }
+    }
+
+    private fun saveRaw() {
+        val text = rawText.text.toString()
+        if (text.isBlank()) {
+            toast("请先展开编辑")
+            return
+        }
+        action("保存中…") {
+            DaemonApi.post(context, "/config/raw", text)
+        }
+    }
+
+    private fun addNode(link: String) {
+        action("添加中…") {
+            DaemonApi.post(context, "/nodes/add?uri=" + encode(link))
+        }
+    }
+
+    private fun importNodes(body: String) {
+        action("导入中…") {
+            DaemonApi.post(context, "/nodes/import", body)
+        }
+    }
+
+    /** 后台执行一次控制接口调用，结束后回到主线程提示结果。 */
+    private fun action(progress: String, block: () -> Unit) {
+        toast(progress)
+        showBusy(progress)
+        worker.execute {
+            val message = try {
+                block()
+                "完成"
+            } catch (error: Exception) {
+                error.message ?: "操作失败"
+            }
+            handler.post {
+                showBusy(null)
+                toast(message)
+                refreshOnce()
+            }
+        }
+    }
+
+    /** 同上，但由回调返回给用户看的提示文案。 */
+    private fun actionWithResult(progress: String, block: () -> String) {
+        toast(progress)
+        showBusy(progress)
+        worker.execute {
+            val message = try {
+                block()
+            } catch (error: Exception) {
+                error.message ?: "操作失败"
+            }
+            handler.post {
+                showBusy(null)
+                toast(message)
+                refreshOnce()
+            }
+        }
+    }
+
+    /** 显示 / 隐藏长耗时操作提示条。 */
+    private fun showBusy(message: String?) {
+        if (message == null) {
+            busyText.visibility = View.GONE
+            busyText.text = ""
+        } else {
+            busyText.visibility = View.VISIBLE
+            busyText.text = message
+        }
+    }
+
+    /** 立即测速（要访问每个节点，可能耗时几十秒）。 */
+    private fun probeNodes() {
+        actionWithResult("测速中，可能需要几十秒…") {
+            val result = DaemonApi.post(context, "/probe", null, DaemonApi.LONG_TIMEOUT_MS)
+            "测速完成：${result.optInt("probed")} 个节点"
+        }
+    }
+
+    /** 更新订阅（要访问订阅服务器，可能耗时几十秒）。 */
+    private fun updateSubscription() {
+        actionWithResult("更新订阅中，可能需要几十秒…") {
+            val result = DaemonApi.post(context, "/subscription/update", null, DaemonApi.LONG_TIMEOUT_MS)
+            "订阅已更新：${result.optInt("nodes")} 个节点"
+        }
+    }
+
+    /** 弹一个输入框（手机端没有多行编辑控件时用系统对话框代替）。 */
+    private fun prompt(title: String, onConfirm: (String) -> Unit) {
+        val editor = android.widget.EditText(context).apply {
+            setTextColor(UiKit.TEXT)
+            setHintTextColor(UiKit.MUTED)
+            minLines = 3
+            maxLines = 8
+            setPadding(UiKit.dp(context, 12), UiKit.dp(context, 10), UiKit.dp(context, 12), UiKit.dp(context, 10))
+        }
+        android.app.AlertDialog.Builder(context)
+            .setTitle(title)
+            .setView(editor)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确定") { _, _ ->
+                onConfirm(editor.text.toString().trim())
+            }
+            .show()
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
+    /** 代理模式的中文名。 */
+    private fun modeLabel(mode: String): String = when (mode) {
+        "direct" -> "直连"
+        "global" -> "全局代理"
+        "geo" -> "非国内"
+        else -> "规则分流"
+    }
+
+    // ---------- 小组件 ----------
+
+    private fun metric(value: TextView, label: String): View = UiKit.column(context).apply {
+        addView(value)
+        addView(UiKit.text(context, label, 12f, UiKit.MUTED))
+    }
+
+    private fun field(label: String, editor: View): View = UiKit.column(context).apply {
+        addView(UiKit.text(context, label, 12f, UiKit.MUTED))
+        addView(UiKit.spaced(context, editor, top = 4))
+    }
+
+    private fun input(hintText: String): EditText = EditText(context).apply {
+        hint = hintText
+        setHintTextColor(UiKit.MUTED)
+        setTextColor(UiKit.TEXT)
+        textSize = 14f
+        background = UiKit.rounded(UiKit.PANEL_2, UiKit.BORDER, 8)
+        setPadding(UiKit.dp(context, 12), UiKit.dp(context, 8), UiKit.dp(context, 12), UiKit.dp(context, 8))
+        minHeight = UiKit.dp(context, 44)
+        inputType = InputType.TYPE_CLASS_TEXT
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        )
+    }
+
+    private fun weight(value: Int): LinearLayout.LayoutParams = LinearLayout.LayoutParams(
+        0,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+        value.toFloat(),
+    )
+
+    private fun encode(value: String): String =
+        java.net.URLEncoder.encode(value, "UTF-8")
+
+    /** 隧道状态（供 Activity 同步按钮文案）。 */
+    fun setTunnelState(attached: Boolean) {
+        tunnelAttached = attached
+        connectButton.text = if (attached) "断开代理" else "连接代理"
+    }
+
+    /** 当前是否停在日志页（供 Activity 判断是否需要立刻刷新）。 */
+    fun currentPageName(): String = currentPage
+}

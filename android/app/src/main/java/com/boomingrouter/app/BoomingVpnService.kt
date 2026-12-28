@@ -17,10 +17,12 @@ import android.util.Log
 /**
  * VPN 前台服务：建立 TUN 接口并把文件描述符交给 Rust 内核。
  *
+ * - 内核（`BoomingCore.nativeStart`）随应用进程启动，**不带 TUN** 运行，
+ *   因此控制接口、节点与配置随时可用；本服务只负责「隧道」这一层。
  * - `Builder.addDisallowedApplication(packageName)` 把本应用排除在 VPN 之外，
  *   这样 Rust 内核向代理服务器发起的连接不会再次进入 TUN，避免回环。
  * - 地址固定为 `10.0.0.1/24`，DNS 设为公共解析器（TUN 对 53 端口强制直连）。
- * - 内核停止通过 [BoomingCore.nativeStop] 通知，随后关闭 TUN 描述符。
+ * - 内核停止通过关闭 TUN 描述符通知，守护进程随之退出 TUN 服务。
  */
 class BoomingVpnService : VpnService() {
     companion object {
@@ -33,7 +35,7 @@ class BoomingVpnService : VpnService() {
         /** WiFi 状态轮询间隔（毫秒）。 */
         private const val WIFI_POLL_MS = 2000L
 
-        /** 守护进程当前是否在运行（主界面轮询该状态刷新界面）。 */
+        /** 隧道当前是否已建立（主界面轮询该状态刷新界面）。 */
         @Volatile
         var isRunning: Boolean = false
             private set
@@ -90,7 +92,7 @@ class BoomingVpnService : VpnService() {
         super.onDestroy()
     }
 
-    /** 建立 TUN 并启动内核；失败时把原因写入 [lastError]。 */
+    /** 建立 TUN 并挂到内核上；失败时把原因写入 [lastError]。 */
     private fun startVpn(): Boolean {
         if (isRunning) {
             return true
@@ -142,17 +144,22 @@ class BoomingVpnService : VpnService() {
             return false
         }
 
-        val configPath = ConfigStore.configFile(this).absolutePath
-        val code = try {
-            BoomingCore.nativeStart(configPath, descriptor.fd)
-        } catch (error: Throwable) {
-            lastError = "加载内核失败：${error.message}"
-            Log.e(TAG, lastError, error)
-            descriptor.close()
-            return false
+        // 内核通常已随应用进程启动；这里兜底启动一次（进程被回收后重建的情况）。
+        if (!BoomingCore.nativeIsRunning()) {
+            val configPath = ConfigStore.configFile(this).absolutePath
+            val startCode = BoomingCore.nativeStart(configPath)
+            if (startCode != 0) {
+                lastError = BoomingCore.nativeLastError().ifEmpty { "内核启动失败（code=$startCode）" }
+                Log.e(TAG, lastError)
+                descriptor.close()
+                return false
+            }
         }
-        if (code != 0) {
-            lastError = BoomingCore.nativeLastError().ifEmpty { "内核启动失败（code=$code）" }
+
+        // 把 TUN 描述符挂到运行中的内核上（内核其余功能不受影响）。
+        val attachCode = BoomingCore.nativeAttachTun(descriptor.fd)
+        if (attachCode != 0) {
+            lastError = BoomingCore.nativeLastError().ifEmpty { "挂载 TUN 失败（code=$attachCode）" }
             Log.e(TAG, lastError)
             descriptor.close()
             return false
@@ -161,10 +168,10 @@ class BoomingVpnService : VpnService() {
         tunInterface = descriptor
         isRunning = true
         lastError = ""
-        // 内核启动后立即同步一次 WiFi 状态，并开始轮询。
+        // 隧道就绪后立即同步一次 WiFi 状态，并开始轮询。
         updateWifiState()
         wifiHandler.postDelayed(wifiWatcher, WIFI_POLL_MS)
-        Log.i(TAG, "BOOMRouter daemon started")
+        Log.i(TAG, "BOOMRouter tunnel attached")
         return true
     }
 
@@ -204,16 +211,11 @@ class BoomingVpnService : VpnService() {
         }
     }
 
-    /** 停止内核并关闭 TUN 描述符。 */
+    /** 断开隧道：关闭 TUN 描述符，内核随之停止 TUN 服务（内核本身继续运行）。 */
     private fun stopVpn() {
         wifiHandler.removeCallbacks(wifiWatcher)
         if (!isRunning && tunInterface == null) {
             return
-        }
-        try {
-            BoomingCore.nativeStop()
-        } catch (error: Throwable) {
-            Log.w(TAG, "nativeStop failed", error)
         }
         try {
             tunInterface?.close()
@@ -223,7 +225,7 @@ class BoomingVpnService : VpnService() {
         tunInterface = null
         isRunning = false
         stopForeground(STOP_FOREGROUND_REMOVE)
-        Log.i(TAG, "BOOMRouter daemon stopped")
+        Log.i(TAG, "BOOMRouter tunnel detached")
     }
 
     private fun createNotificationChannel() {

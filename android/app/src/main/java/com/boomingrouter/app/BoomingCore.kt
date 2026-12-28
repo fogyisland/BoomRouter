@@ -11,8 +11,20 @@ object BoomingCore {
         System.loadLibrary("br_android")
     }
 
-    /** 启动进程内守护进程；返回 0 表示成功。 */
-    external fun nativeStart(configPath: String, tunFd: Int): Int
+    /**
+     * 启动进程内守护进程（**不带 TUN**）；返回 0 表示成功。
+     *
+     * 控制接口、节点与配置立即可用，手机端界面不必等 VPN 授权；
+     * 隧道由 [nativeAttachTun] 稍后挂载。
+     */
+    external fun nativeStart(configPath: String): Int
+
+    /**
+     * 把 TUN 设备挂到运行中的守护进程上；返回 0 表示成功。
+     *
+     * 关闭 fd 即表示断开隧道（内核其余功能继续运行）。
+     */
+    external fun nativeAttachTun(tunFd: Int): Int
 
     /** 停止守护进程；返回是否有实例在运行。 */
     external fun nativeStop(): Boolean

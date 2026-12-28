@@ -217,6 +217,63 @@ impl Strategy {
     }
 }
 
+/// 代理模式：决定流量怎么分流。
+///
+/// 这是**内核路由**层面的模式（TUN / SOCKS5 / HTTP 入站都按它分流），
+/// 与 Windows 的「系统代理」开关是两件事：前者决定本机怎么走，后者决定浏览器走不走本机代理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyMode {
+    /// 全部直连（不代理任何流量）。
+    Direct,
+    /// 按规则分流：例外条目 + 用户规则，其余走默认动作。
+    Rules,
+    /// 全部走代理（不分流，忽略用户规则）。
+    Global,
+    /// 非国内：国内地址直连，其余走代理。
+    Geo,
+}
+
+impl ProxyMode {
+    /// 配置文件里的取值。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProxyMode::Direct => "direct",
+            ProxyMode::Rules => "rules",
+            ProxyMode::Global => "global",
+            ProxyMode::Geo => "geo",
+        }
+    }
+
+    /// 界面上的中文名。
+    pub fn label(self) -> &'static str {
+        match self {
+            ProxyMode::Direct => "直连",
+            ProxyMode::Rules => "规则分流",
+            ProxyMode::Global => "全局代理",
+            ProxyMode::Geo => "非国内",
+        }
+    }
+
+    /// 解析配置值（兼容常见别名）。
+    pub fn parse(text: &str) -> Result<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "direct" | "off" | "none" => Ok(ProxyMode::Direct),
+            "rules" | "rule" | "pac" => Ok(ProxyMode::Rules),
+            "global" | "all" | "proxy" => Ok(ProxyMode::Global),
+            "geo" | "cn" => Ok(ProxyMode::Geo),
+            other => Err(Error::config(format!(
+                "unknown proxy mode {other:?} (expected direct|rules|global|geo)"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for ProxyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// 全局配置。
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -247,6 +304,8 @@ pub struct Config {
     pub fakeip: bool,
     /// 未命中任何规则时的动作
     pub default_action: Action,
+    /// 代理模式：直连 / 规则分流 / 全局代理 / 非国内
+    pub mode: ProxyMode,
     /// 控制接口访问令牌（为空表示不校验，仅接受回环连接）
     pub api_token: Option<String>,
     /// 是否启用本地历史数据库（默认启用）
@@ -308,6 +367,7 @@ impl Default for Config {
             tun_bypass: Vec::new(),
             fakeip: false,
             default_action: Action::Proxy,
+            mode: ProxyMode::Rules,
             api_token: None,
             db_enabled: true,
             db_path: None,
@@ -333,6 +393,31 @@ impl Default for Config {
     }
 }
 
+/// 校验监听地址（`listen` / `api`）：必须是 `host:port`，端口是数字。
+///
+/// 刻意比 [`parse_host_port`] 宽松：允许空主机（`:10808` 等价 `0.0.0.0`）与端口 0，
+/// 只拦「明显写错」的情况（缺端口、端口不是数字），避免把历史可用配置判为非法。
+fn validate_bind_address(value: &str, field: &str) -> Result<()> {
+    let text = value.trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let (_, port_text) = text.rsplit_once(':').ok_or_else(|| {
+        Error::config(format!("{field} {text:?} must be host:port"))
+    })?;
+    if port_text.is_empty() || !port_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::config(format!(
+            "{field} {text:?} has an invalid port"
+        )));
+    }
+    match port_text.parse::<u32>() {
+        Ok(port) if port <= 65535 => Ok(()),
+        _ => Err(Error::config(format!(
+            "{field} {text:?} has an invalid port"
+        ))),
+    }
+}
+
 impl Config {
     /// 生效规则 = 例外条目（永远直连，优先级最高）+ 用户规则。
     ///
@@ -340,8 +425,32 @@ impl Config {
     /// `ProxyOverride` 里生效，**内核路由路径（SOCKS5 / HTTP 入站 / TUN）完全无视它**——
     /// 用户配了例外却照样走代理。这里把例外折算成「直连」规则并放到最前面，
     /// 与 PAC 脚本「例外条目最先输出」的优先级保持一致。
+    ///
+    /// 代理模式会改变参与分流的规则：
+    /// - `direct` / `global`：不分流（全部直连 / 全部走代理）；
+    /// - `geo`：只保留例外 + `geoip:cn` 直连（其余走代理）；
+    /// - `rules`：例外 + 用户规则。
     pub fn effective_rules(&self) -> Vec<Rule> {
-        let mut rules: Vec<Rule> = Vec::with_capacity(self.bypass.len() + self.rules.len());
+        match self.mode {
+            ProxyMode::Direct | ProxyMode::Global => Vec::new(),
+            ProxyMode::Geo => {
+                let mut rules = self.bypass_rules();
+                if let Ok(matcher) = crate::router::Matcher::parse("geoip:cn") {
+                    rules.push(Rule::new(matcher, Action::Direct));
+                }
+                rules
+            }
+            ProxyMode::Rules => {
+                let mut rules = self.bypass_rules();
+                rules.extend(self.rules.iter().cloned());
+                rules
+            }
+        }
+    }
+
+    /// 例外条目折算成的「永远直连」规则。
+    fn bypass_rules(&self) -> Vec<Rule> {
+        let mut rules: Vec<Rule> = Vec::with_capacity(self.bypass.len());
         for entry in &self.bypass {
             let matcher = if let Some(cidr) = entry.strip_prefix("ip:") {
                 crate::router::Matcher::parse(&format!("ip:{cidr}")).ok()
@@ -356,8 +465,24 @@ impl Config {
                 }
             }
         }
-        rules.extend(self.rules.iter().cloned());
         rules
+    }
+
+    /// 生效的默认动作（代理模式决定：直连模式强制直连，全局/非国内强制走代理）。
+    pub fn effective_default_action(&self) -> Action {
+        match self.mode {
+            ProxyMode::Direct => Action::Direct,
+            ProxyMode::Global | ProxyMode::Geo => Action::Proxy,
+            ProxyMode::Rules => self.default_action,
+        }
+    }
+
+    /// 参与分流的用户规则（不含例外条目；非「规则分流」模式不参与）。
+    pub fn mode_rules(&self) -> Vec<Rule> {
+        match self.mode {
+            ProxyMode::Rules => self.rules.clone(),
+            _ => Vec::new(),
+        }
     }
 
 
@@ -421,6 +546,7 @@ impl Config {
                     config.subscription = url;
                 }
                 "default" => config.default_action = Action::parse(value).map_err(wrap)?,
+                "mode" => config.mode = ProxyMode::parse(value).map_err(wrap)?,
                 "api_token" => {
                     config.api_token = if value.is_empty() {
                         None
@@ -604,6 +730,11 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        // 监听地址与控制接口必须是 host:port（写错时守护进程启动才会报错，很难定位）。
+        // 校验刻意比 `parse_host_port` 宽松：允许空主机（`:10808` 等价 0.0.0.0）与端口 0，
+        // 避免把历史上能跑的配置判为非法。
+        validate_bind_address(&self.listen, "listen")?;
+        validate_bind_address(&self.api, "api")?;
         for node in &self.nodes {
             node.validate()?;
         }
@@ -707,6 +838,9 @@ impl Config {
         out.push_str(&format!("listen {}\n", self.listen));
         out.push_str(&format!("api {}\n", self.api));
         out.push_str(&format!("default {}\n", self.default_action));
+        if self.mode != ProxyMode::Rules {
+            out.push_str(&format!("mode {}\n", self.mode.as_str()));
+        }
         if let Some(token) = &self.api_token {
             out.push_str(&format!("api_token {token}\n"));
         }
@@ -1923,6 +2057,7 @@ mod tests {
             tun_bypass: vec!["10.0.0.0/8".to_string(), "203.0.113.7/32".to_string()],
             fakeip: true,
             default_action: Action::Direct,
+            mode: ProxyMode::Geo,
             api_token: Some("tok-123".to_string()),
             db_enabled: true,
             db_path: Some("custom.db".to_string()),
@@ -1960,6 +2095,7 @@ mod tests {
         assert_eq!(parsed.tun_bypass, config.tun_bypass, "tun_bypass");
         assert_eq!(parsed.fakeip, config.fakeip, "fakeip");
         assert_eq!(parsed.default_action, config.default_action, "default_action");
+        assert_eq!(parsed.mode, config.mode, "mode");
         assert_eq!(parsed.api_token, config.api_token, "api_token");
         assert_eq!(parsed.db_enabled, config.db_enabled, "db_enabled");
         assert_eq!(parsed.db_path, config.db_path, "db_path");
@@ -2057,6 +2193,75 @@ mod tests {
         assert!(error.to_string().contains("not a valid IP address"));
         let error = Config::parse("tun_bypass 10.0.0.0/40\n").unwrap_err();
         assert!(error.to_string().contains("exceeds 32"));
+    }
+
+    #[test]
+    fn proxy_mode_changes_the_effective_routing() {
+        let mut config = Config {
+            rules: vec![Rule::parse("domain:example.com proxy").unwrap()],
+            bypass: vec!["bank.example.cn".to_string()],
+            default_action: Action::Direct,
+            ..Config::default()
+        };
+
+        // 规则分流：例外 + 用户规则，默认动作照旧。
+        config.mode = ProxyMode::Rules;
+        let rules = config.effective_rules();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(config.effective_default_action(), Action::Direct);
+        assert_eq!(config.mode_rules().len(), 1);
+
+        // 直连：不分流、默认直连。
+        config.mode = ProxyMode::Direct;
+        assert!(config.effective_rules().is_empty());
+        assert_eq!(config.effective_default_action(), Action::Direct);
+
+        // 全局：不分流、默认走代理。
+        config.mode = ProxyMode::Global;
+        assert!(config.effective_rules().is_empty());
+        assert_eq!(config.effective_default_action(), Action::Proxy);
+        assert!(config.mode_rules().is_empty());
+
+        // 非国内：例外 + geoip:cn 直连，默认走代理。
+        config.mode = ProxyMode::Geo;
+        let rules = config.effective_rules();
+        assert_eq!(rules.len(), 2);
+        assert!(matches!(rules[1].matcher, crate::router::Matcher::GeoCn));
+        assert_eq!(config.effective_default_action(), Action::Proxy);
+
+        // 配置文件往返：非默认模式要写进文件。
+        config.mode = ProxyMode::Geo;
+        let text = config.to_text();
+        assert!(text.contains("mode geo"));
+        assert_eq!(Config::parse(&text).unwrap().mode, ProxyMode::Geo);
+
+        // 非法取值一律拒绝。
+        assert!(ProxyMode::parse("nonsense").is_err());
+        assert_eq!(ProxyMode::parse("off").unwrap(), ProxyMode::Direct);
+        assert_eq!(ProxyMode::parse("all").unwrap(), ProxyMode::Global);
+    }
+
+    #[test]
+    fn listen_and_api_addresses_are_validated() {
+        // 正常写法（含 IPv6 与空主机）都应通过。
+        for text in [
+            "listen 127.0.0.1:10808\n",
+            "listen 0.0.0.0:10808\n",
+            "listen :10808\n",
+            "listen [::1]:10808\n",
+            "api 127.0.0.1:9090\n",
+        ] {
+            let parsed = Config::parse(text).unwrap();
+            parsed.validate().unwrap();
+        }
+
+        // 明显写错（缺端口 / 端口不是数字 / 端口越界）一律拒绝。
+        let error = Config::parse("listen not-an-address\n").unwrap_err();
+        assert!(error.to_string().contains("must be host:port"));
+        let error = Config::parse("api 127.0.0.1:not-a-port\n").unwrap_err();
+        assert!(error.to_string().contains("invalid port"));
+        let error = Config::parse("api 127.0.0.1:70000\n").unwrap_err();
+        assert!(error.to_string().contains("invalid port"));
     }
 
     #[test]

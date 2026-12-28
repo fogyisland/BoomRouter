@@ -1,8 +1,9 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-28 13:55（节点来源扩展 + 例外即时生效 + 例外独立文件 + 托盘悬浮提示 +
-> **局域网共享** + **开机自启改桌面端**，提交 `0fd20eb` / `19a32fd` / `c08e247` / 局域网共享轮 / 自启轮）
+> 最后更新：2026-12-29 00:30（**Android 分形态界面轮**：手机原生界面 / 平板 Web 面板 +
+> **内核与隧道解耦**（内核不带 TUN 启动，界面不必等 VPN 授权）+ 面板结构化配置 +
+> `GET/POST /config/raw` + `/status` 增加 platform 字段；顺带修复 **Android 交叉编译失败**）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -121,6 +122,83 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-29 · 代理模式轮（直连 / 规则分流 / 全局代理 / 非国内）
+
+- **起因**：用户反馈「移动端三种模式需要设置，当前没有看到设置位置」。
+- **新增配置项 `mode`**（`br_core::config::ProxyMode`）：
+  `direct` 直连 / `rules` 规则分流（默认）/ `global` 全局代理 / `geo` 非国内。
+  - **内核路由**（TUN / SOCKS5 / HTTP 入站）按模式分流：
+    `Config::effective_rules()` + `Config::effective_default_action()`；
+    `geo` 模式用 `geoip:cn` 规则把国内地址直连；`direct`/`global` 不分流。
+  - **Windows PAC 脚本**跟随该模式（`pac_script()` 改用 `mode_rules()` +
+    `effective_default_action()`；`?mode=geo` 仍走 GEO 脚本）。
+  - 热生效：`POST /config/set?key=mode&value=<模式>`（`settings.rs` 的 HOT_FIELDS 加 `mode`）。
+  - `/config` 与 `/status` 都返回 `mode`；面板与手机端都有分段控件切换。
+- **注意区分**：Windows 的「系统代理」开关（WinINET 层面）与 `mode`（内核路由层面）是两件事，
+  面板里两个控件都在「设置」页，不要混为一谈。
+- **单测**：br-core `proxy_mode_changes_the_effective_routing`（四种模式的有效规则/默认动作 +
+  配置往返 + 非法值拒绝）。
+
+### 2026-12-29 · APK 图标沿用桌面端样式（+ 平板/手机形态判定修正）
+
+- 新增 `scripts/gen_android_icon.py`：**复用桌面端图标设计**（深蓝渐变圆角底 + 青色广播信号，
+  与 `gen_desktop_icon.py` 同配色）产出 Android 图标：
+  - 旧版图标 `res/mipmap-{m,h,xh,xxh,xxxh}dpi/ic_launcher.png`（48~192px）；
+  - 自适应图标（API 26+）：`res/drawable/ic_launcher_background.xml`（渐变矢量）+
+    `res/mipmap-*/ic_launcher_foreground.png`（居中的信号图形）+ `res/mipmap-anydpi-v26/ic_launcher.xml`；
+  - `AndroidManifest.xml` 补 `android:icon` / `android:roundIcon`（此前没声明，桌面是默认图标）。
+- **平板/手机形态判定修正（重要坑）**：原先用 `configuration.smallestScreenWidthDp`，
+  但 **MIUI 小窗/分屏会把它改成窗口尺寸**（实测自由窗口下是 420dp）→ 平板会被误判成手机。
+  现改为按**真实屏幕尺寸**算：`display.getRealMetrics()` → 最小边(dp) < 600 才算手机。
+  判定在 `MainActivity.isPhoneLayout()`。
+- **平板实机验证**（小米 Pad，MIUI 自由窗口）：走 Web 面板分支，顶栏出现「连接代理」按钮
+  （`BoomingAndroid` JS 桥生效），卡片显示「规则分流 · 手动选路」；小窗宽度下自动用手机版布局
+  （底部标签栏）。截图：`D:\Temp\opencode\shots\tablet-panel-01.png`。
+
+### 2026-12-29 · Android 分形态界面轮（手机原生 / 平板面板，内核与隧道解耦）
+
+- **起因**：用户反馈「界面太丑、非常难配置」，并问「pad 与手机是分开两套还是做适配」；
+  随后明确「**建立 VPN 后弹出网页**、**手机端不需要网页**」。
+  → 结论落地：**手机 = 原生界面（无 WebView）；平板/桌面 = Web 面板（自适应）**。
+- **面板（平板 / 桌面浏览器）改造**（`crates/br-daemon/src/ui.{html,css,js}`）：
+  - 三档断点：>900px 左侧栏 / 641~900px 顶部导航 / ≤640px **底部标签栏** + 单列卡片；
+  - `@media (pointer: coarse)`：按钮/输入框 ≥44px、输入框字号 16px（防系统缩放）、安全区适配；
+  - 新增「**基础配置**」结构化表单（监听 / 控制接口 / 选路策略 / DNS / TUN）
+    与「**原始配置**」折叠编辑器（读写 `/config/raw`）；
+  - 按平台隐藏不适用的设置：`[data-win-only]`（系统代理/自启/快捷方式/局域网共享）、
+    `[data-not-android]`（TUN 开关，Android 的 TUN 由系统 VPN 接管）；
+  - 顶栏新增「连接代理」按钮（仅 Android 壳层注入 `BoomingAndroid` JS 桥时显示）。
+- **手机原生界面**（新增 `PhoneUi.kt` / `UiKit.kt` / `DaemonApi.kt`，零第三方依赖）：
+  状态 / 节点 / 日志 / 设置 四页 + 底部导航；数据走 `DaemonApi`（与面板同一套控制接口）。
+  节点页支持选用/测速/添加/批量导入；设置页支持监听、接口、策略、DNS、订阅、例外规则、原始配置。
+- **内核与隧道解耦（本轮最关键的架构改动）**：
+  - `br_daemon::EmbeddedTun{Disabled,Device,Host}`；新增 `embedded_state()` /
+    `attach_embedded_tun()`；`run_embedded_without_tun()`。
+  - `br-android`：`nativeStart(configPath)` **不再带 fd**；新增 `nativeAttachTun(fd)`。
+  - Android：`BoomingApp`（Application）随进程启动内核 → **界面/配置随时可用**；
+    `BoomingVpnService` 只负责建 TUN 并挂到运行中的内核；断开隧道 = 关闭 fd，内核继续跑。
+  - 判定：`resources.configuration.smallestScreenWidthDp < 600` → 手机原生界面，否则 Web 面板。
+- **新端点**：`GET /config/raw`（读原文）、`POST /config/raw`（覆盖写，**先解析+validate 再落盘**，
+  校验不过返回 400 且不写文件）；`GET /status` 增加 `platform`（windows/linux/android）。
+- **顺手修的坑**：
+  - **`crate::win::autostart_target` 是 `#[cfg(windows)]`，被 api.rs 无条件调用**
+    → Android / Linux **交叉编译直接失败**（提交 `dabcbec` 引入）。
+    修复：`api.rs::shortcut_target` 分平台返回 `Error::unsupported`。
+    **教训**：Windows 门禁编译不到 Android/Linux 代码，改到 `win/` 或平台相关文件必须跑一次
+    `.\scripts\build-android.ps1`。
+  - `Config::validate()` **不校验 listen / api 地址** → 原始配置接口能把配置写坏（实测写进
+    `api not-a-valid-address` 竟然成功）。已加宽松校验（`validate_bind_address`：
+    必须 `host:port` 且端口是数字；允许空主机 `:10808` 与端口 0，避免误杀历史配置）。
+  - Kotlin：`action(progress, block: () -> Any?)` 的尾随 lambda 报
+    **`Expected a value of type Any?`**（赋值表达式当尾表达式）→ 改成 `() -> Unit` 即好。
+  - **adb 设备 serial 会变**：平板 `30481af8`(sheng/Xiaomi Pad) 掉线后连上的是手机
+    `2b246389`(xuanyuan/Xiaomi 15 Ultra)；写脚本别写死 serial，取 `adb devices` 第一台。
+- **验证**：平板上装的是**旧 APK**（jniLibs 12-27 11:33，crates 12-28 已改 → 面板标题还是
+  "BoomingRouter"）；本轮重编三 ABI .so + 重新打包 APK，在**手机**上验证原生界面（截图见
+  `D:\Temp\opencode\shots\phone-native-0*.png`），平板待重新连接后再验。
+- **门禁**：clippy 0 error；测试 br-core 359(+13+9) / br-daemon 81 / br-desktop 21 /
+  br-relay 24+22+2 / br-android 2 全通过。
 
 ### 2026-12-27 · 节点来源扩展轮 + 例外即时生效修复（已完成，提交 `0fd20eb`，Up/ 已同步）
 

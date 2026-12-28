@@ -28,6 +28,8 @@ const JNI_RELEASE_STRING_UTF_CHARS: usize = 170;
 /// 一次运行中的守护进程。
 struct Running {
     runtime: tokio::runtime::Runtime,
+    /// 运行时句柄：用于在守护进程运行期挂载 TUN（Android：VpnService 后建立隧道）。
+    handle: tokio::runtime::Handle,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     active: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
@@ -59,6 +61,7 @@ fn stop_locked(state: &mut MobileState) {
     };
     let Running {
         runtime,
+        handle: _,
         shutdown,
         active,
         error,
@@ -93,18 +96,13 @@ fn open_device(_fd: i32) -> Result<Box<dyn TunDevice>, String> {
 }
 
 /// 启动守护进程；已有实例时先停止旧实例。
-fn start(config_path: String, tun_fd: i32) -> Result<(), String> {
+///
+/// **不带 TUN**：控制接口与配置立即可用（界面不必等 VPN 授权），
+/// 隧道由 [`attach_tun`] 在运行期挂载。
+fn start(config_path: String) -> Result<(), String> {
     let mut state = lock_state();
     stop_locked(&mut state);
     state.last_error.clear();
-
-    let device = match open_device(tun_fd) {
-        Ok(device) => device,
-        Err(message) => {
-            state.last_error = message.clone();
-            return Err(message);
-        }
-    };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -128,7 +126,7 @@ fn start(config_path: String, tun_fd: i32) -> Result<(), String> {
     let task_error = error_slot.clone();
     runtime.spawn(async move {
         let path = PathBuf::from(config_path);
-        if let Err(error) = br_daemon::run_embedded(path, device, shutdown_rx).await {
+        if let Err(error) = br_daemon::run_embedded_without_tun(path, shutdown_rx).await {
             let message = error.to_string();
             eprintln!("br-android: daemon stopped with error: {message}");
             if let Ok(mut guard) = task_error.lock() {
@@ -139,10 +137,37 @@ fn start(config_path: String, tun_fd: i32) -> Result<(), String> {
     });
 
     state.running = Some(Running {
+        handle: runtime.handle().clone(),
         runtime,
         shutdown: Some(shutdown_tx),
         active,
         error: error_slot,
+    });
+    Ok(())
+}
+
+/// 给运行中的守护进程挂载 TUN 设备（Android：VpnService 建立接口后调用）。
+///
+/// 挂载后设备线程持续收发 IP 包；宿主关闭 fd 后 TUN 服务自动退出，
+/// 守护进程的控制接口与配置功能继续可用。
+fn attach_tun(tun_fd: i32) -> Result<(), String> {
+    let device = open_device(tun_fd)?;
+    let handle = {
+        let state = lock_state();
+        match state.running.as_ref() {
+            Some(running) => running.handle.clone(),
+            None => {
+                let message = "the daemon is not running".to_string();
+                drop(state);
+                return Err(message);
+            }
+        }
+    };
+    // TUN 服务需要在守护进程的运行时里启动（内部用 tokio::spawn）。
+    handle.spawn(async move {
+        if let Err(error) = br_daemon::attach_embedded_tun(device) {
+            br_core::warn!("failed to attach the tun device: {error}");
+        }
     });
     Ok(())
 }
@@ -199,27 +224,52 @@ unsafe fn jni_new_string(env: JniEnv, text: &str) -> *mut c_void {
     new_string(env, c_text.as_ptr())
 }
 
-/// `nativeStart(configPath, tunFd)`：返回 0 表示启动成功，负数表示失败。
+/// `nativeStart(configPath)`：返回 0 表示启动成功，负数表示失败。
+///
+/// 内核**不带 TUN** 启动：控制接口、节点与配置立即可用；
+/// 隧道由 [`Java_com_boomingrouter_app_BoomingCore_nativeAttachTun`] 稍后挂载。
 ///
 /// # Safety
 ///
 /// `env` 必须是当前 JVM 线程有效的 `JNIEnv*`，`config_path` 必须是有效的
-/// `java.lang.String` 局部引用，`tun_fd` 必须是调用方保持打开的可读 TUN 描述符。
+/// `java.lang.String` 局部引用。
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_boomingrouter_app_BoomingCore_nativeStart(
     env: JniEnv,
     _class: *mut c_void,
     config_path: *mut c_void,
-    tun_fd: i32,
 ) -> i32 {
     let Some(path) = (unsafe { jni_get_string(env, config_path) }) else {
         let mut state = lock_state();
         state.last_error = "config path is not a valid Java string".to_string();
         return -2;
     };
-    match start(path, tun_fd) {
+    match start(path) {
         Ok(()) => 0,
         Err(_) => -1,
+    }
+}
+
+/// `nativeAttachTun(tunFd)`：把 TUN 设备挂到运行中的守护进程上，返回 0 表示成功。
+///
+/// # Safety
+///
+/// `env` 必须是当前 JVM 线程有效的 `JNIEnv*`；`tun_fd` 必须是调用方保持打开的
+/// 可读 TUN 描述符（宿主关闭 fd 即表示断开隧道）。
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_boomingrouter_app_BoomingCore_nativeAttachTun(
+    _env: JniEnv,
+    _class: *mut c_void,
+    tun_fd: i32,
+) -> i32 {
+    match attach_tun(tun_fd) {
+        Ok(()) => 0,
+        Err(message) => {
+            let mut state = lock_state();
+            state.last_error = message.clone();
+            eprintln!("br-android: failed to attach the tun device: {message}");
+            -1
+        }
     }
 }
 
@@ -301,7 +351,6 @@ mod tests {
         // 非 Unix 目标一律返回错误；Unix 目标上负 fd 也是错误。
         assert!(open_device(-1).is_err());
     }
-
     #[test]
     fn jni_helpers_tolerate_null_pointers() {
         assert!(unsafe { jni_get_string(std::ptr::null(), std::ptr::null_mut()) }.is_none());

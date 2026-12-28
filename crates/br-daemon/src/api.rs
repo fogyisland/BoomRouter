@@ -12,6 +12,7 @@
 //! - `GET /history/logs?level=<level>&since_ms=<ms>&limit=<n>`：历史日志（数据库）
 //! - `GET /history/traffic?since_secs=<sec>&until_secs=<sec>&limit=<n>`：流量采样
 //! - `GET /history/latency?node=<name>&since_ms=<ms>&limit=<n>`：测速历史
+//! - `GET /config/raw`、`POST /config/raw`：读写配置文件原文（面板的原始配置编辑器）
 //! - `POST /reload`：重新读取配置文件
 //! - `POST /select?name=<node>`：切换选中节点并写回配置
 //! - `POST /strategy?value=auto|manual`：切换节点选择策略
@@ -92,6 +93,8 @@ POST /system-proxy/disable\n\
 GET  /proxy-bypass                proxy bypass entries (always DIRECT)\n\
 POST /proxy-bypass/set?items=a.com,ip:10.0.0.0/8\n\
 GET  /config                      editable configuration snapshot\n\
+GET  /config/raw                  raw configuration file text\n\
+POST /config/raw                  overwrite configuration file (body = text)\n\
 POST /config/set?key=<field>&value=<value>\n\
 POST /config/process-rules?items=<process>:<action>,...\n\
 GET  /launcher                       launcher presets and running processes\n\
@@ -690,6 +693,8 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
         ("GET", "/proxy-bypass") => proxy_bypass_response(state, wants_text),
         ("POST", "/proxy-bypass/set") => proxy_bypass_set_response(state, request, wants_text),
         ("GET", "/config") => config_response(state, wants_text),
+        ("GET", "/config/raw") => config_raw_response(state, wants_text),
+        ("POST", "/config/raw") => config_raw_write_response(state, request, wants_text),
         ("POST", "/config/set") => config_set_response(state, request, wants_text),
         ("POST", "/config/process-rules") => process_rules_response(state, request, wants_text),
         ("GET", "/launcher") => launcher_response(state, wants_text),
@@ -750,6 +755,7 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
             | "/listen"
             | "/listen/set"
             | "/config"
+            | "/config/raw"
             | "/config/set"
             | "/config/process-rules"
             | "/profiles"
@@ -837,7 +843,15 @@ fn pac_script(state: &AppState, mode: &str) -> String {
     if mode == "geo" {
         crate::geo::generate_geo(&proxy, &bypass)
     } else {
-        crate::pac::generate(&config.rules, &bypass, config.default_action, &proxy)
+        // 按配置的代理模式生成：直连 / 全局 / 规则分流。
+        // （`mode_rules()` 在非「规则分流」模式下不返回用户规则，
+        //   `effective_default_action()` 决定未命中时的动作。）
+        crate::pac::generate(
+            &config.mode_rules(),
+            &bypass,
+            config.effective_default_action(),
+            &proxy,
+        )
     }
 }
 
@@ -1034,13 +1048,14 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         .map(|name| json::string(name))
         .collect();
     let body = format!(
-        "{{\"listen\":{},\"api\":{},\"tun\":{},\"ipv6\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\
+        "{{\"listen\":{},\"api\":{},\"tun\":{},\"ipv6\":{},\"mode\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\
 \"strategy\":{},\"subscription\":{},\"selected\":{},\"rules\":[{}],\"process_rules\":[{}],\
 \"bypass\":[{}],\"tun_bypass\":[{}],\"dns_servers\":[{}],\"config_path\":{},\"current_profile\":{},\"profiles\":[{}]}}",
         json::string(&view.listen),
         json::string(&view.api),
         view.tun,
         view.ipv6,
+        json::string(&view.mode),
         json::string(&view.probe_target),
         view.probe_interval,
         view.probe_timeout,
@@ -1057,6 +1072,80 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         profiles.join(","),
     );
     Response::json(200, "OK", body)
+}
+
+/// 读取原始配置文件文本（`GET /config/raw`）。
+///
+/// 面板的「高级：原始配置」编辑器用它读取文件原文（保留注释与排版），
+/// 桌面端与 Android 端共用同一份实现，不必各写一套文本编辑器。
+fn config_raw_response(state: &AppState, wants_text: bool) -> Response {
+    match std::fs::read_to_string(&state.config_path) {
+        Ok(text) => {
+            if wants_text {
+                return Response::text(200, "OK", text);
+            }
+            let body = format!(
+                "{{\"path\":{},\"text\":{}}}",
+                json::string(&state.config_path.to_string_lossy()),
+                json::string(&text)
+            );
+            Response::json(200, "OK", body)
+        }
+        Err(error) => Response::error(500, "Internal Server Error", &error.to_string()),
+    }
+}
+
+/// 覆盖写入原始配置文件（`POST /config/raw`，正文为配置文本）。
+///
+/// 先解析校验再落盘，避免写坏配置导致守护进程起不来；
+/// 写入成功后热重载（节点、规则立即生效，端口类字段仍需重启进程）。
+fn config_raw_write_response(
+    state: &Arc<AppState>,
+    request: &Request,
+    wants_text: bool,
+) -> Response {
+    if request.body.trim().is_empty() {
+        return Response::error(400, "Bad Request", "empty request body");
+    }
+    // 校验：解析失败或校验不过都不落盘。
+    let parsed = match br_core::config::Config::parse(&request.body) {
+        Ok(config) => config,
+        Err(error) => return Response::error(400, "Bad Request", &error.to_string()),
+    };
+    if let Err(error) = parsed.validate() {
+        return Response::error(400, "Bad Request", &error.to_string());
+    }
+    if let Err(error) = std::fs::write(&state.config_path, request.body.as_bytes()) {
+        return Response::error(500, "Internal Server Error", &error.to_string());
+    }
+    match state.reload() {
+        Ok(info) => {
+            br_core::info!(
+                "config file rewritten via api ({} node(s), {} rule(s))",
+                info.nodes,
+                info.rules
+            );
+            if wants_text {
+                return Response::text(
+                    200,
+                    "OK",
+                    format!(
+                        "ok nodes={} rules={} generation={}\n",
+                        info.nodes, info.rules, info.generation
+                    ),
+                );
+            }
+            Response::json(
+                200,
+                "OK",
+                format!(
+                    "{{\"ok\":true,\"nodes\":{},\"rules\":{},\"generation\":{}}}",
+                    info.nodes, info.rules, info.generation
+                ),
+            )
+        }
+        Err(error) => Response::error(500, "Internal Server Error", &error.to_string()),
+    }
 }
 
 /// 更新单个配置字段（`POST /config/set?key=&value=`）。
@@ -1672,8 +1761,21 @@ fn autostart_response(wants_text: bool) -> Response {
 }
 
 /// 快捷方式用的目标（可执行文件 + 参数）。
+///
+/// 桌面快捷方式只在 Windows 上有意义（`autostart_target` 仅在 Windows 编译）；
+/// 其它平台返回「不支持」，避免 Android / Linux 端编译失败。
 fn shortcut_target(state: &AppState) -> Result<(std::path::PathBuf, String)> {
-    crate::win::autostart_target(&state.config_path)
+    #[cfg(windows)]
+    {
+        crate::win::autostart_target(&state.config_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Err(Error::unsupported(
+            "desktop shortcut is only available on Windows",
+        ))
+    }
 }
 
 fn autostart_enable_response(state: &AppState, wants_text: bool) -> Response {
@@ -1741,6 +1843,19 @@ fn opt_f64(value: Option<f64>) -> String {
     }
 }
 
+/// 当前运行平台（面板据此隐藏不适用的设置项，如 Windows 专属的系统代理）。
+fn platform_name() -> &'static str {
+    if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(unix) {
+        "linux"
+    } else {
+        "other"
+    }
+}
+
 fn status_response(state: &AppState, wants_text: bool) -> Response {
     let runtime = state.runtime();
     let config = &runtime.config;
@@ -1754,8 +1869,10 @@ fn status_response(state: &AppState, wants_text: bool) -> Response {
     let pool_name = config.pool_name.as_deref();
     if wants_text {
         let text = format!(
-            "version: {}\nconfig: {}\nlisten: {}\napi: {}\nselected: {}\neffective: {}\nstrategy: {}\nnodes: {}\nrules: {}\ndefault: {}\ngeneration: {}\nuptime_secs: {}\ndb: {}\nhistory_days: {}\nprobe_target: {}\nprobe_interval: {}\nsub_interval: {}\napi_token: {}\npool_enabled: {}\npool_url: {}\npool_name: {}\n",
+            "version: {}\nplatform: {}\nmode: {}\nconfig: {}\nlisten: {}\napi: {}\nselected: {}\neffective: {}\nstrategy: {}\nnodes: {}\nrules: {}\ndefault: {}\ngeneration: {}\nuptime_secs: {}\ndb: {}\nhistory_days: {}\nprobe_target: {}\nprobe_interval: {}\nsub_interval: {}\napi_token: {}\npool_enabled: {}\npool_url: {}\npool_name: {}\n",
             env!("CARGO_PKG_VERSION"),
+            platform_name(),
+            config.mode.as_str(),
             state.config_path.display(),
             config.listen,
             config.api,
@@ -1780,8 +1897,10 @@ fn status_response(state: &AppState, wants_text: bool) -> Response {
         return Response::text(200, "OK", text);
     }
     let body = format!(
-        "{{\"version\":{},\"config\":{},\"listen\":{},\"api\":{},\"selected\":{},\"effective\":{},\"strategy\":{},\"nodes\":{},\"rules\":{},\"default\":{},\"generation\":{},\"uptime_secs\":{},\"db\":{},\"history_days\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\"sub_interval\":{},\"subscription\":{},\"api_token\":{},\"pool_enabled\":{},\"pool_url\":{},\"pool_name\":{}}}",
+        "{{\"version\":{},\"platform\":{},\"mode\":{},\"config\":{},\"listen\":{},\"api\":{},\"selected\":{},\"effective\":{},\"strategy\":{},\"nodes\":{},\"rules\":{},\"default\":{},\"generation\":{},\"uptime_secs\":{},\"db\":{},\"history_days\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\"sub_interval\":{},\"subscription\":{},\"api_token\":{},\"pool_enabled\":{},\"pool_url\":{},\"pool_name\":{}}}",
         json::string(env!("CARGO_PKG_VERSION")),
+        json::string(platform_name()),
+        json::string(config.mode.as_str()),
         json::string(&state.config_path.to_string_lossy()),
         json::string(&config.listen),
         json::string(&config.api),
@@ -3054,6 +3173,50 @@ async fn write_response(stream: &mut TcpStream, response: Response, keep_alive: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_config_round_trips_and_rejects_broken_files() {
+        let dir = std::env::temp_dir().join(format!("br-config-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("BOOMRouter.conf");
+        std::fs::write(
+            &config_path,
+            "listen 127.0.0.1:20808\napi 127.0.0.1:20909\ndefault proxy\n",
+        )
+        .unwrap();
+        let state = Arc::new(crate::state::AppState::new(config_path.clone()).unwrap());
+
+        // GET：返回文件原文（保留注释与排版）。
+        let response = config_raw_response(&state, true);
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("listen 127.0.0.1:20808"));
+
+        // POST：合法内容写盘并热重载。
+        let mut request = parse_request("POST /config/raw HTTP/1.1").unwrap();
+        request.body = "listen 127.0.0.1:20809\napi 127.0.0.1:20909\ndefault direct\n".to_string();
+        let response = config_raw_write_response(&state, &request, true);
+        assert_eq!(response.status, 200);
+        assert!(std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("listen 127.0.0.1:20809"));
+
+        // POST：非法内容拒绝，并且**不落盘**（不能把守护进程写坏）。
+        let mut request = parse_request("POST /config/raw HTTP/1.1").unwrap();
+        request.body = "api not-an-address\n".to_string();
+        let response = config_raw_write_response(&state, &request, true);
+        assert_eq!(response.status, 400);
+        assert!(std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("listen 127.0.0.1:20809"));
+
+        // POST：空内容拒绝。
+        let mut request = parse_request("POST /config/raw HTTP/1.1").unwrap();
+        request.body = String::new();
+        let response = config_raw_write_response(&state, &request, true);
+        assert_eq!(response.status, 400);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_request_splits_target_query_and_headers() {

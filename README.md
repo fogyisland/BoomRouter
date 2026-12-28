@@ -205,6 +205,12 @@ rule process:chrome.exe direct
 - `subscription <url>`：订阅地址（`BOOMRouter-cli sub update` 拉取并替换节点）。
 - `sub_interval <秒>`：订阅自动更新间隔（`0` 表示只手动更新）。
 - `default <action>`：未命中任何规则时的动作，`direct | proxy | block`。
+- `mode <模式>`：代理模式，决定本机流量怎么分流（默认 `rules`）：
+  - `rules` 规则分流：例外条目 + 用户规则依次匹配，未命中走 `default`；
+  - `direct` 直连：全部直连，不代理任何流量；
+  - `global` 全局代理：全部走代理（忽略用户规则）；
+  - `geo` 非国内：国内地址（`geoip:cn`）直连，其余走代理。
+  该项热生效（`POST /config/set?key=mode&value=global`），面板与手机端都有对应的切换控件。
 - `api_token <token>`：控制接口访问令牌（留空表示不校验，仅接受回环连接）。
 - `db off` / `db <路径>`：关闭历史库或指定 SQLite 文件路径。
 - `history_days <天>`：历史保留天数（`0` 表示不自动清理）。
@@ -349,6 +355,10 @@ BOOMRouter-cli [--config <path>] <command> [args]
 | GET | `/history/traffic` | 流量采样（`?since_secs=&until_secs=&limit=`） |
 | GET | `/history/latency` | 测速历史（`?node=&since_ms=&limit=`） |
 | POST | `/reload` | 重新读取配置文件 |
+| GET | `/config` | 可编辑的配置快照（监听、控制接口、策略、代理模式、DNS、TUN 等） |
+| GET | `/config/raw` | 配置文件原文（保留注释与排版） |
+| POST | `/config/raw` | 覆盖写入配置文件（正文为配置文本；**先校验再落盘**，校验不通过返回 400 且不写文件） |
+| POST | `/config/set` | 修改单个配置字段（`?key=&value=`，如 `key=tun&value=on`） |
 | POST | `/select` | 切换选中节点（`?name=`） |
 | POST | `/strategy` | 切换节点选择策略（`?value=auto|manual`） |
 | POST | `/pool/settings` | 修改节点池设置（`?url=&token=&name=`，缺省表示保持不变） |
@@ -400,6 +410,50 @@ BR_RELAY_DB=/var/lib/BOOMRouter-relay/relay.db
 - 模板见 `BOOMRouter.env.sample`（客户端首次运行时自动复制为 `.env`）。
 
 ## Android 与路由器版本构建
+
+### 界面：手机用原生界面，平板 / 桌面用 Web 面板
+
+Android 客户端按屏幕形态给出两种界面（`smallestScreenWidthDp` 600 为界）：
+
+| 形态 | 界面 | 说明 |
+| --- | --- | --- |
+| 手机（< 600dp） | **原生界面**（Kotlin，无 WebView） | 状态 / 节点 / 日志 / 设置 四个页面，数据来自内置守护进程的控制接口，**不加载任何网页** |
+| 平板与桌面（≥ 600dp） | **Web 面板**（WebView） | 复用守护进程内置面板 `http://127.0.0.1:<api>/ui`，按宽度自适应 |
+
+面板的三档布局：
+
+| 断点 | 布局 |
+| --- | --- |
+| > 900px | 左侧固定导航栏 + 右侧内容区 |
+| 641 ~ 900px | 顶部横向导航条 + 内容区 |
+| ≤ 640px | 底部标签栏 + 单列卡片（可横滑的顶栏操作条） |
+
+触摸设备（`pointer: coarse`）自动把按钮与输入框放大到 44px 起、输入框字号提到 16px
+（避免系统自动缩放），并适配刘海 / 手势条安全区。
+
+**隧道与界面解耦**：内核随应用进程启动，**不带 TUN** 运行 —— 节点、配置、日志随时可用，
+界面不必等 VPN 授权；用户点「连接代理」时才建立隧道（`VpnService` 把 TUN 描述符
+挂到运行中的内核上，断开隧道不影响界面与配置）。
+
+配置不再需要手写配置文件：面板「设置」页与手机原生「设置」页都提供**结构化表单**
+（代理模式、监听地址、控制接口、选路策略、DNS、订阅、例外规则），另有「原始配置」折叠区可查看 /
+编辑配置文件原文（对应 `GET/POST /config/raw`，写盘前先校验，校验不通过不落盘）。
+
+### 代理模式（直连 / 规则分流 / 全局代理 / 非国内）
+
+配置项 `mode`（`direct` / `rules` / `global` / `geo`，默认 `rules`）决定**本机流量怎么分流**，
+手机、平板、桌面三端共用：
+
+| 模式 | 行为 |
+| --- | --- |
+| 直连 | 全部直连，不代理任何流量 |
+| 规则分流 | 例外条目 + 用户规则依次匹配，未命中走 `default` |
+| 全局代理 | 全部走代理（忽略用户规则） |
+| 非国内 | 国内地址（`geoip:cn`）直连，其余走代理 |
+
+内核路由（TUN / SOCKS5 / HTTP 入站）按该模式分流；Windows 的 PAC 脚本同样跟随
+（`mode=geo` 时用 GEO 脚本，其余按上表生成）。可在面板「设置 → 代理模式」或手机端
+「设置 → 代理模式」切换，**热生效**（`POST /config/set?key=mode&value=<模式>`）。
 
 ```powershell
 # Android：交叉编译 JNI 库（arm64-v8a / armeabi-v7a / x86_64）并放进 jniLibs

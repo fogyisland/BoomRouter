@@ -62,4 +62,35 @@ object ConfigStore {
     fun write(context: Context, text: String) {
         configFile(context).writeText(text, Charsets.UTF_8)
     }
+
+    /**
+     * 从配置里解析控制接口地址（默认 `127.0.0.1:9090`）。
+     *
+     * 通配地址（`0.0.0.0` / `::`）会被映射成回环地址——面板只能走本机访问，
+     * 用通配地址打开 WebView 会打不开。
+     */
+    fun apiAddress(context: Context): String {
+        val text = read(context)
+        val configured = Regex("(?im)^\\s*api\\s+(\\S+)")
+            .find(text)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return DEFAULT_API
+        val separator = configured.lastIndexOf(':')
+        if (separator <= 0) {
+            return configured
+        }
+        val host = configured.substring(0, separator)
+        val port = configured.substring(separator + 1)
+        val normalized = when (host) {
+            "0.0.0.0", "::", "[::]", "*" -> "127.0.0.1"
+            else -> host
+        }
+        return "$normalized:$port"
+    }
+
+    /** 控制接口的默认地址。 */
+    const val DEFAULT_API: String = "127.0.0.1:9090"
 }

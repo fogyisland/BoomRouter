@@ -23,11 +23,40 @@ pub mod win;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use br_core::error::{Error, Result};
 use br_core::log::{self, Level, LogConfig};
 
 use state::AppState;
+
+/// 进程内运行（Android 等嵌入场景）时的 TUN 来源。
+pub enum EmbeddedTun {
+    /// 不启用 TUN：内核先跑起来，控制接口与配置随时可用，
+    /// 隧道由宿主稍后通过 [`attach_embedded_tun`] 挂载（Android 手机端）。
+    Disabled,
+    /// 宿主提供的 TUN 设备（Android `VpnService` 建立的接口）。
+    Device(Box<dyn tun::device::TunDevice>),
+    /// 由本机打开 `/dev/net/tun`（Linux 路由器版）。
+    Host,
+}
+
+/// 进程内运行的守护进程状态：供宿主在运行期挂载 TUN。
+static EMBEDDED_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
+
+/// 取进程内守护进程的状态（未在进程内运行则返回 `None`）。
+pub fn embedded_state() -> Option<Arc<AppState>> {
+    EMBEDDED_STATE.get().cloned()
+}
+
+/// 给正在运行的进程内守护进程挂载 TUN 设备（Android：VpnService 建立接口后调用）。
+///
+/// 设备关闭（fd 关闭）后 TUN 服务会自动退出，守护进程与其余功能继续运行。
+pub fn attach_embedded_tun(device: Box<dyn tun::device::TunDevice>) -> Result<()> {
+    let state = embedded_state()
+        .ok_or_else(|| Error::internal("the embedded daemon is not running"))?;
+    tun::spawn(state, device, None)
+}
 
 /// 将监听地址转成本机客户端可连接的代理地址。
 ///
@@ -65,7 +94,7 @@ pub fn init_logging() -> Arc<log::Hub> {
 
 /// 运行守护进程，直到收到退出请求或某个核心任务意外退出。
 pub async fn run(config_path: PathBuf) -> Result<()> {
-    run_inner(config_path, None, None).await
+    run_inner(config_path, EmbeddedTun::Host, None).await
 }
 
 /// 进程内运行（Android 等嵌入场景）：由宿主提供 TUN 设备与退出信号。
@@ -76,12 +105,21 @@ pub async fn run_embedded(
     device: Box<dyn tun::device::TunDevice>,
     shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
-    run_inner(config_path, Some(device), Some(shutdown)).await
+    run_inner(config_path, EmbeddedTun::Device(device), Some(shutdown)).await
+}
+
+/// 进程内运行但**不带 TUN**：控制接口、节点、配置立即可用，
+/// 隧道由宿主稍后挂载（Android 手机端：界面不必等 VPN 授权）。
+pub async fn run_embedded_without_tun(
+    config_path: PathBuf,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
+    run_inner(config_path, EmbeddedTun::Disabled, Some(shutdown)).await
 }
 
 async fn run_inner(
     config_path: PathBuf,
-    embedded_device: Option<Box<dyn tun::device::TunDevice>>,
+    embedded_tun: EmbeddedTun,
     mut embedded_shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<()> {
     let hub = init_logging();
@@ -122,15 +160,21 @@ async fn run_inner(
     let sub_task = tokio::spawn(tasks::subscription_loop(state.clone()));
     let mut pool_task = tokio::spawn(tasks::pool_loop(state.clone()));
     let _tray_task = start_tray(state.clone());
-    let _tun_task = match embedded_device {
-        Some(device) => {
+    // 进程内宿主可以稍后再挂载 TUN（Android：界面先可用，隧道后挂）。
+    let _ = EMBEDDED_STATE.set(state.clone());
+    let _tun_task = match embedded_tun {
+        EmbeddedTun::Device(device) => {
             br_core::info!("tun adapter ready: {}", device.description());
             if let Err(error) = tun::spawn(state.clone(), device, None) {
                 br_core::warn!("failed to start the tun service: {error}");
             }
             None
         }
-        None => start_tun(state.clone()).await,
+        EmbeddedTun::Host => start_tun(state.clone()).await,
+        EmbeddedTun::Disabled => {
+            br_core::info!("tun disabled in embedded mode (the host may attach it later)");
+            None
+        }
     };
 
     let result = tokio::select! {

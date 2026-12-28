@@ -141,7 +141,7 @@ impl AppState {
         if !env.is_empty() {
             br_core::info!("env overrides applied: {}", env.describe().join(", "));
         }
-        let router = Router::new(config.effective_rules(), config.default_action);
+        let router = Router::new(config.effective_rules(), config.effective_default_action());
         apply_geoip_file(&config);
         // 例外名单以独立文件为准（配置文件被整体覆盖时也不丢）。
         apply_bypass_file(&mut config, &config_path);
@@ -358,7 +358,7 @@ impl AppState {
         }
         // 例外名单以独立文件为准（切换档案 / 改配置都不影响它）。
         apply_bypass_file(&mut config, &self.config_path);
-        let router = Router::new(config.effective_rules(), config.default_action);
+        let router = Router::new(config.effective_rules(), config.effective_default_action());
         let mut guard = match self.runtime.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -404,7 +404,7 @@ impl AppState {
         config.validate()?;
         self.save_config(&config)?;
         let generation = self.next_generation();
-        let router = Router::new(config.effective_rules(), config.default_action);
+        let router = Router::new(config.effective_rules(), config.effective_default_action());
         *guard = Arc::new(Runtime {
             config,
             router,
@@ -424,7 +424,7 @@ impl AppState {
         config.validate()?;
         self.save_config(&config)?;
         let generation = self.next_generation();
-        let router = Router::new(config.effective_rules(), config.default_action);
+        let router = Router::new(config.effective_rules(), config.effective_default_action());
         *guard = Arc::new(Runtime {
             config,
             router,
@@ -450,7 +450,7 @@ impl AppState {
         config.validate()?;
         self.save_config(&config)?;
         let generation = self.next_generation();
-        let router = Router::new(config.effective_rules(), config.default_action);
+        let router = Router::new(config.effective_rules(), config.effective_default_action());
         *guard = Arc::new(Runtime {
             config,
             router,
@@ -997,7 +997,7 @@ impl AppState {
         config.validate()?;
         self.save_config(&config)?;
         let generation = self.next_generation();
-        let router = Router::new(config.effective_rules(), config.default_action);
+        let router = Router::new(config.effective_rules(), config.effective_default_action());
         let info = ReloadInfo {
             generation,
             nodes: count,
@@ -1033,7 +1033,7 @@ impl AppState {
         config.validate()?;
         self.save_config(&config)?;
         let generation = self.next_generation();
-        let router = Router::new(config.effective_rules(), config.default_action);
+        let router = Router::new(config.effective_rules(), config.effective_default_action());
         let info = ReloadInfo {
             generation,
             nodes,

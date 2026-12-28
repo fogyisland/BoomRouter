@@ -1,87 +1,90 @@
 package com.boomingrouter.app
 
-import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
-import android.util.TypedValue
+import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
- * 主界面：顶部状态栏 + 启停/配置按钮 + 内嵌 WebView 控制面板。
+ * 主界面。
  *
- * WebView 直接加载 Rust 守护进程内置的控制面板（`http://127.0.0.1:9090/ui`），
- * 节点切换、测速、日志、连接列表等全部复用现有面板能力。
+ * - **手机**（`smallestScreenWidthDp < 600`）：使用原生界面（[PhoneUi]），不加载任何网页。
+ * - **平板与更大屏幕**：整屏加载守护进程内置的 Web 面板（`http://127.0.0.1:<api>/ui`），
+ *   面板按宽度自适应（顶部导航 / 桌面侧栏）。
+ *
+ * 两种形态共用同一个内置守护进程：进程启动即运行内核（**不带 TUN**），
+ * 因此节点、配置、日志随时可用；隧道（VPN）由用户点「连接代理」时才建立。
  */
 class MainActivity : Activity() {
+
     companion object {
+        private const val TAG = "BoomingRouter"
         private const val REQUEST_VPN = 1001
         private const val REQUEST_NOTIFICATIONS = 1002
-        private const val PANEL_URL = "http://127.0.0.1:9090/ui"
+        private const val BRIDGE_NAME = "BoomingAndroid"
+        /** 面板底色，与面板 CSS 的 `--bg` 保持一致（避免启动瞬间闪白）。 */
+        private const val PANEL_BG = 0xFF0A0E13.toInt()
+        /** 等待内核就绪的最大重试次数（约 15 秒）。 */
+        private const val MAX_WAIT_ATTEMPTS = 25
     }
 
-    private lateinit var statusView: TextView
-    private lateinit var startButton: Button
-    private lateinit var webView: WebView
+    private lateinit var phoneUi: PhoneUi
+    private var webView: WebView? = null
+    private var overlay: LinearLayout? = null
+    private var overlayTitle: TextView? = null
+    private var overlayHint: TextView? = null
+    private var overlayButton: Button? = null
+    private var overlayAction: (() -> Unit)? = null
     private val handler = Handler(Looper.getMainLooper())
-    private var panelLoaded = false
-
-    private val statusTicker = object : Runnable {
-        override fun run() {
-            refreshStatus()
-            handler.postDelayed(this, 1000)
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ConfigStore.ensureExists(this)
-        setContentView(buildContentView())
+        window.setBackgroundDrawable(ColorDrawable(PANEL_BG))
+        applyEdgeToEdge()
         requestNotificationPermissionIfNeeded()
-        refreshStatus()
+        if (isPhoneLayout()) {
+            phoneUi = PhoneUi(this) { requestVpnStart() }
+            val phoneView = phoneUi.view()
+            applySystemBarInsets(phoneView)
+            setContentView(phoneView)
+        } else {
+            setContentView(buildPanelView())
+            loadPanel()
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        handler.removeCallbacks(statusTicker)
-        handler.post(statusTicker)
-    }
-
-    override fun onPause() {
-        handler.removeCallbacks(statusTicker)
-        super.onPause()
-    }
-
-    override fun onDestroy() {
-        handler.removeCallbacksAndMessages(null)
-        webView.destroy()
-        super.onDestroy()
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (::webView.isInitialized && webView.canGoBack()) {
-            webView.goBack()
-            return
+        if (::phoneUi.isInitialized) {
+            phoneUi.setTunnelState(BoomingVpnService.isRunning)
         }
-        super.onBackPressed()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -92,106 +95,206 @@ class MainActivity : Activity() {
         if (resultCode == RESULT_OK) {
             startVpnService()
         } else {
-            Toast.makeText(this, "未授予 VPN 权限", Toast.LENGTH_SHORT).show()
+            showOverlay("未获得 VPN 授权", "没有 VPN 权限就无法接管系统流量", "重试") { requestVpnStart() }
         }
     }
 
-    /** 构建界面：状态栏、按钮行、WebView。 */
-    private fun buildContentView(): View {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFFF5F6F8.toInt())
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        if (::phoneUi.isInitialized) {
+            phoneUi.stop()
         }
+        webView?.let { view ->
+            view.removeJavascriptInterface(BRIDGE_NAME)
+            view.destroy()
+        }
+        webView = null
+        super.onDestroy()
+    }
 
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(8))
+    /**
+     * 手机 / 平板判定：按**真实屏幕尺寸**算最小宽度（600dp 为平板分界）。
+     *
+     * 不能直接用 `configuration.smallestScreenWidthDp`：MIUI 的小窗 / 分屏会把
+     * 它改成**窗口**尺寸（实测自由窗口下是 420dp），平板会被误判成手机。
+     */
+    private fun isPhoneLayout(): Boolean {
+        val metrics = DisplayMetrics()
+        val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            getSystemService(WindowManager::class.java)?.defaultDisplay
         }
-        statusView = TextView(this).apply {
-            textSize = 15f
-            setTextColor(0xFF1F2937.toInt())
-        }
-        header.addView(statusView)
-
-        val buttons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        startButton = Button(this).apply {
-            text = "启动 VPN"
-            setOnClickListener { onStartStopClicked() }
-        }
-        val configButton = Button(this).apply {
-            text = "配置"
-            setOnClickListener { showConfigDialog() }
-        }
-        val reloadButton = Button(this).apply {
-            text = "刷新面板"
-            setOnClickListener {
-                panelLoaded = false
-                refreshStatus()
+        if (display != null) {
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+            val widthDp = metrics.widthPixels * 160 / metrics.density
+            val heightDp = metrics.heightPixels * 160 / metrics.density
+            val smallest = minOf(widthDp, heightDp)
+            if (smallest > 0) {
+                return smallest < 600
             }
         }
-        buttons.addView(startButton, weightedParams())
-        buttons.addView(configButton, weightedParams())
-        buttons.addView(reloadButton, weightedParams())
-        header.addView(buttons)
-        root.addView(header)
+        return resources.configuration.smallestScreenWidthDp < 600
+    }
 
-        webView = WebView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
+    // ---------- 面板（平板及以上） ----------
+
+    /** 构建面板界面：整屏 WebView + 引导遮罩。 */
+    private fun buildPanelView(): View {
+        val root = FrameLayout(this).apply { setBackgroundColor(PANEL_BG) }
+
+        val view = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
+                ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            setBackgroundColor(PANEL_BG)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
+            settings.allowContentAccess = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            webViewClient = WebViewClient()
+            settings.setSupportZoom(false)
+            settings.textZoom = 100
+            webViewClient = PanelWebViewClient()
+            addJavascriptInterface(AndroidBridge(), BRIDGE_NAME)
         }
-        root.addView(webView)
+        webView = view
+        root.addView(view)
+        root.addView(buildOverlay())
+        applySystemBarInsets(root)
         return root
     }
 
-    private fun weightedParams(): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-
-    private fun dp(value: Int): Int = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_DIP,
-        value.toFloat(),
-        resources.displayMetrics
-    ).toInt()
-
-    /** 每秒刷新状态文本；内核就绪后加载控制面板。 */
-    private fun refreshStatus() {
-        val running = BoomingVpnService.isRunning
-        startButton.text = if (running) "停止 VPN" else "启动 VPN"
-        statusView.text = when {
-            running -> "运行中 · 本地代理 127.0.0.1:10808 · 面板 127.0.0.1:9090"
-            BoomingVpnService.lastError.isNotEmpty() -> "已停止 · 上次失败：${BoomingVpnService.lastError}"
-            else -> "已停止 · 点击「启动 VPN」开始代理"
+    private fun buildOverlay(): LinearLayout {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(PANEL_BG)
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
         }
-        if (running && !panelLoaded) {
-            panelLoaded = true
-            webView.loadUrl(PANEL_URL)
+        overlayTitle = TextView(this).apply {
+            text = "BOOMRouter"
+            textSize = 17f
+            gravity = Gravity.CENTER
+            setTextColor(0xFFE6EDF3.toInt())
+        }
+        box.addView(overlayTitle)
+        overlayHint = TextView(this).apply {
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(0xFF8B98A9.toInt())
+            setPadding(0, dp(10), 0, dp(18))
+        }
+        box.addView(overlayHint)
+        overlayButton = Button(this).apply {
+            text = "连接"
+            setOnClickListener { overlayAction?.invoke() }
+        }
+        box.addView(overlayButton)
+        overlay = box
+        return box
+    }
+
+    private fun showOverlay(title: String, hint: String, button: String, action: () -> Unit) {
+        overlayTitle?.text = title
+        overlayHint?.text = hint
+        overlayButton?.text = button
+        overlayAction = action
+        overlay?.visibility = View.VISIBLE
+    }
+
+    private fun hideOverlay() {
+        overlay?.visibility = View.GONE
+    }
+
+    /** 加载控制面板（地址取自配置文件的 `api`）。 */
+    private fun loadPanel() {
+        val address = ConfigStore.apiAddress(this)
+        webView?.loadUrl("http://$address/ui")
+    }
+
+    /** 等待内核就绪后再加载面板（内核随应用进程启动，通常已就绪）。 */
+    private fun waitForPanel(attempt: Int = 0) {
+        val address = ConfigStore.apiAddress(this)
+        Thread {
+            val ready = probeStatus(address)
+            handler.post {
+                if (ready) {
+                    loadPanel()
+                } else if (attempt < MAX_WAIT_ATTEMPTS) {
+                    handler.postDelayed({ waitForPanel(attempt + 1) }, 600)
+                } else {
+                    showOverlay("内核没有响应", "控制接口 $address 无响应，点击重试", "重试") {
+                        startVpnService()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun probeStatus(address: String): Boolean {
+        return try {
+            val connection = URL("http://$address/status").openConnection() as HttpURLConnection
+            connection.connectTimeout = 800
+            connection.readTimeout = 800
+            connection.requestMethod = "GET"
+            connection.inputStream.use { it.readBytes() }
+            connection.disconnect()
+            true
+        } catch (error: Exception) {
+            false
         }
     }
 
-    private fun onStartStopClicked() {
-        if (BoomingVpnService.isRunning) {
-            stopVpnService()
+    /** 面板的 WebView 客户端：只允许访问本机控制接口，外链一律拦截。 */
+    private inner class PanelWebViewClient : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            val host = request.url.host ?: return true
+            return !(host == "127.0.0.1" || host == "localhost" || host == "::1")
+        }
+
+        override fun onPageFinished(view: WebView, url: String) {
+            hideOverlay()
+        }
+
+        override fun onReceivedError(
+            view: WebView,
+            request: WebResourceRequest,
+            error: WebResourceError,
+        ) {
+            if (!request.isForMainFrame) {
+                return
+            }
+            showOverlay("面板暂时无法访问", "内核还没就绪，点击重试", "重试") { waitForPanel() }
+        }
+    }
+
+    // ---------- VPN 隧道 ----------
+
+    /** 申请 VPN 权限并建立隧道（已授权则直接建立）。 */
+    private fun requestVpnStart() {
+        val prepareIntent = VpnService.prepare(this)
+        if (prepareIntent == null) {
+            startVpnService()
             return
         }
-        val prepareIntent = VpnService.prepare(this)
-        if (prepareIntent != null) {
-            @Suppress("DEPRECATION")
+        try {
             startActivityForResult(prepareIntent, REQUEST_VPN)
-        } else {
-            startVpnService()
+        } catch (error: Exception) {
+            Log.w(TAG, "failed to open the vpn permission dialog", error)
+            showOverlay("无法弹出授权窗口", error.message ?: "请到系统设置里手动允许 VPN", "重试") {
+                requestVpnStart()
+            }
         }
     }
 
+    /** 启动 VPN 前台服务（隧道挂到已运行的内核上）。 */
     private fun startVpnService() {
         val intent = Intent(this, BoomingVpnService::class.java).apply {
             action = BoomingVpnService.ACTION_START
@@ -201,65 +304,107 @@ class MainActivity : Activity() {
         } else {
             startService(intent)
         }
-        handler.postDelayed({ refreshStatus() }, 600)
+        showOverlay("正在建立隧道", "内核已就绪，稍候即可连接", "重试") { waitForPanel() }
+        handler.postDelayed({ waitForPanel() }, 800)
     }
 
+    /** 停止 VPN 前台服务（断开隧道，内核继续运行）。 */
     private fun stopVpnService() {
         val intent = Intent(this, BoomingVpnService::class.java).apply {
             action = BoomingVpnService.ACTION_STOP
         }
         startService(intent)
-        handler.postDelayed({ refreshStatus() }, 300)
     }
 
-    /** 弹出配置编辑框；保存后若正在运行则自动重启内核。 */
-    private fun showConfigDialog() {
-        val editor = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            setText(ConfigStore.read(this@MainActivity))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = android.graphics.Typeface.MONOSPACE
-            minLines = 12
-            maxLines = 24
-            setHorizontallyScrolling(false)
-        }
-        val container = LinearLayout(this).apply {
-            setPadding(dp(20), dp(8), dp(20), 0)
-            addView(
-                editor,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-            )
-        }
-        AlertDialog.Builder(this)
-            .setTitle("编辑配置（BOOMRouter.conf）")
-            .setView(container)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存") { _, _ ->
-                ConfigStore.write(this, editor.text.toString())
-                Toast.makeText(this, "配置已保存", Toast.LENGTH_SHORT).show()
-                if (BoomingVpnService.isRunning) {
-                    stopVpnService()
-                    handler.postDelayed({ startVpnService() }, 700)
-                }
+    // ---------- 供面板调用的原生桥（平板形态） ----------
+
+    /**
+     * 暴露给面板的原生能力：读取隧道状态、启停隧道。
+     *
+     * 面板只在 `127.0.0.1` 上打开，且 WebView 拦截了外链跳转，
+     * 因此这里的能力不会泄漏到第三方页面。
+     */
+    inner class AndroidBridge {
+        @JavascriptInterface
+        fun isRunning(): Boolean = BoomingVpnService.isRunning
+
+        @JavascriptInterface
+        fun lastError(): String = BoomingVpnService.lastError
+
+        @JavascriptInterface
+        fun version(): String = "0.1.0"
+
+        @JavascriptInterface
+        fun startVpn(): String {
+            if (BoomingVpnService.isRunning) {
+                return "already-running"
             }
-            .show()
+            runOnUiThread { requestVpnStart() }
+            return "starting"
+        }
+
+        @JavascriptInterface
+        fun stopVpn(): String {
+            runOnUiThread { stopVpnService() }
+            return "stopping"
+        }
+    }
+
+    // ---------- 系统栏与杂项 ----------
+
+    private fun applyEdgeToEdge() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            @Suppress("DEPRECATION")
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        }
+    }
+
+    private fun applySystemBarInsets(view: View) {
+        view.setOnApplyWindowInsetsListener { target, insets ->
+            val top: Int
+            val bottom: Int
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+                )
+                top = bars.top
+                bottom = bars.bottom
+            } else {
+                @Suppress("DEPRECATION")
+                top = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                bottom = insets.systemWindowInsetBottom
+            }
+            target.setPadding(target.paddingLeft, top, target.paddingRight, bottom)
+            insets
+        }
+        view.requestApplyInsets()
     }
 
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             return
         }
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
         ) {
             return
         }
         requestPermissions(
-            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-            REQUEST_NOTIFICATIONS
+            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+            REQUEST_NOTIFICATIONS,
         )
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 }

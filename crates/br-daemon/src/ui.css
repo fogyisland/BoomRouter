@@ -316,9 +316,46 @@ tr.current td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 #toast.show { opacity: 1; transform: none; }
 #toast.error { background: var(--bad); }
 
+/* ---------- 平台与形态适配：同一套面板覆盖手机 / 平板 / 桌面 ---------- */
+
+/* hidden 属性优先于 display，避免 flex 布局把隐藏元素显示出来 */
+[hidden] { display: none !important; }
+
+/* VPN 连接按钮（仅 Android 壳层可见） */
+.vpn-btn {
+  background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
+}
+.vpn-btn.on { background: rgba(63, 185, 80, .16); border-color: var(--ok); color: var(--ok); }
+
+/* 原始配置编辑器 */
+.raw-editor { display: flex; flex-direction: column; gap: 10px; }
+.raw-editor textarea {
+  width: 100%; min-height: 320px; resize: vertical;
+  font: 12.5px/1.6 var(--mono); white-space: pre; overflow-x: auto;
+}
+.raw-editor p { margin: 0; font-size: 12px; line-height: 1.6; }
+
+/* 行尾操作条（保存按钮靠右） */
+.actions.row-end { justify-content: flex-end; margin-top: 12px; }
+
+/* 触摸设备：把可点区域放大到手指可用尺寸，输入框字号提到 16px 防止自动缩放 */
+@media (pointer: coarse) {
+  button, .seg button, nav button, .check { min-height: 44px; }
+  input, select, textarea { min-height: 44px; font-size: 16px; }
+  .bypass-list li { padding: 10px 12px; }
+  .bypass-add { gap: 10px; }
+  .actions { gap: 10px; }
+  a, button, input, select, textarea, nav button { -webkit-tap-highlight-color: rgba(76, 141, 255, .2); }
+}
+
+/* 平板与窄屏桌面：侧栏折叠成顶部导航条 */
 @media (max-width: 900px) {
   .app { flex-direction: column; }
-  .sidebar { width: 100%; flex: none; height: auto; position: static; flex-direction: row; align-items: center; padding: 8px 12px; gap: 8px; background: var(--panel); }
+  .sidebar {
+    width: 100%; flex: none; height: auto; position: static; z-index: 20;
+    flex-direction: row; align-items: center; padding: 8px 12px; gap: 8px;
+    background: var(--panel); border-right: none; border-bottom: 1px solid var(--border);
+  }
   .brand { padding: 0 8px 0 0; border-bottom: none; margin-bottom: 0; }
   .brand small, .nav-label, nav button kbd, .side-foot { display: none; }
   nav { flex-direction: row; overflow-x: auto; gap: 4px; }
@@ -329,3 +366,54 @@ tr.current td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
   .topbar { padding: 10px 12px; }
   .setting input { min-width: 0; width: 100%; }
 }
+
+/* 手机：底部标签栏 + 单列卡片 */
+@media (max-width: 640px) {
+  .sidebar {
+    position: fixed; left: 0; right: 0; top: auto; bottom: 0;
+    flex-direction: row; align-items: stretch;
+    padding: 4px 4px calc(4px + env(safe-area-inset-bottom));
+    border-bottom: none; border-top: 1px solid var(--border);
+    box-shadow: 0 -8px 24px rgba(0, 0, 0, .28);
+  }
+  .brand, .nav-label, .side-foot, nav button kbd { display: none; }
+  nav { flex-direction: row; width: 100%; gap: 2px; overflow-x: auto; }
+  nav button {
+    flex: 1 1 0; flex-direction: column; gap: 2px; justify-content: center;
+    padding: 6px 2px; font-size: 11px; white-space: nowrap; border-radius: 8px;
+  }
+  nav button i { width: auto; font-size: 16px; }
+  nav button.active { background: var(--accent-soft); }
+  .topbar {
+    flex-direction: column; align-items: stretch; gap: 8px;
+    padding: 10px 12px;
+    padding-top: calc(10px + env(safe-area-inset-top));
+  }
+  .crumbs { flex: none; }
+  .crumbs h1 { font-size: 16px; white-space: nowrap; }
+  .crumbs span { display: none; }
+  .top-actions {
+    gap: 6px; flex-wrap: nowrap; overflow-x: auto; justify-content: flex-start;
+    padding-bottom: 2px;
+  }
+  .top-actions > * { flex: 0 0 auto; }
+  .top-actions button { white-space: nowrap; }
+  .top-actions .pill { font-size: 11px; }
+  main { padding: 12px 12px 88px; }
+  .panel { padding: 12px; }
+  .cards { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+  .card { padding: 10px 12px; }
+  .card strong { font-size: 17px; }
+  .setting { flex-direction: column; align-items: stretch; gap: 8px; }
+  .setting .actions { width: 100%; }
+  .setting .actions .seg { width: 100%; }
+  .setting .actions .seg button { flex: 1 1 0; }
+  .kv { grid-template-columns: 1fr; }
+  .logs { height: 320px; }
+  .bypass-add { flex-direction: column; align-items: stretch; }
+  .bypass-add input, .bypass-add textarea { width: 100%; }
+  .actions.row-end { justify-content: stretch; }
+  .actions.row-end button { width: 100%; }
+  .raw-editor textarea { min-height: 220px; font-size: 13px; }
+}
+

@@ -12,9 +12,12 @@
     settings: ['设置', '系统集成与配置维护'],
     help: ['使用帮助', '连接架构图解、导入方式与全协议示例'],
   };
+  // Android 壳层注入的原生桥（桌面浏览器里不存在）。
+  const ANDROID_BRIDGE = (typeof BoomingAndroid !== 'undefined') ? BoomingAndroid : null;
   const state = {
     view: 'overview',
     token: '',
+    platform: '',
     status: null,
     stats: null,
     nodesMeta: null,
@@ -139,6 +142,7 @@
     { name: 'logs', interval: 1000, run: loadLogs, views: ['logs', 'overview'] },
     { name: 'extra-probe', interval: 8000, run: loadExtraProbe, views: ['nodes', 'overview'] },
     { name: 'integration', interval: 6000, run: loadIntegration, views: ['settings'] },
+    { name: 'settings', interval: 6000, run: loadSettings, views: ['settings'] },
     { name: 'pool', interval: 5000, run: loadPool, views: ['settings'] },
   ];
   for (const task of tasks) { task.last = 0; task.busy = false; task.failed = false; }
@@ -187,6 +191,8 @@
   }
 
   // ---------- 状态与统计 ----------
+  const MODE_LABELS = { direct: '直连', rules: '规则分流', global: '全局代理', geo: '非国内' };
+
   async function loadStatus() {
     const data = await api('/status');
     state.status = data;
@@ -198,11 +204,14 @@
     $('pill-strategy').className = 'pill accent';
     $('pill-listen').textContent = '监听 ' + data.listen;
     $('card-node').textContent = data.effective || '(未选择)';
-    $('card-strategy').textContent = (data.strategy === 'auto' ? '自动' : '手动') + ' · 配置：' + (data.selected || '无');
+    $('card-strategy').textContent = (MODE_LABELS[data.mode] || '规则分流') + ' · '
+      + (data.strategy === 'auto' ? '自动选路' : '手动选路')
+      + ' · 配置：' + (data.selected || '无');
     $('card-counts').textContent = data.nodes + ' / ' + data.rules;
     $('card-gen').textContent = '配置代次 ' + data.generation;
     $('config-info').textContent = '配置：' + data.config + ' · 测速目标 ' + data.probe_target + ' · 订阅间隔 ' + data.sub_interval + 's';
     renderSettingsInfo(data);
+    applyPlatform();
     updateUptime();
   }
 
@@ -245,6 +254,120 @@
   function updateUptime() {
     if (!state.startedAt) return;
     $('side-uptime').textContent = '已运行 ' + fmtUptime(Math.floor((Date.now() - state.startedAt) / 1000));
+  }
+
+  // ---------- 平台适配（手机 / 平板 / 桌面共用同一套面板）----------
+
+  /** 按运行平台隐藏不适用的设置项（Windows 专属的系统代理、自启、快捷方式等）。 */
+  function applyPlatform() {
+    const platform = (state.status && state.status.platform) || '';
+    state.platform = platform;
+    const isWindows = platform === 'windows';
+    for (const element of document.querySelectorAll('[data-win-only]')) {
+      element.hidden = !isWindows;
+    }
+    // Android 的 TUN 由系统 VPN 接口接管，不显示 TUN 开关。
+    for (const element of document.querySelectorAll('[data-not-android]')) {
+      element.hidden = platform === 'android';
+    }
+    const vpnPanel = $('panel-vpn');
+    if (vpnPanel) vpnPanel.hidden = !ANDROID_BRIDGE;
+    const vpnButton = $('btn-vpn');
+    if (vpnButton) vpnButton.hidden = !ANDROID_BRIDGE;
+    if (ANDROID_BRIDGE) refreshVpnState();
+  }
+
+  /** 读取 Android 壳层的 VPN 状态并刷新界面文案。 */
+  function refreshVpnState() {
+    if (!ANDROID_BRIDGE) return;
+    let running = false;
+    let error = '';
+    try {
+      running = !!ANDROID_BRIDGE.isRunning();
+      error = ANDROID_BRIDGE.lastError() || '';
+    } catch (failure) {
+      return;
+    }
+    const toggle = $('btn-vpn-toggle');
+    if (toggle) {
+      toggle.textContent = running ? '断开' : '连接';
+      toggle.classList.toggle('primary', !running);
+      toggle.classList.toggle('danger', running);
+    }
+    const topButton = $('btn-vpn');
+    if (topButton) {
+      topButton.textContent = running ? '代理已连接' : '连接代理';
+      topButton.classList.toggle('on', running);
+    }
+    const stateText = $('vpn-state');
+    if (stateText) {
+      const api = (state.status && state.status.api) || '127.0.0.1:9090';
+      stateText.textContent = running
+        ? '运行中 · 本地代理 127.0.0.1:10808 · 面板 ' + api
+        : (error ? '未连接 · 上次失败：' + error : '未连接 · 点击「连接」启动代理隧道');
+    }
+  }
+
+  // ---------- 基础配置（结构化表单，替代手写配置文件）----------
+
+  function setInputValue(id, value) {
+    const input = $(id);
+    if (!input || document.activeElement === input) return;
+    input.value = value == null ? '' : String(value);
+  }
+
+  /** 用 /config 的快照回填基础配置表单。 */
+  function renderBasicConfig(config) {
+    if (!config) return;
+    setInputValue('cfg-listen', config.listen);
+    setInputValue('cfg-api', config.api);
+    setInputValue('cfg-dns', (config.dns_servers || []).join(','));
+    for (const button of document.querySelectorAll('#cfg-strategy button')) {
+      button.classList.toggle('active', button.dataset.value === config.strategy);
+    }
+    for (const button of document.querySelectorAll('#cfg-tun button')) {
+      button.classList.toggle('active', (button.dataset.value === 'on') === !!config.tun);
+    }
+    for (const button of document.querySelectorAll('#cfg-mode button')) {
+      button.classList.toggle('active', button.dataset.value === (config.mode || 'rules'));
+    }
+  }
+
+  /** 保存基础配置：监听地址热生效，其余字段写盘（必要时提示重启）。 */
+  async function saveBasicConfig() {
+    const listen = (($('cfg-listen') || {}).value || '').trim();
+    const apiAddress = (($('cfg-api') || {}).value || '').trim();
+    const dns = (($('cfg-dns') || {}).value || '').trim();
+    let restart = false;
+    if (listen) {
+      await api('/listen/set?address=' + encodeURIComponent(listen), { method: 'POST' });
+    }
+    const fields = [];
+    if (apiAddress) fields.push(['api', apiAddress]);
+    if (dns) fields.push(['dns', dns]);
+    const strategyButton = document.querySelector('#cfg-strategy button.active');
+    if (strategyButton) fields.push(['strategy', strategyButton.dataset.value]);
+    const tunButton = document.querySelector('#cfg-tun button.active');
+    if (tunButton) fields.push(['tun', tunButton.dataset.value]);
+    for (const [key, value] of fields) {
+      const result = await api(
+        '/config/set?key=' + encodeURIComponent(key) + '&value=' + encodeURIComponent(value),
+        { method: 'POST' },
+      );
+      if (result && result.restart_required) restart = true;
+    }
+    toast(restart ? '已保存（部分字段需重启守护进程生效）' : '已保存');
+    await Promise.all([loadStatus(), loadSettings()]);
+  }
+
+  // ---------- 原始配置编辑器 ----------
+
+  async function loadRawConfig() {
+    const data = await api('/config/raw');
+    const box = $('raw-text');
+    if (box && document.activeElement !== box) box.value = data.text || '';
+    const path = $('raw-path');
+    if (path) path.textContent = data.path || '';
   }
 
   async function loadStats() {
@@ -876,6 +999,7 @@
         subInput.value = config.subscription || '';
       }
       renderProcessList();
+      renderBasicConfig(config);
     }
     if (results[1].status === 'fulfilled') {
       state.profiles = results[1].value.profiles || state.profiles || [];
@@ -1175,6 +1299,79 @@
       toast(open ? '已关闭局域网共享（仅本机可用）' : '已开启局域网共享：' + (result.listen || nextAddr));
       await Promise.all([loadIntegration(), loadStatus()]);
     },
+    async 'vpn-toggle'() {
+      if (!ANDROID_BRIDGE) {
+        toast('当前环境不支持 VPN 控制（桌面端请用系统代理或 TUN）', true);
+        return;
+      }
+      let running = false;
+      try { running = !!ANDROID_BRIDGE.isRunning(); } catch (failure) { running = false; }
+      if (running) {
+        ANDROID_BRIDGE.stopVpn();
+        toast('正在断开代理…');
+      } else {
+        ANDROID_BRIDGE.startVpn();
+        toast('正在启动代理隧道…（首次会弹出系统授权）');
+      }
+      setTimeout(refreshVpnState, 800);
+    },
+    async 'cfg-save'() {
+      await saveBasicConfig();
+    },
+    async 'cfg-strategy'() {
+      // 由按钮自身的 active 状态决定目标值（在点击处理里切换）。
+      const button = document.querySelector('#cfg-strategy button.active');
+      if (!button) return;
+      await api('/strategy?value=' + encodeURIComponent(button.dataset.value), { method: 'POST' });
+      toast('选路策略：' + (button.dataset.value === 'auto' ? '自动' : '手动'));
+      await Promise.all([loadStatus(), loadSettings()]);
+    },
+    async 'cfg-tun'() {
+      const button = document.querySelector('#cfg-tun button.active');
+      if (!button) return;
+      const result = await api(
+        '/config/set?key=tun&value=' + encodeURIComponent(button.dataset.value),
+        { method: 'POST' },
+      );
+      toast(result && result.restart_required ? 'TUN 已写入配置，重启守护进程后生效' : 'TUN 设置已保存');
+      await loadSettings();
+    },
+    async 'cfg-mode'() {
+      const button = document.querySelector('#cfg-mode button.active');
+      if (!button) return;
+      const labels = { direct: '直连', rules: '规则分流', global: '全局代理', geo: '非国内' };
+      const result = await api(
+        '/config/set?key=mode&value=' + encodeURIComponent(button.dataset.value),
+        { method: 'POST' },
+      );
+      const mode = (result && result.mode) || button.dataset.value;
+      toast('代理模式：' + (labels[mode] || mode));
+      await Promise.all([loadStatus(), loadSettings()]);
+    },
+    async 'raw-toggle'() {
+      const editor = $('raw-editor');
+      if (!editor) return;
+      const open = editor.hidden;
+      editor.hidden = !open;
+      const button = document.querySelector('[data-action="raw-toggle"]');
+      if (button) button.textContent = open ? '收起' : '展开编辑';
+      if (open) await loadRawConfig();
+    },
+    async 'raw-reload'() {
+      await loadRawConfig();
+      toast('已重新读取配置文件');
+    },
+    async 'raw-save'() {
+      const text = (($('raw-text') || {}).value || '');
+      if (!text.trim()) {
+        toast('配置内容为空，未保存', true);
+        return;
+      }
+      if (!window.confirm('保存会覆盖配置文件并立即重载，确定继续？')) return;
+      const result = await api('/config/raw', { method: 'POST', body: text });
+      toast('已保存并重载：' + (result.nodes || 0) + ' 个节点 / ' + (result.rules || 0) + ' 条规则');
+      await Promise.all([loadStatus(), loadSettings()]);
+    },
   };
 
   async function runAction(name, button) {
@@ -1246,6 +1443,18 @@
       }
       if (button.dataset.action === 'profile-switch') {
         withButtonLock(button, () => switchProfile(button.dataset.name));
+        return;
+      }
+      if (button.dataset.action === 'cfg-strategy' || button.dataset.action === 'cfg-tun'
+        || button.dataset.action === 'cfg-mode') {
+        // 分段控件：先切换高亮，再执行动作（动作读取高亮项作为目标值）。
+        const group = button.parentElement;
+        if (group) {
+          for (const sibling of group.querySelectorAll('button')) {
+            sibling.classList.toggle('active', sibling === button);
+          }
+        }
+        runAction(button.dataset.action, button);
         return;
       }
       if (button.dataset.action) { runAction(button.dataset.action, button); }
@@ -1348,6 +1557,11 @@
     seedTraffic();
     setInterval(() => tick(false), 1000);
     setInterval(() => { if (!document.hidden) updateUptime(); }, 1000);
+    // Android 壳层：轮询 VPN 隧道状态（启停、系统授权都发生在原生侧）。
+    if (ANDROID_BRIDGE) {
+      refreshVpnState();
+      setInterval(() => { if (!document.hidden) refreshVpnState(); }, 1000);
+    }
   }
 
   if (document.readyState === 'loading') {

@@ -35,6 +35,7 @@
         <span class="muted" id="view-sub"></span>
       </div>
       <div class="top-actions">
+        <button type="button" id="btn-vpn" class="vpn-btn" data-action="vpn-toggle" hidden>连接代理</button>
         <span class="pill" id="pill-strategy">-</span>
         <span class="pill" id="pill-listen">-</span>
         <button type="button" id="btn-help" data-view="help" title="查看使用帮助与协议图解 (6)">? 使用帮助</button>
@@ -165,9 +166,67 @@
       </section>
 
       <section class="view" id="view-settings">
+        <div class="panel" id="panel-vpn" hidden>
+          <div class="panel-head"><h2>代理连接</h2></div>
+          <div class="setting">
+            <div><strong>VPN 隧道</strong><small id="vpn-state">-</small></div>
+            <div class="actions">
+              <button type="button" class="primary" id="btn-vpn-toggle" data-action="vpn-toggle">连接</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>基础配置</h2></div>
+          <div class="setting">
+            <div><strong>代理模式</strong><small id="mode-hint">直连 / 规则分流 / 全局代理 / 非国内（国内直连，其余走代理）——决定本机流量怎么分流</small></div>
+            <div class="actions">
+              <div class="seg" id="cfg-mode">
+                <button type="button" data-action="cfg-mode" data-value="direct">直连</button>
+                <button type="button" data-action="cfg-mode" data-value="rules">规则</button>
+                <button type="button" data-action="cfg-mode" data-value="global">全局</button>
+                <button type="button" data-action="cfg-mode" data-value="geo">非国内</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting">
+            <div><strong>本地监听</strong><small>SOCKS5 / HTTP 代理的监听地址；改成 0.0.0.0 可供同一网络其它设备使用</small></div>
+            <div class="actions"><input id="cfg-listen" placeholder="127.0.0.1:10808" autocomplete="off" inputmode="text" /></div>
+          </div>
+          <div class="setting">
+            <div><strong>控制接口</strong><small>面板与控制 API 的监听地址（改动需重启进程生效）</small></div>
+            <div class="actions"><input id="cfg-api" placeholder="127.0.0.1:9090" autocomplete="off" inputmode="text" /></div>
+          </div>
+          <div class="setting">
+            <div><strong>选路策略</strong><small>手动挑选节点，或按延迟自动选择</small></div>
+            <div class="actions">
+              <div class="seg" id="cfg-strategy">
+                <button type="button" data-action="cfg-strategy" data-value="manual">手动</button>
+                <button type="button" data-action="cfg-strategy" data-value="auto">自动</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting">
+            <div><strong>DNS 服务器</strong><small>留空表示使用系统 DNS；多个用逗号分隔（如 1.1.1.1,8.8.8.8）</small></div>
+            <div class="actions"><input id="cfg-dns" placeholder="1.1.1.1,8.8.8.8" autocomplete="off" inputmode="text" /></div>
+          </div>
+          <div class="setting" data-not-android>
+            <div><strong>透明代理（TUN）</strong><small>接管全部流量（需 root / 管理员权限）；改动后重启进程生效</small></div>
+            <div class="actions">
+              <div class="seg" id="cfg-tun">
+                <button type="button" data-action="cfg-tun" data-value="off">关闭</button>
+                <button type="button" data-action="cfg-tun" data-value="on">开启</button>
+              </div>
+            </div>
+          </div>
+          <div class="actions row-end">
+            <button type="button" class="primary" data-action="cfg-save">保存基础配置</button>
+          </div>
+        </div>
+
         <div class="panel">
           <div class="panel-head"><h2>系统集成</h2></div>
-          <div class="setting">
+          <div class="setting" data-win-only>
             <div><strong>系统代理</strong><small id="sysproxy-state">-</small></div>
             <div class="actions">
               <div class="seg" id="sysproxy-seg">
@@ -178,20 +237,20 @@
               </div>
             </div>
           </div>
-          <div class="setting">
+          <div class="setting" data-win-only>
             <div><strong>局域网共享</strong><small id="lan-state">-</small></div>
             <div class="actions">
               <button type="button" id="btn-lan-toggle" data-action="lan-toggle">开启共享</button>
             </div>
           </div>
-          <div class="setting">
+          <div class="setting" data-win-only>
             <div><strong>开机自启</strong><small id="autostart-state">-</small></div>
             <div class="actions">
               <button type="button" data-action="autostart-enable">启用</button>
               <button type="button" data-action="autostart-disable">停用</button>
             </div>
           </div>
-          <div class="setting">
+          <div class="setting" data-win-only>
             <div><strong>桌面快捷方式</strong><small>在桌面创建 BOOMRouter.lnk</small></div>
             <div class="actions"><button type="button" data-action="shortcut">创建</button></div>
           </div>
@@ -295,6 +354,24 @@
           <div class="setting">
             <div><strong>停止守护进程</strong><small>优雅退出，代理随之停止</small></div>
             <div class="actions"><button type="button" class="danger" data-action="shutdown">停止</button></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>原始配置</h2>
+            <div class="legend">
+              <span class="muted" id="raw-path">-</span>
+              <button type="button" class="link" data-action="raw-toggle">展开编辑</button>
+            </div>
+          </div>
+          <div class="raw-editor" id="raw-editor" hidden>
+            <textarea id="raw-text" spellcheck="false" autocomplete="off" placeholder="listen 127.0.0.1:10808&#10;api 127.0.0.1:9090&#10;default proxy&#10;strategy manual"></textarea>
+            <div class="actions">
+              <button type="button" data-action="raw-reload">重新读取</button>
+              <button type="button" class="primary" data-action="raw-save">保存并重载</button>
+            </div>
+            <p class="muted">保存前会校验格式，校验不通过不会写入；端口类字段改动需要重启守护进程才生效。</p>
           </div>
         </div>
 
