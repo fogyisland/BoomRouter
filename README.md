@@ -1,5 +1,7 @@
 # BOOMRouter
 
+> 项目仓库：<https://github.com/fogyisland/BoomRouter> · 作者：fogyisland (`10853913@qq.com`)
+
 轻量级代理客户端（Windows 桌面 / 路由器 / Android）：目标是替代结构复杂、长时间运行后越来越卡的 v2rayNG。
 代理内核完全自研（Rust），不依赖 Xray-core / sing-box 进程，也不依赖外部 TLS 库的握手实现。
 

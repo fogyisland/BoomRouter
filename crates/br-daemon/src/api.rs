@@ -833,10 +833,11 @@ fn pac_script(state: &AppState, mode: &str) -> String {
             bypass.push(entry);
         }
     }
+    let proxy = crate::local_proxy_addr(&config.listen);
     if mode == "geo" {
-        crate::geo::generate_geo(&config.listen, &bypass)
+        crate::geo::generate_geo(&proxy, &bypass)
     } else {
-        crate::pac::generate(&config.rules, &bypass, config.default_action, &config.listen)
+        crate::pac::generate(&config.rules, &bypass, config.default_action, &proxy)
     }
 }
 
@@ -902,7 +903,7 @@ fn system_proxy_enable_response(state: &AppState, request: &Request, wants_text:
         "geo" => crate::win::enable_pac_system_proxy(&pac_url(state, "geo")),
         "global" => {
             let config = &state.runtime().config;
-            let server = config.listen.clone();
+            let server = crate::local_proxy_addr(&config.listen);
             // 全局模式例外走 Windows ProxyOverride（分号分隔）。
             let bypass_extra = config.bypass.join(";");
             crate::win::enable_system_proxy(&server, &bypass_extra)
@@ -1520,10 +1521,12 @@ fn listen_set_response(state: &Arc<AppState>, request: &Request, wants_text: boo
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let lan_open = host != "127.0.0.1" && host != "localhost";
+    let previous_listen = state.runtime().config.listen.clone();
     if let Err(error) = state.set_listen(&address) {
         return Response::error(500, "Internal Server Error", &error.to_string());
     }
     br_core::info!("inbound listen address changed to {address} (lan_open={lan_open})");
+    reapply_system_proxy_if_owned(state, &[&previous_listen]);
     // 防火墙规则：能放行就放行；权限不足时如实回报，由界面提示用户。
     let mut firewall = if port > 0 && crate::win::lan_rule_exists(port) {
         "present".to_string()
@@ -1597,40 +1600,53 @@ fn proxy_bypass_set_response(state: &Arc<AppState>, request: &Request, wants_tex
     }
     br_core::info!("proxy bypass updated via api: {} entr{}", entries.len(), if entries.len() == 1 { "y" } else { "ies" });
     // 当前系统代理模式仍在开启时重新应用，例外立即生效。
-    if let Ok(proxy) = crate::win::system_proxy_state() {
-        let config = &state.runtime().config;
-        // 只有系统代理确实指向**本实例**时才重写：
-        // 指向别的 daemon 时强行改写会把对方的 PAC 顶掉，
-        // 对方进程一停浏览器就再也取不到 PAC 脚本（全网打不开）。
-        let owns_pac = proxy
-            .pac_url
-            .as_deref()
-            .map(|url| url.contains(config.api.as_str()))
-            .unwrap_or(false);
-        let owns_global = proxy
-            .server
-            .as_deref()
-            .map(|server| server.eq_ignore_ascii_case(config.listen.as_str()))
-            .unwrap_or(false);
-        let result = match proxy.mode.as_str() {
-            "pac" if owns_pac => crate::win::enable_pac_system_proxy(&pac_url(state, "pac")),
-            "geo" if owns_pac => crate::win::enable_pac_system_proxy(&pac_url(state, "geo")),
-            "global" if owns_global => {
-                crate::win::enable_system_proxy(&config.listen, &config.bypass.join(";"))
-            }
-            "pac" | "geo" | "global" => {
-                br_core::warn!(
-                    "system proxy is managed by another BOOMRouter instance; skip re-applying bypass there"
-                );
-                Ok(proxy)
-            }
-            _ => Ok(proxy),
-        };
-        if let Err(error) = result {
-            br_core::warn!("failed to re-apply system proxy after bypass update: {error}");
-        }
-    }
+    reapply_system_proxy_if_owned(state, &[]);
     proxy_bypass_response(state, wants_text)
+}
+
+/// 若当前系统代理指向本实例（PAC/GEO/全局），则按最新配置重新应用。
+///
+/// 指向别的实例时跳过并告警，避免测试或旁路实例顶掉用户的系统代理。
+fn reapply_system_proxy_if_owned(state: &AppState, extra_listens: &[&str]) {
+    let Ok(proxy) = crate::win::system_proxy_state() else {
+        return;
+    };
+    let config = &state.runtime().config;
+    let local_listen = crate::local_proxy_addr(&config.listen);
+    let owns_pac = proxy
+        .pac_url
+        .as_deref()
+        .map(|url| url.contains(config.api.as_str()))
+        .unwrap_or(false);
+    let owns_global = proxy
+        .server
+        .as_deref()
+        .map(|server| {
+            server.eq_ignore_ascii_case(&local_listen)
+                || server.eq_ignore_ascii_case(config.listen.as_str())
+                || extra_listens.iter().any(|prev| {
+                    server.eq_ignore_ascii_case(prev)
+                        || server.eq_ignore_ascii_case(&crate::local_proxy_addr(prev))
+                })
+        })
+        .unwrap_or(false);
+    let result = match proxy.mode.as_str() {
+        "pac" if owns_pac => crate::win::enable_pac_system_proxy(&pac_url(state, "pac")),
+        "geo" if owns_pac => crate::win::enable_pac_system_proxy(&pac_url(state, "geo")),
+        "global" if owns_global => {
+            crate::win::enable_system_proxy(&local_listen, &config.bypass.join(";"))
+        }
+        "pac" | "geo" | "global" => {
+            br_core::warn!(
+                "system proxy is managed by another BOOMRouter instance; skip re-applying system proxy"
+            );
+            Ok(proxy)
+        }
+        _ => Ok(proxy),
+    };
+    if let Err(error) = result {
+        br_core::warn!("failed to re-apply system proxy: {error}");
+    }
 }
 
 fn autostart_response(wants_text: bool) -> Response {
@@ -3101,6 +3117,29 @@ mod tests {
         // GEO 脚本同样带版本号，且与规则脚本互不相同。
         let geo_script = pac_script(&state, "geo");
         assert_ne!(script_version(&geo_script), script_version(&second_script));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pac_maps_wildcard_listen_to_loopback() {
+        let dir = std::env::temp_dir().join(format!("br-pac-wildcard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("BOOMRouter.conf");
+        std::fs::write(
+            &config_path,
+            "listen 0.0.0.0:10808\napi 127.0.0.1:20909\ndefault proxy\n",
+        )
+        .unwrap();
+        let state = crate::state::AppState::new(config_path).unwrap();
+
+        let geo_script = pac_script(&state, "geo");
+        assert!(geo_script.contains("PROXY 127.0.0.1:10808"));
+        assert!(!geo_script.contains("0.0.0.0:10808"));
+
+        let pac = pac_script(&state, "pac");
+        assert!(pac.contains("PROXY 127.0.0.1:10808"));
+        assert!(!pac.contains("0.0.0.0:10808"));
 
         std::fs::remove_dir_all(&dir).ok();
     }

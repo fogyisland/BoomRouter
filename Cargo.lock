@@ -567,6 +567,7 @@ dependencies = [
  "br-core",
  "eframe",
  "egui",
+ "image",
  "tokio",
  "windows 0.61.3",
  "winresource",

@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "BOOMRouter-desktop"
@@ -13,6 +15,7 @@ path = "src/main.rs"
 br-core = { path = "../br-core" }
 eframe = { workspace = true }
 egui = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 
 [target.'cfg(windows)'.dependencies]

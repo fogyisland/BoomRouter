@@ -29,6 +29,23 @@ use br_core::log::{self, Level, LogConfig};
 
 use state::AppState;
 
+/// 将监听地址转成本机客户端可连接的代理地址。
+///
+/// 开启局域网共享时 `listen` 为 `0.0.0.0:<port>`（或 `[::]:<port>`），
+/// 通配地址不能直接写进 PAC 脚本、Windows 系统代理或环境变量，需映射为回环地址。
+pub fn local_proxy_addr(listen: &str) -> String {
+    let trimmed = listen.trim();
+    if let Ok((host, port)) = br_core::config::parse_host_port(trimmed) {
+        if host == "0.0.0.0" {
+            return format!("127.0.0.1:{port}");
+        }
+        if host == "::" || host == "0:0:0:0:0:0:0:0" {
+            return format!("[::1]:{port}");
+        }
+    }
+    trimmed.to_string()
+}
+
 /// 初始化全局日志：写入环形缓冲并同时输出到 stderr。
 ///
 /// 可用环境变量 `BR_LOG_LEVEL`（error/warn/info/debug/trace）调整级别，默认 info。
@@ -216,8 +233,10 @@ fn start_tray(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
                 win::tray::TrayAction::ToggleSystemProxy => {
                     let enable = !tray_state.system_proxy();
                     let result = if enable {
-                        let bypass = state.runtime().config.bypass.join(";");
-                        win::enable_system_proxy(&listen, &bypass)
+                        let config = &state.runtime().config;
+                        let server = local_proxy_addr(&config.listen);
+                        let bypass = config.bypass.join(";");
+                        win::enable_system_proxy(&server, &bypass)
                     } else {
                         win::disable_system_proxy()
                     };
@@ -395,8 +414,21 @@ fn finish_named(
 ) -> Result<()> {
     match result {
         Ok(()) => Err(Error::internal(format!("{name} task exited unexpectedly"))),
-        Err(join_error) => Err(Error::internal(format!(
-            "{name} task panicked: {join_error}"
-        ))),
+        Err(join_error) => Err(join_error)
+            .map_err(|join_error| Error::internal(format!("{name} task panicked: {join_error}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_proxy_addr;
+
+    #[test]
+    fn local_proxy_addr_maps_wildcard_to_loopback() {
+        assert_eq!(local_proxy_addr("0.0.0.0:10808"), "127.0.0.1:10808");
+        assert_eq!(local_proxy_addr(" 0.0.0.0:10808 "), "127.0.0.1:10808");
+        assert_eq!(local_proxy_addr("[::]:10808"), "[::1]:10808");
+        assert_eq!(local_proxy_addr("127.0.0.1:10808"), "127.0.0.1:10808");
+        assert_eq!(local_proxy_addr("192.168.1.5:10808"), "192.168.1.5:10808");
     }
 }

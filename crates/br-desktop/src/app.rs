@@ -26,6 +26,14 @@ use crate::tray::TrayEvent;
 const NOTICE_TTL: Duration = Duration::from_secs(12);
 /// Gemini 旁路探测标签（与 daemon `/probe/extra` 的 label 对应）。
 const GEMINI_LABEL: &str = "gemini";
+/// 项目仓库地址。
+const PROJECT_REPO: &str = "https://github.com/fogyisland/BoomRouter";
+/// 项目作者。
+const PROJECT_AUTHOR: &str = "fogyisland";
+/// 作者联系邮箱。
+const PROJECT_EMAIL: &str = "10853913@qq.com";
+/// 内嵌微信收款码图片（PNG）。
+const EMBEDDED_WECHAT_PAY_PNG: &[u8] = include_bytes!("../assets/wechat-pay.png");
 
 /// 地区探测覆盖的服务（Gemini 网页版 / Google Antigravity）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +59,8 @@ enum Page {
     Settings,
     /// 使用帮助（连接原理图解 / 导入教程 / 全协议示例）。
     Help,
+    /// 关于项目（仓库地址 / 作者信息 / 微信赞赏）。
+    About,
 }
 
 impl Page {
@@ -64,6 +74,7 @@ impl Page {
             Page::Monitor => "连接监控",
             Page::Settings => "系统设置",
             Page::Help => "使用帮助",
+            Page::About => "关于项目",
         }
     }
 }
@@ -166,6 +177,12 @@ pub struct DesktopApp {
     start_hidden: bool,
     /// 已经渲染的帧数（用来在第二帧藏窗口）。
     hidden_frames: u32,
+    /// 是否显示微信捐助弹出框。
+    show_donate_modal: bool,
+    /// 微信收款码纹理缓存。
+    donate_qr_texture: Option<egui::TextureHandle>,
+    /// 是否已尝试加载过本地收款码图片。
+    donate_qr_checked: bool,
 }
 
 impl DesktopApp {
@@ -237,6 +254,9 @@ impl DesktopApp {
             autostart_enabled: false,
             start_hidden,
             hidden_frames: 0,
+            show_donate_modal: false,
+            donate_qr_texture: None,
+            donate_qr_checked: false,
         }
     }
 
@@ -489,6 +509,7 @@ impl DesktopApp {
             Page::Monitor,
             Page::Settings,
             Page::Help,
+            Page::About,
         ] {
             let is_current = self.page == page;
             let (rect, response) = ui
@@ -2311,6 +2332,30 @@ impl DesktopApp {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let about_active = self.page == Page::About;
+                let about_btn = egui::Button::new(
+                    RichText::new("关于")
+                        .strong()
+                        .color(if about_active {
+                            Color32::WHITE
+                        } else {
+                            palette.text
+                        }),
+                )
+                .fill(if about_active {
+                    palette.accent
+                } else {
+                    palette.row_a
+                })
+                .rounding(egui::Rounding::same(6.0));
+                if ui
+                    .add(about_btn)
+                    .on_hover_text("查看仓库、作者与微信捐助")
+                    .clicked()
+                {
+                    self.page = Page::About;
+                }
+
                 let help_active = self.page == Page::Help;
                 let btn = egui::Button::new(
                     RichText::new("? 使用帮助")
@@ -2469,6 +2514,14 @@ impl DesktopApp {
             } else {
                 ui.weak(RichText::new("等待流量数据…").color(palette.text_weak));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.hyperlink_to(
+                    RichText::new("★ 请帮我们去 GitHub Star 下项目")
+                        .small()
+                        .color(palette.accent),
+                    PROJECT_REPO,
+                );
+            });
         });
     }
 }
@@ -2650,8 +2703,197 @@ impl eframe::App for DesktopApp {
                             self.help_page(ui);
                         });
                 }
+                Page::About => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.about_page(ui);
+                        });
+                }
             }
         });
+        if self.show_donate_modal {
+            self.donate_modal(ctx);
+        }
+    }
+}
+
+impl DesktopApp {
+    /// 关于页面：展示项目仓库、作者信息与捐助入口。
+    fn about_page(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::palette(self.theme_mode);
+        ui.heading("关于 BOOMRouter");
+        ui.weak(
+            RichText::new("轻量级全自研 Rust 代理客户端（Windows 桌面 / Linux 路由器 / Android）。")
+                .color(palette.text_weak),
+        );
+        ui.add_space(10.0);
+
+        egui::Frame::none()
+            .fill(palette.row_a)
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::same(14.0))
+            .show(ui, |ui| {
+                egui::Grid::new("about_info_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("项目名称").color(palette.text_weak));
+                        ui.label(RichText::new("BOOMRouter").strong());
+                        ui.end_row();
+
+                        ui.label(RichText::new("当前版本").color(palette.text_weak));
+                        ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
+                        ui.end_row();
+
+                        ui.label(RichText::new("作者").color(palette.text_weak));
+                        ui.label(format!("{PROJECT_AUTHOR} ({PROJECT_EMAIL})"));
+                        ui.end_row();
+
+                        ui.label(RichText::new("项目仓库").color(palette.text_weak));
+                        ui.horizontal(|ui| {
+                            ui.hyperlink_to(PROJECT_REPO, PROJECT_REPO);
+                            if ui.small_button("复制地址").clicked() {
+                                ui.ctx().copy_text(PROJECT_REPO.to_string());
+                                self.notice = Some((
+                                    "已复制项目仓库地址".to_string(),
+                                    Instant::now(),
+                                ));
+                            }
+                        });
+                        ui.end_row();
+                    });
+            });
+
+        ui.add_space(12.0);
+        egui::Frame::none()
+            .fill(palette.row_a)
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("支持与赞赏").strong().size(15.0));
+                ui.add_space(4.0);
+                ui.label("如果 BOOMRouter 对你有帮助，欢迎到 GitHub 点亮 Star 或通过微信小额赞赏支持作者持续维护。");
+                ui.add_space(6.0);
+                ui.hyperlink_to(
+                    RichText::new(format!("★ 请帮我们去 GitHub Star 下项目 ({PROJECT_REPO})"))
+                        .strong()
+                        .color(palette.accent),
+                    PROJECT_REPO,
+                );
+                ui.add_space(8.0);
+                let donate_btn = egui::Button::new(
+                    RichText::new("微信赞赏（小额收款）")
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(7, 193, 96))
+                .rounding(egui::Rounding::same(6.0));
+                if ui.add(donate_btn).clicked() {
+                    self.show_donate_modal = true;
+                }
+            });
+    }
+
+    /// 加载微信收款码纹理：优先读取程序同目录外置 `wechat-pay.png`，否则使用内嵌图片。
+    fn ensure_donate_qr_texture(&mut self, ctx: &Context) {
+        if self.donate_qr_checked {
+            return;
+        }
+        self.donate_qr_checked = true;
+        let external_bytes = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("wechat-pay.png")))
+            .and_then(|path| std::fs::read(path).ok());
+        let bytes = external_bytes
+            .as_deref()
+            .unwrap_or(EMBEDDED_WECHAT_PAY_PNG);
+        if let Ok(img) = image::load_from_memory(bytes) {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            self.donate_qr_texture = Some(ctx.load_texture(
+                "wechat-pay-qr",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+    }
+
+    /// 微信小额捐助弹出框。
+    fn donate_modal(&mut self, ctx: &Context) {
+        self.ensure_donate_qr_texture(ctx);
+        let palette = theme::palette(self.theme_mode);
+        let wechat_green = Color32::from_rgb(7, 193, 96);
+        let mut open = self.show_donate_modal;
+        egui::Window::new("微信赞赏 · 支持作者")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(280.0);
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("微信支付 · 小额收款")
+                            .strong()
+                            .size(15.0)
+                            .color(wechat_green),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("感谢支持开源维护，金额随意，心意最重要。")
+                            .small()
+                            .color(palette.text_weak),
+                    );
+                    ui.add_space(8.0);
+
+                    if let Some(texture) = &self.donate_qr_texture {
+                        let tex_size = texture.size_vec2();
+                        let width = 230.0_f32;
+                        let height = if tex_size.x > 0.0 {
+                            width * (tex_size.y / tex_size.x)
+                        } else {
+                            width
+                        };
+                        ui.image((texture.id(), egui::vec2(width, height)));
+                    } else {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(210.0, 210.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect(
+                            rect,
+                            egui::Rounding::same(10.0),
+                            palette.row_a,
+                            egui::Stroke::new(1.5_f32, wechat_green),
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "微信收款码加载失败",
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            palette.text_weak,
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!("作者：{PROJECT_AUTHOR} ({PROJECT_EMAIL})"))
+                            .small()
+                            .color(palette.text_weak),
+                    );
+                    ui.hyperlink_to(RichText::new("GitHub 仓库").small(), PROJECT_REPO);
+                    ui.add_space(8.0);
+                    if ui.button("关闭").clicked() {
+                        self.show_donate_modal = false;
+                    }
+                });
+            });
+        if !open {
+            self.show_donate_modal = false;
+        }
     }
 }
 
@@ -3177,5 +3419,12 @@ mod tests {
         assert!(matches_filter(&node, "日本"));
         assert!(matches_filter(&node, "ipv6"));
         assert!(!matches_filter(&node, "美国"));
+    }
+
+    #[test]
+    fn embedded_wechat_pay_qr_decodes_as_png() {
+        let img = image::load_from_memory(EMBEDDED_WECHAT_PAY_PNG)
+            .expect("embedded wechat-pay.png should decode");
+        assert!(img.width() >= 200 && img.height() >= 200);
     }
 }

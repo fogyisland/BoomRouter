@@ -104,7 +104,7 @@ impl LauncherRegistry {
         let resolved = resolve_program(&program_text)?;
         program_text = resolved.display().to_string();
 
-        let listen = state.runtime().config.listen.trim().to_string();
+        let listen = crate::local_proxy_addr(&state.runtime().config.listen);
         let proxy_url = format!("http://{listen}");
         let socks_url = format!("socks5://{listen}");
         let mut command = std::process::Command::new(&program_text);

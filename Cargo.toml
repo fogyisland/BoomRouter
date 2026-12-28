@@ -7,6 +7,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 publish = false
+authors = ["fogyisland <10853913@qq.com>"]
+repository = "https://github.com/fogyisland/BoomRouter"
 
 [workspace.dependencies]
 tokio = { version = "1", default-features = false }

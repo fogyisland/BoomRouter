@@ -942,7 +942,7 @@ impl AppState {
     /// 拉取订阅内容（成功时写入本地缓存）；`use_proxy = true` 时经由本地 `listen` 代理请求。
     async fn fetch_subscription_body(&self, url: &str, use_proxy: bool) -> Result<String> {
         let response = if use_proxy {
-            let proxy_addr = self.runtime().config.listen.clone();
+            let proxy_addr = crate::local_proxy_addr(&self.runtime().config.listen);
             http_client::get_via_socks5(url, &proxy_addr, Duration::from_secs(30)).await?
         } else {
             http_client::get(url, Duration::from_secs(30)).await?
