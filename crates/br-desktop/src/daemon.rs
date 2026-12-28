@@ -104,6 +104,15 @@ pub fn ensure_env_file(config_path: &std::path::Path) -> Option<PathBuf> {
     std::fs::write(&env_path, ENV_TEMPLATE).ok().map(|_| env_path)
 }
 
+/// 是否以「仅托盘」方式启动（`--hidden` / `--tray` / `--minimized`）。
+///
+/// 开机自启用这个：登录后不弹窗口，只有托盘图标（用户点图标才打开界面）。
+pub fn start_hidden() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .any(|arg| arg == "--hidden" || arg == "--tray" || arg == "--minimized")
+}
+
 /// 定位 `BOOMRouter-daemon.exe`（优先与当前可执行文件同目录）。
 pub fn find_daemon_binary() -> PathBuf {
     let name = if cfg!(windows) {

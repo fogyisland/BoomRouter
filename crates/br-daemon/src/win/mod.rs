@@ -102,6 +102,44 @@ pub fn remove_lan_rule() -> Result<()> {
     }
 }
 
+/// 开机自启 / 桌面快捷方式的目标：`(可执行文件, 参数)`。
+///
+/// 优先用**桌面端**（GUI 子系统，登录后只出现托盘图标，不弹黑窗口）；
+/// 同目录没有桌面端时（纯服务端部署）才退回守护进程自身。
+///
+/// 桌面端带 `--hidden`：窗口不显示，只留托盘图标。
+#[cfg(windows)]
+pub fn autostart_target(
+    config_path: &std::path::Path,
+) -> Result<(std::path::PathBuf, String)> {
+    if let Some(desktop) = autostart::desktop_executable() {
+        return Ok((
+            desktop,
+            format!("--config \"{}\" --hidden", config_path.display()),
+        ));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|error| Error::Io(error).context("locate daemon executable"))?;
+    Ok((
+        exe,
+        format!("--config \"{}\"", config_path.display()),
+    ))
+}
+
+/// 开机自启使用的完整命令行（登记进注册表 Run 键）。
+pub fn autostart_command_line(config_path: &std::path::Path) -> Result<String> {
+    #[cfg(windows)]
+    {
+        let (exe, arguments) = autostart_target(config_path)?;
+        Ok(format!("\"{}\" {}", exe.display(), arguments))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_path;
+        Err(Error::unsupported("autostart is only available on Windows"))
+    }
+}
+
 /// 开机自启状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutostartState {

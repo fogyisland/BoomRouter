@@ -12,6 +12,19 @@ use super::AutostartState;
 
 const SUB_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALUE_NAME: &str = "BOOMRouter";
+/// 桌面端可执行文件名（GUI 子系统，启动不弹黑窗口）。
+const DESKTOP_EXE: &str = "BOOMRouter-desktop.exe";
+
+/// 守护进程同目录下的桌面端可执行文件。
+///
+/// 开机自启与桌面快捷方式都优先用它：守护进程是控制台程序（`windows_subsystem = "console"`），
+/// 开机直接跑它会弹出一个黑窗口命令行，用户看到的「开机自启」就不像客户端。
+pub fn desktop_executable() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let candidate = dir.join(DESKTOP_EXE);
+    candidate.is_file().then_some(candidate)
+}
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()

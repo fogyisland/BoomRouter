@@ -91,6 +91,11 @@ async fn run_inner(
     }
     drop(runtime);
 
+    // 开机自启条目若还指向守护进程自身（同目录有桌面端时），改写成桌面端：
+    // 守护进程是控制台程序，开机直接跑它会弹一个黑窗口命令行。
+    #[cfg(windows)]
+    migrate_autostart_to_desktop(&state);
+
     let inbound_task = tokio::spawn(inbound::serve(state.clone()));
     let api_task = tokio::spawn(api::serve(state.clone()));
     let watch_task = tokio::spawn(state::watch_config(state.clone()));
@@ -317,16 +322,46 @@ async fn start_tun(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> 
     }
 }
 
-/// 托盘切换开机自启时使用的命令行。
+/// 把开机自启条目从「守护进程自身」改写成「桌面端」（GUI 子系统）。
+///
+/// 旧版本登记的是守护进程路径，登录后会弹出一个黑窗口命令行；
+/// 发现同目录有桌面端时自动改写，用户不用手动取消再勾选。
+#[cfg(windows)]
+fn migrate_autostart_to_desktop(state: &AppState) {
+    let Ok(current) = win::autostart_state() else {
+        return;
+    };
+    let Some(command) = current.command else {
+        return;
+    };
+    // 已经指向桌面端就不用动。
+    if command.contains("BOOMRouter-desktop") {
+        return;
+    }
+    // 是我们自己登记的条目才改写（别动用户的其它自启项）。
+    // 只看**文件名**：注册表里的路径分隔符可能与 current_exe() 不一致。
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.file_name().map(|name| name.to_string_lossy().to_string()));
+    match exe_name {
+        Some(name) if command.contains(&name) => {}
+        _ => return,
+    }
+    match win::autostart_command_line(&state.config_path) {
+        Ok(new_command) => match win::enable_autostart(&new_command) {
+            Ok(_) => br_core::info!(
+                "autostart entry now points at the desktop client (no console window)"
+            ),
+            Err(error) => br_core::warn!("failed to migrate autostart entry: {error}"),
+        },
+        Err(error) => br_core::warn!("failed to build autostart command: {error}"),
+    }
+}
+
+/// 托盘切换开机自启时使用的命令行（优先桌面端 GUI，不弹黑窗口）。
 #[cfg(windows)]
 fn autostart_command(state: &AppState) -> Result<String> {
-    let exe = std::env::current_exe()
-        .map_err(|error| Error::Io(error).context("locate daemon executable"))?;
-    Ok(format!(
-        "\"{}\" --config \"{}\"",
-        exe.display(),
-        state.config_path.display()
-    ))
+    crate::win::autostart_command_line(&state.config_path)
 }
 
 fn finish(

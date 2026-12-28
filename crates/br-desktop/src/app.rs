@@ -159,6 +159,10 @@ pub struct DesktopApp {
     log_filter: String,
     log_level: String,
     autostart_enabled: bool,
+    /// 启动时隐藏主窗口（开机自启 `--hidden`：只留托盘图标）。
+    start_hidden: bool,
+    /// 已经渲染的帧数（用来在第二帧藏窗口）。
+    hidden_frames: u32,
 }
 
 impl DesktopApp {
@@ -168,6 +172,7 @@ impl DesktopApp {
         tray_rx: mpsc::Receiver<TrayEvent>,
         prefs_path: PathBuf,
         theme_mode: ThemeMode,
+        start_hidden: bool,
     ) -> Self {
         Self {
             command_tx,
@@ -227,6 +232,8 @@ impl DesktopApp {
             log_filter: String::new(),
             log_level: "ALL".to_string(),
             autostart_enabled: false,
+            start_hidden,
+            hidden_frames: 0,
         }
     }
 
@@ -2259,6 +2266,24 @@ impl DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // 开机自启（--hidden）：只留托盘图标。
+        // eframe 会在**首帧渲染后**强制显示窗口（避免启动白闪），所以要等到第二帧再藏。
+        if self.start_hidden {
+            self.hidden_frames += 1;
+            match self.hidden_frames {
+                1 => ctx.request_repaint(), // 立刻跑第二帧，别让窗口露出来
+                2 => {
+                    // eframe 会在**首帧渲染后**强制 set_visible(true)（避免启动白闪），
+                    // 首帧里藏会被它顶回来；所以延后一点再藏（此时它已经显示过了）。
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        let found = crate::tray::hide_main_window();
+                        eprintln!("[desktop] hide main window: found={found}");
+                    });
+                }
+                _ => {}
+            }
+        }
         crate::tray::register_ctx(ctx);
         self.drain_events(ctx);
         self.handle_tray(ctx);

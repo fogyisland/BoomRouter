@@ -28,6 +28,8 @@ mod theme;
 mod tray;
 
 fn main() -> Result<(), String> {
+    // 开机自启走 --hidden：只留托盘图标，不弹主窗口。
+    let hidden = daemon::start_hidden();
     let config_path = daemon::ensure_config_path()?;
     daemon::ensure_env_file(&config_path);
     let mut config = Config::load(&config_path)
@@ -75,7 +77,14 @@ fn main() -> Result<(), String> {
             // 后台桥接需要 egui 上下文来在推送事件后唤醒界面重绘。
             let (command_tx, event_rx) =
                 backend::spawn(client, config_path, creator.egui_ctx.clone());
-            let app = app::DesktopApp::new(command_tx, event_rx, tray_rx, prefs_path, theme_mode);
+            let app = app::DesktopApp::new(
+                command_tx,
+                event_rx,
+                tray_rx,
+                prefs_path,
+                theme_mode,
+                hidden,
+            );
             Ok(Box::new(app))
         }),
     )

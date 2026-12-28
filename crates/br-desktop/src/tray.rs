@@ -5,12 +5,14 @@
 
 #[cfg(windows)]
 pub use self::windows_impl::{
-    is_ready, register_ctx, set_tooltip, set_web_url, show_balloon, spawn, TrayEvent,
+    hide_main_window, is_ready, register_ctx, set_tooltip, set_web_url, show_balloon, spawn,
+    TrayEvent,
 };
 
 #[cfg(not(windows))]
 pub use self::other_impl::{
-    is_ready, register_ctx, set_tooltip, set_web_url, show_balloon, spawn, TrayEvent,
+    hide_main_window, is_ready, register_ctx, set_tooltip, set_web_url, show_balloon, spawn,
+    TrayEvent,
 };
 
 #[cfg(windows)]
@@ -31,7 +33,7 @@ mod windows_impl {
         EnumWindows, FindWindowW, GetMessageW, GetCursorPos, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, LoadIconW, PostMessageW, PostQuitMessage,
         RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HMENU,
-        MENU_ITEM_FLAGS, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        MENU_ITEM_FLAGS, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
         WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
         CS_DBLCLKS, IDI_APPLICATION,
@@ -117,6 +119,20 @@ mod windows_impl {
             let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(hwnd);
         }
+    }
+
+    /// 把主窗口藏起来（开机自启 `--hidden`：只留托盘图标）。
+    ///
+    /// eframe 会在首帧渲染后强制 `set_visible(true)`（避免启动白闪），
+    /// 所以 `ViewportBuilder::with_visible(false)` 无效，必须自己用 Win32 隐藏。
+    pub fn hide_main_window() -> bool {
+        let Some(hwnd) = find_main_window() else {
+            return false;
+        };
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        true
     }
 
     fn send_tray_event(event: TrayEvent) {
@@ -498,6 +514,11 @@ mod other_impl {
     pub fn register_ctx(_ctx: &egui::Context) {}
 
     pub fn set_web_url(_web_url: &str) {}
+
+    /// 非 Windows 平台没有主窗口，隐藏为空操作。
+    pub fn hide_main_window() -> bool {
+        false
+    }
 
     /// 非 Windows 平台没有托盘，悬浮提示为空操作。
     pub fn set_tooltip(_text: &str) {}

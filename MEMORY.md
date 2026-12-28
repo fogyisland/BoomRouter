@@ -1,8 +1,8 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-28 00:45（节点来源扩展 + 例外即时生效 + 例外独立文件 + 托盘悬浮提示 +
-> **局域网共享**，提交 `0fd20eb` / `19a32fd` / `c08e247` / 局域网共享轮）
+> 最后更新：2026-12-28 13:55（节点来源扩展 + 例外即时生效 + 例外独立文件 + 托盘悬浮提示 +
+> **局域网共享** + **开机自启改桌面端**，提交 `0fd20eb` / `19a32fd` / `c08e247` / 局域网共享轮 / 自启轮）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -28,6 +28,9 @@
   在 `127.0.0.1:<port>` 与 `0.0.0.0:<port>` 之间切换（**热生效**，不用重启进程）；
   同网络其它设备把代理填成「本机 IP:10808」即可（SOCKS5 / HTTP 都支持）。
   Windows 防火墙需放行入站端口（需管理员权限，界面弹 UAC 提权执行 netsh）。
+  透明网关/旁路由仍只有 **Linux 路由器版**（`Up/Linux/be6500`）支持，Windows 版做不到。
+- **开机自启已改为启动桌面端 GUI**（2026-12-28）：登记项指向 `BOOMRouter-desktop.exe --config … --hidden`，
+  登录后只出现托盘图标；守护进程启动时会把「还指向守护进程」的旧条目自动改写（用户不用手动重勾）。
   透明网关/旁路由仍只有 **Linux 路由器版**（`Up/Linux/be6500`）支持，Windows 版做不到。
 - 未决：无。
 
@@ -75,10 +78,19 @@
   `smoke-d.js`（会话/广播触达，用 `BR_CONSOLE_PORT` 环境变量换端口）、`run-all.js`（等端口编排）、
   `contract-check.js`（网关错误契约）、`check-html-js.js`（index.html 内嵌 JS 语法提取检查）。
   server 用 spawn 托管并 kill，避免 PowerShell 管道杀进程坑。
+- **eframe 的 `with_visible(false)` 无效**（2026-12-28 踩坑）：eframe 的 native 集成**总是**先用
+  `.with_visible(false)` 建窗口（防白闪），首帧渲染后 `post_rendering()` 再 `set_visible(true)`。
+  所以「开机只留托盘图标」必须自己用 Win32 `ShowWindow(hwnd, SW_HIDE)` 藏窗口，而且要等
+  **首帧之后**（首帧里藏会被 eframe 顶回来）——实测第二帧 + 延迟 400ms 才稳。
+  验证窗口可见性**不要用** `Process.MainWindowHandle`（隐藏窗口拿不到/拿错），
+  要按标题 `EnumWindows` 枚举 + `IsWindowVisible`。
 - **EnvOverrides::restore 的坑（2026-12-28 修复）**：`restore()` 原来**无条件**把
   `listen/api/api_token` 还原成启动时的原值，导致「运行期改过的监听地址」在下一次保存配置时
   被悄悄改回去（配置文件热重载后又变回去）。现在只还原 `.env` 真正接管了的字段。
   症状：`POST /listen/set` 返回成功、运行期也对，但 1 秒后配置文件监视器重载又给改回去。
+- **桌面端会自己拉起 daemon 子进程**（2026-12-28 踩坑）：测试里只 kill 桌面端不够，
+  它 spawn 的 daemon 会留下来（`package.ps1` 的「Up\ 有正在运行的进程」门禁会因此拒绝打包）。
+  收尾要按**命令行**（含测试配置路径）一并清掉。
 - **清理测试进程务必按 PID 精确杀**（2026-12-27 踩坑）：用
   `Get-Process BOOMRouter-daemon | Where-Object { $_.Path -like "*BoomingRouter*" }` 会把
   仓库里的 `E:\ToolDevelop\BoomingRouter\Up\Windows\BOOMRouter-daemon.exe` 也一起杀掉——

@@ -1655,19 +1655,13 @@ fn autostart_response(wants_text: bool) -> Response {
     }
 }
 
-/// 生成守护进程自身的启动命令行（用于开机自启与快捷方式）。
-fn daemon_command_line(state: &AppState) -> Result<String> {
-    let exe = std::env::current_exe()
-        .map_err(|error| Error::Io(error).context("locate daemon executable"))?;
-    Ok(format!(
-        "\"{}\" --config \"{}\"",
-        exe.display(),
-        state.config_path.display()
-    ))
+/// 快捷方式用的目标（可执行文件 + 参数）。
+fn shortcut_target(state: &AppState) -> Result<(std::path::PathBuf, String)> {
+    crate::win::autostart_target(&state.config_path)
 }
 
 fn autostart_enable_response(state: &AppState, wants_text: bool) -> Response {
-    match daemon_command_line(state) {
+    match crate::win::autostart_command_line(&state.config_path) {
         Ok(command) => match crate::win::enable_autostart(&command) {
             Ok(_) => autostart_response(wants_text),
             Err(error) => win_error_response(error),
@@ -1689,14 +1683,15 @@ fn shortcut_response(state: &AppState, wants_text: bool) -> Response {
         Err(error) => return win_error_response(error),
     };
     let link_path = desktop.join("BOOMRouter.lnk");
-    let exe = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => return win_error_response(Error::Io(error).context("locate daemon executable")),
+    // 快捷方式同样指向桌面端 GUI（双击不再弹黑窗口命令行）。
+    let (exe, arguments) = match shortcut_target(state) {
+        Ok(target) => target,
+        Err(error) => return win_error_response(error),
     };
     match crate::win::create_desktop_shortcut(
         &link_path,
         &exe,
-        &format!("--config \"{}\"", state.config_path.display()),
+        &arguments,
         "BOOMRouter 代理客户端",
     ) {
         Ok(()) => {
