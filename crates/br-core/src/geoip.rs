@@ -162,19 +162,28 @@ pub fn is_china_ip(address: IpAddr) -> bool {
     table.contains(address)
 }
 
+/// 测试用：全局表锁。
+///
+/// 改表的测试（外部文件覆盖）与读表的测试（路由匹配）必须串行，
+/// 否则会偶发互相干扰（读表测试看到被替换掉的表）。
+#[cfg(test)]
+pub(crate) fn table_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    match LOCK.get_or_init(|| std::sync::Mutex::new(())).lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::IpAddr;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::MutexGuard;
 
     /// 全局表锁：改表的测试与读表的测试必须串行，否则会偶发互相干扰。
     fn table_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        match LOCK.get_or_init(|| Mutex::new(())).lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+        super::table_lock()
     }
 
     #[test]

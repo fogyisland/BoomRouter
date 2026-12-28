@@ -106,6 +106,16 @@
           <button type="button" data-action="probe-gemini">Gemini 评估</button>
           <button type="button" data-action="sub-update">更新订阅</button>
         </div>
+        <details class="panel add-node-panel" id="subscription-panel">
+          <summary>订阅管理 <span class="muted">（订阅地址：可添加多个来源，更新订阅会按顺序合并）</span></summary>
+          <div class="add-node-body">
+            <ul id="subscription-list" class="bypass-list"></ul>
+            <div class="bypass-add">
+              <input type="text" id="subscription-url-input" placeholder="订阅地址：https://example.com/sub" autocomplete="off">
+              <button type="button" class="primary" data-action="sub-add">添加订阅</button>
+            </div>
+          </div>
+        </details>
         <details class="panel add-node-panel" id="add-node-panel">
           <summary>添加 / 导入节点 <span class="muted">（支持单条链接、批量链接、base64 与 Clash YAML，不会被订阅刷新覆盖）</span></summary>
           <div class="add-node-body">

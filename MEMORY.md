@@ -1,9 +1,10 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-29 00:30（**Android 分形态界面轮**：手机原生界面 / 平板 Web 面板 +
-> **内核与隧道解耦**（内核不带 TUN 启动，界面不必等 VPN 授权）+ 面板结构化配置 +
-> `GET/POST /config/raw` + `/status` 增加 platform 字段；顺带修复 **Android 交叉编译失败**）
+> 最后更新：2026-12-29 01:05（**Android 分形态界面轮**：手机原生界面 / 平板 Web 面板 +
+> **内核与隧道解耦**（内核不带 TUN 启动，界面不必等 VPN 授权）+ **代理模式**（直连/规则/全局/非国内）
+> + 订阅地址入口补齐 + `GET/POST /config/raw` + `/status` 增加 platform/mode 字段 +
+> **APK 图标沿用桌面端样式**；顺带修复 **Android 交叉编译失败** 与 geoip 单测 flaky）
 
 ## 下一步（候选，待用户定顺序）
 
@@ -139,6 +140,20 @@
   面板里两个控件都在「设置」页，不要混为一谈。
 - **单测**：br-core `proxy_mode_changes_the_effective_routing`（四种模式的有效规则/默认动作 +
   配置往返 + 非法值拒绝）。
+
+### 2026-12-29 · 订阅地址入口补齐（移动端）+ geoip 单测 flaky 修复
+
+- **用户反馈**：「移动端的 URL 引用地址在什么地方？只有添加节点」→ 订阅地址（订阅 URL）入口缺失。
+  - 手机端：**节点页**新增「订阅」卡片（订阅来源列表 + 订阅地址输入框 + 添加 / 删除 / 更新全部订阅），
+    走 `GET /subscriptions`、`POST /subscriptions/add|remove`、`POST /subscription/update`。
+  - 面板（平板/桌面）：**节点页**新增「订阅管理」折叠区（同样支持多来源增删），
+    「更新订阅」超时从 60s 提到 120s。
+  - 设置页保留「主订阅地址」（改的是 `config.subscription`），并注明与节点页订阅列表的关系。
+- **geoip 单测 flaky 修复**：`router::tests::geoip_cn_routes_china_ipv4_direct` 偶发失败——
+  `geoip` 的生效表是**全局 RwLock**，`geoip::tests::external_file_overrides_the_builtin_table`
+  会临时把表换成外部文件，**并行**跑时路由测试会读到被替换的表。
+  修法：把测试用的全局表锁提到 `geoip::table_lock()`（`#[cfg(test)] pub(crate)`），
+  路由测试也拿同一把锁 → 改表与读表测试串行。
 
 ### 2026-12-29 · APK 图标沿用桌面端样式（+ 平板/手机形态判定修正）
 

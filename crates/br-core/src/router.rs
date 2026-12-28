@@ -552,6 +552,8 @@ mod tests {
 
     #[test]
     fn geoip_cn_routes_china_ipv4_direct() {
+        // 与 geoip 的改表测试串行（否则会读到被替换掉的表）。
+        let _guard = crate::geoip::table_lock();
         let router = Router::new(
             vec![Rule::new(Matcher::GeoCn, Action::Direct)],
             Action::Proxy,

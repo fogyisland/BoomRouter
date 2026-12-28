@@ -22,6 +22,7 @@
     stats: null,
     nodesMeta: null,
     nodesKey: '',
+    subscriptionsKey: '',
     sortBySpeed: false,
     connectionsKey: '',
     connections: [],
@@ -540,6 +541,53 @@
     const data = await api('/nodes');
     state.nodesMeta = data;
     renderNodes();
+    // 订阅来源列表（节点页的「订阅管理」）。
+    try {
+      const subs = await api('/subscriptions');
+      renderSubscriptions(subs);
+    } catch (error) {
+      /* 老版本 daemon 没有该端点时静默降级 */
+    }
+  }
+
+  /** 删除一个订阅来源。 */
+  async function removeSubscription(url) {
+    if (!url) return;
+    await api('/subscriptions/remove?url=' + encodeURIComponent(url), { method: 'POST' });
+    state.subscriptionsKey = '';
+    toast('已删除订阅');
+    await loadNodes();
+  }
+
+  /** 渲染订阅来源列表。 */
+  function renderSubscriptions(data) {
+    const list = $('subscription-list');
+    if (!list) return;
+    const items = (data && data.subscriptions) || [];
+    const key = JSON.stringify(items);
+    if (key === state.subscriptionsKey) return;
+    state.subscriptionsKey = key;
+    list.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement('li');
+      empty.textContent = '暂无订阅，可在下面粘贴订阅地址';
+      list.appendChild(empty);
+      return;
+    }
+    for (const item of items) {
+      const row = document.createElement('li');
+      const label = document.createElement('code');
+      label.textContent = item.url + '（' + (item.nodes || 0) + ' 个节点）';
+      row.appendChild(label);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'danger';
+      remove.textContent = '删除';
+      remove.dataset.action = 'sub-remove';
+      remove.dataset.url = item.url;
+      row.appendChild(remove);
+      list.appendChild(row);
+    }
   }
 
   function cell(text, className) {
@@ -1162,10 +1210,21 @@
       await Promise.all([loadNodes(), loadStatus()]);
     },
     async 'sub-update'() {
-      const result = await api('/subscription/update', { method: 'POST', timeout: 60000 });
+      const result = await api('/subscription/update', { method: 'POST', timeout: 120000 });
       toast('订阅已更新：' + result.nodes + ' 个节点' + (result.from_cache ? '（来自缓存）' : ''));
       state.nodesKey = '';
+      state.subscriptionsKey = '';
       await Promise.all([loadNodes(), loadStatus()]);
+    },
+    async 'sub-add'() {
+      const input = $('subscription-url-input');
+      const url = (input ? input.value : '').trim();
+      if (!url) { toast('请输入订阅地址', true); return; }
+      await api('/subscriptions/add?url=' + encodeURIComponent(url), { method: 'POST' });
+      if (input) input.value = '';
+      state.subscriptionsKey = '';
+      toast('已添加订阅');
+      await loadNodes();
     },
     async 'probe-gemini'() {
       setBusy('probe-gemini', true);
@@ -1435,6 +1494,10 @@
       }
       if (button.dataset.action === 'bypass-remove') {
         withButtonLock(button, () => removeBypassEntry(Number(button.dataset.index)));
+        return;
+      }
+      if (button.dataset.action === 'sub-remove') {
+        withButtonLock(button, () => removeSubscription(button.dataset.url || ''));
         return;
       }
       if (button.dataset.action === 'process-remove') {

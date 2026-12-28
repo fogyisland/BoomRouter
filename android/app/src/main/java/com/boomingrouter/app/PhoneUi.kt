@@ -61,6 +61,8 @@ class PhoneUi(
     private val nodeSearch = input("按名称 / 地址筛选")
     private val nodeList = UiKit.column(context)
     private val nodeSummary = UiKit.text(context, "", 12f, UiKit.MUTED)
+    private val subscriptionUrlInput = input("https://example.com/sub")
+    private val subscriptionList = UiKit.column(context)
 
     private val logView = UiKit.text(context, "", 11f, UiKit.MUTED).apply {
         typeface = android.graphics.Typeface.MONOSPACE
@@ -225,6 +227,19 @@ class PhoneUi(
         )
         actions.addView(row)
         column.addView(actions)
+
+        // 订阅：可添加多个来源，逐个更新或删除。
+        val subscription = UiKit.card(context)
+        subscription.addView(UiKit.text(context, "订阅", 13f, UiKit.MUTED))
+        subscription.addView(UiKit.spaced(context, subscriptionList, top = 8))
+        val subscriptionRow = UiKit.row(context)
+        subscriptionRow.addView(subscriptionUrlInput, weight(1))
+        subscriptionRow.addView(UiKit.button(context, "添加") { addSubscription() })
+        subscription.addView(UiKit.spaced(context, subscriptionRow, top = 8))
+        subscription.addView(
+            UiKit.spaced(context, UiKit.button(context, "更新全部订阅") { updateSubscription() }, top = 8),
+        )
+        column.addView(subscription)
         return column
     }
 
@@ -278,7 +293,14 @@ class PhoneUi(
         column.addView(basic)
 
         val subscription = UiKit.card(context)
-        subscription.addView(UiKit.text(context, "订阅", 13f, UiKit.MUTED))
+        subscription.addView(UiKit.text(context, "主订阅地址", 13f, UiKit.MUTED))
+        subscription.addView(
+            UiKit.spaced(
+                context,
+                UiKit.text(context, "节点页的「订阅」可添加多个来源；这里改的是主订阅。", 12f, UiKit.MUTED),
+                top = 4,
+            ),
+        )
         subscription.addView(UiKit.spaced(context, field("订阅地址", subscriptionInput), top = 10))
         subscription.addView(
             UiKit.spaced(
@@ -390,6 +412,7 @@ class PhoneUi(
         val nodes: JSONArray?,
         val logs: JSONArray?,
         val config: JSONObject?,
+        val subscriptions: JSONObject?,
         val error: String?,
     )
 
@@ -400,9 +423,14 @@ class PhoneUi(
             val nodes = if (currentPage == "nodes") DaemonApi.nodes(context) else null
             val logs = if (currentPage == "logs") DaemonApi.logs(context, logSeq, 200) else null
             val config = if (currentPage == "settings") DaemonApi.get(context, "/config") else null
-            Snapshot(status, stats, nodes, logs, config, null)
+            val subscriptions = if (currentPage == "nodes") {
+                DaemonApi.get(context, "/subscriptions")
+            } else {
+                null
+            }
+            Snapshot(status, stats, nodes, logs, config, subscriptions, null)
         } catch (error: Exception) {
-            Snapshot(null, null, null, null, null, error.message ?: "无法连接控制接口")
+            Snapshot(null, null, null, null, null, null, error.message ?: "无法连接控制接口")
         }
     }
 
@@ -443,6 +471,7 @@ class PhoneUi(
             trafficConn.text = stats.optInt("conns_active").toString()
         }
         snapshot.nodes?.let { renderNodes(it) }
+        snapshot.subscriptions?.let { renderSubscriptions(it) }
         snapshot.logs?.let { renderLogs(it) }
         snapshot.config?.let { renderConfig(it) }
     }
@@ -529,8 +558,54 @@ class PhoneUi(
         return card
     }
 
-    // ---------- 日志页 ----------
+    // ---------- 订阅 ----------
 
+    /** 渲染订阅来源列表（URL + 节点数 + 删除）。 */
+    private fun renderSubscriptions(data: JSONObject) {
+        subscriptionList.removeAllViews()
+        val items = data.optJSONArray("subscriptions") ?: JSONArray()
+        if (items.length() == 0) {
+            subscriptionList.addView(UiKit.text(context, "暂无订阅，可在下面粘贴订阅地址", 12f, UiKit.MUTED))
+            return
+        }
+        for (index in 0 until items.length()) {
+            val item = items.optJSONObject(index) ?: continue
+            val url = item.optString("url")
+            val nodes = item.optInt("nodes")
+            val row = UiKit.row(context)
+            row.addView(
+                UiKit.text(context, "$url（$nodes 个节点）", 12f, UiKit.TEXT),
+                weight(1),
+            )
+            row.addView(UiKit.button(context, "删除", danger = true) { removeSubscription(url) })
+            subscriptionList.addView(row)
+        }
+    }
+
+    /** 添加订阅来源。 */
+    private fun addSubscription() {
+        val url = subscriptionUrlInput.text.toString().trim()
+        if (url.isEmpty()) {
+            toast("请输入订阅地址")
+            return
+        }
+        actionWithResult("添加订阅…") {
+            val result = DaemonApi.post(context, "/subscriptions/add?url=" + encode(url))
+            val count = result.optJSONArray("subscriptions")?.length() ?: 0
+            "已添加订阅（当前 $count 个来源）"
+        }
+        subscriptionUrlInput.setText("")
+    }
+
+    /** 删除订阅来源。 */
+    private fun removeSubscription(url: String) {
+        actionWithResult("删除订阅…") {
+            DaemonApi.post(context, "/subscriptions/remove?url=" + encode(url))
+            "已删除订阅"
+        }
+    }
+
+    // ---------- 日志页 ----------
     private fun renderLogs(records: JSONArray) {
         for (index in 0 until records.length()) {
             val record = records.optJSONObject(index) ?: continue
