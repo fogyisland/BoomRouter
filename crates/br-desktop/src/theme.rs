@@ -109,6 +109,10 @@ pub struct Palette {
     pub widget_hover: Color32,
     /// 输入框底色。
     pub input_bg: Color32,
+    /// 卡片底色。
+    pub card_bg: Color32,
+    /// 卡片与分割线细边框。
+    pub border: Color32,
 }
 
 /// 深色调色板。
@@ -131,6 +135,8 @@ pub const DARK: Palette = Palette {
     widget_bg: Color32::from_rgb(0x22, 0x28, 0x31),
     widget_hover: Color32::from_rgb(0x2A, 0x32, 0x3D),
     input_bg: Color32::from_rgb(0x1D, 0x23, 0x2B),
+    card_bg: Color32::from_rgb(0x1D, 0x22, 0x2A),
+    border: Color32::from_rgb(0x2D, 0x35, 0x42),
 };
 
 /// 浅色调色板。
@@ -153,6 +159,8 @@ pub const LIGHT: Palette = Palette {
     widget_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     widget_hover: Color32::from_rgb(0xE9, 0xEE, 0xF3),
     input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    card_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    border: Color32::from_rgb(0xDF, 0xE5, 0xEC),
 };
 
 /// 把全局样式注入 egui：按主题模式设置视觉基调、圆角控件、统一间距与选中色。
@@ -202,7 +210,8 @@ pub fn apply(ctx: &Context, mode: ThemeMode) {
         widget.rounding = Rounding::same(6.0);
     }
     style.spacing.item_spacing = egui::vec2(8.0f32, 6.0f32);
-    style.spacing.button_padding = egui::vec2(12.0f32, 5.0f32);
+    style.spacing.button_padding = egui::vec2(12.0f32, 6.0f32);
+    style.spacing.window_margin = Margin::same(14.0f32);
     ctx.set_style_of(theme, style);
     // OS 窗口标题栏跟随应用主题（Windows 深浅色标题栏）。
     let system_theme = match mode {
@@ -234,6 +243,16 @@ pub fn soft_bg(palette: &Palette, color: Color32) -> Color32 {
     } else {
         palette.chip_bg
     }
+}
+
+/// 统一卡片容器（1px 细边框 + 圆角 + 内边距）。
+pub fn card(ui: &mut Ui, palette: &Palette, add_contents: impl FnOnce(&mut Ui)) {
+    Frame::none()
+        .fill(palette.card_bg)
+        .stroke(egui::Stroke::new(1.0_f32, palette.border))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::same(12.0))
+        .show(ui, add_contents);
 }
 
 /// 圆角信息芯片（非交互）：如「节点 75」「Gemini 10/75」。返回响应以便挂提示。

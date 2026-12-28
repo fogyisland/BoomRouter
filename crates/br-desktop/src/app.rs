@@ -497,57 +497,18 @@ impl DesktopApp {
         ui.separator();
         ui.add_space(6.0);
 
-        // 页面导航：自绘按钮，文字左对齐 + 悬停底色 + 选中指示条。
-        // 不用 egui::Button + add_sized：add_sized 居中布局会把文字挤到中间，
-        // 且显式透明 fill 会吞掉悬停态背景。
-        ui.label(RichText::new("页面").small().color(palette.text_weak));
-        for page in [
-            Page::Nodes,
-            Page::Proxy,
-            Page::Launcher,
-            Page::Pool,
-            Page::Monitor,
-            Page::Settings,
-            Page::Help,
-            Page::About,
-        ] {
-            let is_current = self.page == page;
-            let (rect, response) = ui
-                .allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
-            let background = if is_current {
-                palette.accent_soft
-            } else if response.hovered() {
-                palette.widget_hover
-            } else {
-                Color32::TRANSPARENT
-            };
-            let foreground = if is_current {
-                palette.accent
-            } else {
-                palette.text
-            };
-            ui.painter()
-                .rect_filled(rect, egui::Rounding::same(6.0), background);
-            ui.painter().text(
-                egui::pos2(rect.left() + 12.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                page.label(),
-                egui::TextStyle::Body.resolve(ui.style()),
-                foreground,
-            );
-            if is_current {
-                let bar = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 4.0, rect.center().y - 7.0),
-                    egui::pos2(rect.left() + 7.0, rect.center().y + 7.0),
-                );
-                ui.painter()
-                    .rect_filled(bar, egui::Rounding::same(2.0), palette.accent);
-            }
-            if response.clicked() {
-                self.page = page;
-            }
-        }
-        ui.add_space(12.0);
+        // 分组页面导航：自绘圆角胶囊按钮，文字左对齐 + 悬停底色 + 选中指示条。
+        self.sidebar_nav_group(
+            ui,
+            palette,
+            "核心功能",
+            &[Page::Nodes, Page::Proxy, Page::Launcher, Page::Pool],
+        );
+        ui.add_space(6.0);
+        self.sidebar_nav_group(ui, palette, "监控与配置", &[Page::Monitor, Page::Settings]);
+        ui.add_space(6.0);
+        self.sidebar_nav_group(ui, palette, "支持", &[Page::Help, Page::About]);
+        ui.add_space(10.0);
 
         if self.page == Page::Proxy {
             if let Some(proxy) = &self.sysproxy {
@@ -585,10 +546,13 @@ impl DesktopApp {
             ui.add_space(6.0);
         }
 
-        // 1 分钟实时流量迷你趋势图（每 2 秒采样一次，取最近 30 个点）。
-        self.sidebar_traffic_sparkline(ui, palette);
+        // 1 分钟实时流量迷你趋势图（卡片容器，每 2 秒采样一次）。
+        theme::card(ui, palette, |ui| {
+            self.sidebar_traffic_sparkline(ui, palette);
+        });
+        ui.add_space(6.0);
 
-        // 底部：主题切换 + 运行信息。
+        // 底部：运行信息（主题切换已移至右上角快捷栏）。
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             if let Some(status) = &self.status {
                 ui.weak(RichText::new(format!("运行 {}", fmt_uptime(status.uptime_secs)))
@@ -596,13 +560,53 @@ impl DesktopApp {
                     .color(palette.text_weak));
             }
             ui.weak(RichText::new("关闭窗口 = 最小化到托盘").small().color(palette.text_weak));
-            let toggle = egui::Button::new(RichText::new(self.theme_mode.toggle_label()).color(palette.text))
-                .fill(palette.widget_bg)
-                .rounding(egui::Rounding::same(6.0));
-            if ui.add_sized([ui.available_width(), 26.0], toggle).clicked() {
-                self.toggle_theme(ui.ctx());
-            }
         });
+    }
+
+    /// 侧边栏分组导航项渲染。
+    fn sidebar_nav_group(&mut self, ui: &mut egui::Ui, palette: &Palette, title: &str, pages: &[Page]) {
+        ui.label(RichText::new(title).small().color(palette.text_weak));
+        ui.add_space(2.0);
+        for &page in pages {
+            let is_current = self.page == page;
+            let (rect, response) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+            let background = if is_current {
+                palette.accent_soft
+            } else if response.hovered() {
+                palette.widget_hover
+            } else {
+                Color32::TRANSPARENT
+            };
+            let foreground = if is_current {
+                palette.accent
+            } else {
+                palette.text
+            };
+            ui.painter()
+                .rect_filled(rect, egui::Rounding::same(7.0), background);
+            ui.painter().text(
+                egui::pos2(rect.left() + 12.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                page.label(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                foreground,
+            );
+            if is_current {
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 4.0, rect.center().y - 7.0),
+                    egui::pos2(rect.left() + 7.0, rect.center().y + 7.0),
+                );
+                ui.painter()
+                    .rect_filled(bar, egui::Rounding::same(2.0), palette.accent);
+            }
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if response.clicked() {
+                self.page = page;
+            }
+        }
     }
 
     /// 侧边栏 1 分钟流量迷你趋势图。
@@ -2310,28 +2314,44 @@ impl DesktopApp {
         theme::chip(ui, palette, &format!("G {text}"), fg, bg).on_hover_text(hint);
     }
 
-    /// 顶部快捷菜单栏：快速切换页面，并在右侧固定「? 使用帮助」入口。
+    /// 顶部状态与快捷操作栏：左侧展示品牌、连接状态与当前节点；右侧固定赞赏、帮助与关于入口。
     fn top_menu_bar(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         ui.horizontal(|ui| {
-            for page in [
-                Page::Nodes,
-                Page::Proxy,
-                Page::Launcher,
-                Page::Pool,
-                Page::Monitor,
-                Page::Settings,
-            ] {
-                let active = self.page == page;
-                let text = if active {
-                    RichText::new(page.label()).strong().color(palette.accent)
+            ui.label(RichText::new("BOOMRouter").strong().size(15.0));
+            ui.add_space(4.0);
+            if !self.daemon_online {
+                theme::chip(ui, palette, "○ 未连接", palette.bad, palette.bad_soft);
+            } else if let Some(proxy) = &self.sysproxy {
+                if static_mode(&proxy.mode) != "off" {
+                    let label = format!("● {}", proxy_mode_label(&proxy.mode));
+                    theme::chip(ui, palette, &label, palette.ok, palette.ok_soft);
                 } else {
-                    RichText::new(page.label()).color(palette.text_weak)
-                };
-                if ui.selectable_label(active, text).clicked() {
-                    self.page = page;
+                    theme::chip(ui, palette, "● 直连", palette.text_weak, palette.chip_bg);
                 }
             }
+            if let Some(status) = &self.status {
+                if let Some(node) = status.effective.as_deref().or(status.selected.as_deref()) {
+                    ui.label(RichText::new(node).small().color(palette.accent));
+                }
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let theme_icon = match self.theme_mode {
+                    ThemeMode::Dark => "☀ 浅色",
+                    ThemeMode::Light => "🌙 深色",
+                };
+                let theme_btn = egui::Button::new(RichText::new(theme_icon).small().color(palette.text))
+                    .fill(palette.widget_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.border))
+                    .rounding(egui::Rounding::same(6.0));
+                if ui
+                    .add(theme_btn)
+                    .on_hover_text(self.theme_mode.toggle_label())
+                    .clicked()
+                {
+                    self.toggle_theme(ui.ctx());
+                }
+
                 let about_active = self.page == Page::About;
                 let about_btn = egui::Button::new(
                     RichText::new("关于")
@@ -2345,8 +2365,9 @@ impl DesktopApp {
                 .fill(if about_active {
                     palette.accent
                 } else {
-                    palette.row_a
+                    palette.widget_bg
                 })
+                .stroke(egui::Stroke::new(1.0_f32, palette.border))
                 .rounding(egui::Rounding::same(6.0));
                 if ui
                     .add(about_btn)
@@ -2357,7 +2378,7 @@ impl DesktopApp {
                 }
 
                 let help_active = self.page == Page::Help;
-                let btn = egui::Button::new(
+                let help_btn = egui::Button::new(
                     RichText::new("? 使用帮助")
                         .strong()
                         .color(if help_active {
@@ -2372,8 +2393,22 @@ impl DesktopApp {
                     palette.accent_soft
                 })
                 .rounding(egui::Rounding::same(6.0));
-                if ui.add(btn).on_hover_text("查看连接原理图解、导入教程与协议示例").clicked() {
+                if ui.add(help_btn).on_hover_text("查看连接原理图解、导入教程与协议示例").clicked() {
                     self.page = Page::Help;
+                }
+
+                let wechat_green = Color32::from_rgb(7, 193, 96);
+                let donate_pill = egui::Button::new(
+                    RichText::new("微信赞赏")
+                        .small()
+                        .strong()
+                        .color(wechat_green),
+                )
+                .fill(palette.widget_bg)
+                .stroke(egui::Stroke::new(1.0_f32, wechat_green))
+                .rounding(egui::Rounding::same(6.0));
+                if ui.add(donate_pill).on_hover_text("小额微信赞赏支持作者").clicked() {
+                    self.show_donate_modal = true;
                 }
             });
         });
@@ -2729,70 +2764,62 @@ impl DesktopApp {
         );
         ui.add_space(10.0);
 
-        egui::Frame::none()
-            .fill(palette.row_a)
-            .rounding(egui::Rounding::same(8.0))
-            .inner_margin(egui::Margin::same(14.0))
-            .show(ui, |ui| {
-                egui::Grid::new("about_info_grid")
-                    .num_columns(2)
-                    .spacing([16.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("项目名称").color(palette.text_weak));
-                        ui.label(RichText::new("BOOMRouter").strong());
-                        ui.end_row();
+        theme::card(ui, palette, |ui| {
+            egui::Grid::new("about_info_grid")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("项目名称").color(palette.text_weak));
+                    ui.label(RichText::new("BOOMRouter").strong());
+                    ui.end_row();
 
-                        ui.label(RichText::new("当前版本").color(palette.text_weak));
-                        ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
-                        ui.end_row();
+                    ui.label(RichText::new("当前版本").color(palette.text_weak));
+                    ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
+                    ui.end_row();
 
-                        ui.label(RichText::new("作者").color(palette.text_weak));
-                        ui.label(format!("{PROJECT_AUTHOR} ({PROJECT_EMAIL})"));
-                        ui.end_row();
+                    ui.label(RichText::new("作者").color(palette.text_weak));
+                    ui.label(format!("{PROJECT_AUTHOR} ({PROJECT_EMAIL})"));
+                    ui.end_row();
 
-                        ui.label(RichText::new("项目仓库").color(palette.text_weak));
-                        ui.horizontal(|ui| {
-                            ui.hyperlink_to(PROJECT_REPO, PROJECT_REPO);
-                            if ui.small_button("复制地址").clicked() {
-                                ui.ctx().copy_text(PROJECT_REPO.to_string());
-                                self.notice = Some((
-                                    "已复制项目仓库地址".to_string(),
-                                    Instant::now(),
-                                ));
-                            }
-                        });
-                        ui.end_row();
+                    ui.label(RichText::new("项目仓库").color(palette.text_weak));
+                    ui.horizontal(|ui| {
+                        ui.hyperlink_to(PROJECT_REPO, PROJECT_REPO);
+                        if ui.small_button("复制地址").clicked() {
+                            ui.ctx().copy_text(PROJECT_REPO.to_string());
+                            self.notice = Some((
+                                "已复制项目仓库地址".to_string(),
+                                Instant::now(),
+                            ));
+                        }
                     });
-            });
+                    ui.end_row();
+                });
+        });
 
         ui.add_space(12.0);
-        egui::Frame::none()
-            .fill(palette.row_a)
-            .rounding(egui::Rounding::same(8.0))
-            .inner_margin(egui::Margin::same(14.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new("支持与赞赏").strong().size(15.0));
-                ui.add_space(4.0);
-                ui.label("如果 BOOMRouter 对你有帮助，欢迎到 GitHub 点亮 Star 或通过微信小额赞赏支持作者持续维护。");
-                ui.add_space(6.0);
-                ui.hyperlink_to(
-                    RichText::new(format!("★ 请帮我们去 GitHub Star 下项目 ({PROJECT_REPO})"))
-                        .strong()
-                        .color(palette.accent),
-                    PROJECT_REPO,
-                );
-                ui.add_space(8.0);
-                let donate_btn = egui::Button::new(
-                    RichText::new("微信赞赏（小额收款）")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgb(7, 193, 96))
-                .rounding(egui::Rounding::same(6.0));
-                if ui.add(donate_btn).clicked() {
-                    self.show_donate_modal = true;
-                }
-            });
+        theme::card(ui, palette, |ui| {
+            ui.label(RichText::new("支持与赞赏").strong().size(15.0));
+            ui.add_space(4.0);
+            ui.label("如果 BOOMRouter 对你有帮助，欢迎到 GitHub 点亮 Star 或通过微信小额赞赏支持作者持续维护。");
+            ui.add_space(6.0);
+            ui.hyperlink_to(
+                RichText::new(format!("★ 请帮我们去 GitHub Star 下项目 ({PROJECT_REPO})"))
+                    .strong()
+                    .color(palette.accent),
+                PROJECT_REPO,
+            );
+            ui.add_space(8.0);
+            let donate_btn = egui::Button::new(
+                RichText::new("微信赞赏（小额收款）")
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(Color32::from_rgb(7, 193, 96))
+            .rounding(egui::Rounding::same(6.0));
+            if ui.add(donate_btn).clicked() {
+                self.show_donate_modal = true;
+            }
+        });
     }
 
     /// 加载微信收款码纹理：优先读取程序同目录外置 `wechat-pay.png`，否则使用内嵌图片。
