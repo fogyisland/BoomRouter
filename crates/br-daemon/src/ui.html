@@ -220,6 +220,16 @@
             <div><strong>DNS 服务器</strong><small>留空表示使用系统 DNS；多个用逗号分隔（如 1.1.1.1,8.8.8.8）</small></div>
             <div class="actions"><input id="cfg-dns" placeholder="1.1.1.1,8.8.8.8" autocomplete="off" inputmode="text" /></div>
           </div>
+          <div class="setting">
+            <div><strong>DNS 查询</strong><small>自动 = 除直连模式外都让节点代理解析（国内直连 DNS 会被污染，域名会被解析到错误 IP）</small></div>
+            <div class="actions">
+              <div class="seg" id="cfg-dns-proxy">
+                <button type="button" data-action="cfg-dns-proxy" data-value="auto">自动</button>
+                <button type="button" data-action="cfg-dns-proxy" data-value="on">走代理</button>
+                <button type="button" data-action="cfg-dns-proxy" data-value="off">直连</button>
+              </div>
+            </div>
+          </div>
           <div class="setting" data-not-android>
             <div><strong>透明代理（TUN）</strong><small>接管全部流量（需 root / 管理员权限）；改动后重启进程生效</small></div>
             <div class="actions">

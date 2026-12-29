@@ -274,6 +274,57 @@ impl fmt::Display for ProxyMode {
     }
 }
 
+/// DNS 查询是否经代理节点发出。
+///
+/// - `auto`（默认）：**除直连模式外都走代理**——国内网络里直连 DNS 会被污染
+///   （google.com 会被解析成 Facebook 的 IP），分流判断随之失真；
+/// - `on`：始终走代理；
+/// - `off`：始终直连。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsProxy {
+    Auto,
+    On,
+    Off,
+}
+
+impl DnsProxy {
+    /// 配置文件里的取值。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DnsProxy::Auto => "auto",
+            DnsProxy::On => "on",
+            DnsProxy::Off => "off",
+        }
+    }
+
+    /// 解析配置值。
+    pub fn parse(text: &str) -> Result<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Ok(DnsProxy::Auto),
+            "on" | "true" | "1" | "yes" => Ok(DnsProxy::On),
+            "off" | "false" | "0" | "no" => Ok(DnsProxy::Off),
+            other => Err(Error::config(format!(
+                "unknown dns_proxy {other:?} (expected auto|on|off)"
+            ))),
+        }
+    }
+
+    /// 在给定代理模式下，DNS 是否实际走代理。
+    pub fn enabled_for(self, mode: ProxyMode) -> bool {
+        match self {
+            DnsProxy::On => true,
+            DnsProxy::Off => false,
+            DnsProxy::Auto => !matches!(mode, ProxyMode::Direct),
+        }
+    }
+}
+
+impl fmt::Display for DnsProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// 全局配置。
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -333,7 +384,7 @@ pub struct Config {
     /// DNS 上游服务器列表（TUN 劫持与本地解析使用；为空用内置默认）
     pub dns_servers: Vec<String>,
     /// DNS 查询是否经代理节点发出（UDP over 节点，由节点在境外解析，避开本地污染）。
-    pub dns_proxy: bool,
+    pub dns_proxy: DnsProxy,
     /// 外部中国地址段表路径（每行一条 CIDR，IPv4 / IPv6 可混排）。
     ///
     /// 留空用内置表；指定后覆盖内置表，**更新数据不必重新编译**。
@@ -381,7 +432,7 @@ impl Default for Config {
             tun: false,
             tun_adapter: "BOOMRouter".to_string(),
             dns_servers: Vec::new(),
-            dns_proxy: false,
+            dns_proxy: DnsProxy::Auto,
             geoip_file: None,
             ipv6: false,
             pool_enabled: false,
@@ -699,10 +750,7 @@ impl Config {
                     config.geoip_file = non_empty(value);
                 }
                 "dns_proxy" => {
-                    config.dns_proxy = matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "on" | "true" | "1" | "yes"
-                    );
+                    config.dns_proxy = DnsProxy::parse(value).map_err(wrap)?;
                 }
                 "fakeip" => {
                     config.fakeip = matches!(
@@ -935,8 +983,8 @@ impl Config {
         if self.fakeip {
             out.push_str("fakeip on\n");
         }
-        if self.dns_proxy {
-            out.push_str("dns_proxy on\n");
+        if self.dns_proxy != DnsProxy::Auto {
+            out.push_str(&format!("dns_proxy {}\n", self.dns_proxy.as_str()));
         }
         if let Some(path) = &self.geoip_file {
             out.push_str(&format!("geoip_file {path}\n"));
@@ -2071,7 +2119,7 @@ mod tests {
             tun: true,
             tun_adapter: "MyTunnel".to_string(),
             dns_servers: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
-            dns_proxy: true,
+            dns_proxy: DnsProxy::On,
             geoip_file: Some("C:/geoip/china.txt".to_string()),
             ipv6: true,
             pool_enabled: true,

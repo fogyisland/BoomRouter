@@ -25,6 +25,7 @@ pub const HOT_FIELDS: &[&str] = &[
     "dns",
     "tun_bypass",
     "mode",
+    "dns_proxy",
 ];
 
 /// 需要重启 daemon 才生效的字段名。
@@ -55,6 +56,8 @@ pub struct ConfigView {
     pub ipv6: bool,
     /// 代理模式（direct / rules / global / geo）。
     pub mode: String,
+    /// DNS 是否走代理（auto / on / off）。
+    pub dns_proxy: String,
     pub probe_target: String,
     pub probe_interval: u64,
     pub probe_timeout: u64,
@@ -90,6 +93,7 @@ pub fn config_view(state: &AppState) -> ConfigView {
         tun: config.tun,
         ipv6: config.ipv6,
         mode: config.mode.as_str().to_string(),
+        dns_proxy: config.dns_proxy.as_str().to_string(),
         probe_target: config.probe_target.clone(),
         probe_interval: config.probe_interval,
         probe_timeout: config.probe_timeout,
@@ -178,6 +182,9 @@ fn validate_hot_value(state: &AppState, key: &str, value: &str) -> Result<()> {
         }
         "mode" => {
             br_core::config::ProxyMode::parse(value)?;
+        }
+        "dns_proxy" => {
+            br_core::config::DnsProxy::parse(value)?;
         }
         "tun" => {
             if !matches!(value.to_ascii_lowercase().as_str(), "on" | "off" | "true" | "false" | "1" | "0") {
@@ -286,6 +293,11 @@ fn apply_hot_value(config: &mut Config, key: &str, value: &str) {
         "mode" => {
             if let Ok(mode) = br_core::config::ProxyMode::parse(value) {
                 config.mode = mode;
+            }
+        }
+        "dns_proxy" => {
+            if let Ok(dns_proxy) = br_core::config::DnsProxy::parse(value) {
+                config.dns_proxy = dns_proxy;
             }
         }
         _ => {}

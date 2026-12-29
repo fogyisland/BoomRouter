@@ -2,7 +2,41 @@
 //!
 //! 真实实现是 Wintun（`wintun.dll` 动态加载），测试用内存实现。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use br_core::error::Result;
+
+/// TUN 设备的取消令牌：置位后读线程退出。
+#[derive(Clone, Debug)]
+pub struct TunCancel {
+    flag: Arc<AtomicBool>,
+}
+
+impl TunCancel {
+    /// 新建一个未取消的令牌。
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 请求读线程退出。
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    /// 是否已请求退出。
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for TunCancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// TUN 设备：收发 IP 包。
 pub trait TunDevice: Send {
@@ -18,6 +52,15 @@ pub trait TunDevice: Send {
     /// 设备说明（用于日志）。
     fn description(&self) -> String {
         "tun device".to_string()
+    }
+
+    /// 是否已被请求关闭（读线程据此退出）。
+    ///
+    /// Android 上 TUN 的 fd 是字符设备，shutdown() 无效（返回 ENOTSOCK），
+    /// 只能靠这个标志让读线程主动退出 —— 它退出后才会关掉 dup 出来的描述符，
+    /// 内核才会摘掉 VPN 接口。
+    fn is_cancelled(&self) -> bool {
+        false
     }
 }
 
@@ -114,8 +157,12 @@ pub fn open_tun(adapter_name: &str) -> Result<Box<dyn TunDevice>> {
 ///
 /// 内部会 `dup` 一份描述符，调用方仍保留原 fd 的所有权。
 #[cfg(unix)]
-pub fn from_raw_fd(fd: std::os::unix::io::RawFd, description: &str) -> Result<Box<dyn TunDevice>> {
-    unix::from_raw_fd(fd, description)
+pub fn from_raw_fd(
+    fd: std::os::unix::io::RawFd,
+    description: &str,
+    cancel: TunCancel,
+) -> Result<Box<dyn TunDevice>> {
+    unix::from_raw_fd(fd, description, cancel)
 }
 
 /// Unix 实现：直接读写 TUN 字符设备（`/dev/net/tun` 或 Android VpnService fd）。
@@ -127,7 +174,7 @@ mod unix {
 
     use br_core::error::{Error, Result};
 
-    use super::TunDevice;
+    use super::{TunCancel, TunDevice};
 
     const IFF_TUN: libc::c_short = 0x0001;
     const IFF_NO_PI: libc::c_short = 0x1000;
@@ -146,16 +193,25 @@ mod unix {
     struct FdTunDevice {
         file: File,
         description: String,
+        /// 取消令牌：置位后读线程退出（Android 断开隧道用）。
+        cancel: TunCancel,
     }
 
     impl FdTunDevice {
-        fn new(file: File, description: String) -> Self {
-            Self { file, description }
+        fn new(file: File, description: String, cancel: TunCancel) -> Self {
+            Self {
+                file,
+                description,
+                cancel,
+            }
         }
     }
 
     impl TunDevice for FdTunDevice {
         fn has_pending(&self) -> bool {
+            if self.cancel.is_cancelled() {
+                return false;
+            }
             let mut poll_fd = libc::pollfd {
                 fd: self.file.as_raw_fd(),
                 events: libc::POLLIN,
@@ -166,6 +222,9 @@ mod unix {
         }
 
         fn receive(&mut self) -> Option<Vec<u8>> {
+            if self.cancel.is_cancelled() {
+                return None;
+            }
             let mut buffer = vec![0u8; READ_BUFFER];
             loop {
                 match self.file.read(&mut buffer) {
@@ -192,6 +251,10 @@ mod unix {
 
         fn description(&self) -> String {
             self.description.clone()
+        }
+
+        fn is_cancelled(&self) -> bool {
+            self.cancel.is_cancelled()
         }
     }
 
@@ -224,11 +287,19 @@ mod unix {
         Ok(Box::new(FdTunDevice::new(
             file,
             format!("tun device {adapter_name}"),
+            TunCancel::new(),
         )))
     }
 
     /// 复制一份外部传入的 fd（例如 Android VpnService 的 TUN 描述符）。
-    pub fn from_raw_fd(fd: RawFd, description: &str) -> Result<Box<dyn TunDevice>> {
+    ///
+    /// cancel 用来在宿主断开时让读线程退出：Rust 侧持有的是 dup 出来的描述符，
+    /// 只关宿主那一份不会摘掉 VPN 接口。
+    pub fn from_raw_fd(
+        fd: RawFd,
+        description: &str,
+        cancel: TunCancel,
+    ) -> Result<Box<dyn TunDevice>> {
         let duplicated = unsafe { libc::dup(fd) };
         if duplicated < 0 {
             let error = std::io::Error::last_os_error();
@@ -236,7 +307,11 @@ mod unix {
         }
         // SAFETY: duplicated 是刚由 dup 返回的、当前进程独占的合法描述符。
         let file = unsafe { File::from_raw_fd(duplicated) };
-        Ok(Box::new(FdTunDevice::new(file, description.to_string())))
+        Ok(Box::new(FdTunDevice::new(
+            file,
+            description.to_string(),
+            cancel,
+        )))
     }
 }
 

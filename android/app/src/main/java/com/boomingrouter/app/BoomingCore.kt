@@ -20,11 +20,26 @@ object BoomingCore {
     external fun nativeStart(configPath: String): Int
 
     /**
+     * 确保内核在跑：已经在跑则什么都不做（不会重复启动、不会打断运行中的隧道）。
+     *
+     * 与 [nativeStart] 的区别：[nativeStart] 是「重启」语义（先停旧实例再拉起新的）。
+     */
+    external fun nativeEnsureStarted(configPath: String): Int
+
+    /**
      * 把 TUN 设备挂到运行中的守护进程上；返回 0 表示成功。
      *
      * 关闭 fd 即表示断开隧道（内核其余功能继续运行）。
      */
     external fun nativeAttachTun(tunFd: Int): Int
+
+    /**
+     * 断开 TUN 隧道（摘掉 VPN 接口），内核其余功能继续运行。
+     *
+     * 必须在关闭 `ParcelFileDescriptor` **之前**调用：Rust 侧持有的是 `dup` 出来的
+     * 描述符，只关 Java 侧不会让内核摘掉 VPN 接口（VPN 图标会一直挂着）。
+     */
+    external fun nativeDetachTun()
 
     /**
      * 设置本地时区偏移（秒，东为正）。

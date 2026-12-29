@@ -194,7 +194,8 @@ impl AppState {
     pub fn dns_resolver(&self) -> Arc<br_core::dns::DnsResolver> {
         let runtime = self.runtime();
         let servers = runtime.config.dns_servers.clone();
-        let proxy = runtime.config.dns_proxy;
+        // DNS 是否走代理：auto 时除直连模式外都走（国内直连 DNS 会被污染）。
+        let proxy = runtime.config.dns_proxy.enabled_for(runtime.config.mode);
         // 走代理时用当前选中的节点；节点名变化也要重建解析器。
         let node = if proxy {
             runtime.config.selected.clone()

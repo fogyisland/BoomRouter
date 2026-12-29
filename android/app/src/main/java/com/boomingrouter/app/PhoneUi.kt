@@ -63,6 +63,18 @@ class PhoneUi(
 
     private val nodeSearch = input("按名称 / 地址筛选")
     private val nodeList = UiKit.column(context)
+
+    /** 节点排序方式：false = 按名称（自然序），true = 按延迟。 */
+    private var sortByLatency = false
+    private val nodeSortButton: TextView = UiKit.button(context, "按名称").apply {
+        setOnClickListener {
+            sortByLatency = !sortByLatency
+            text = if (sortByLatency) "按延迟" else "按名称"
+            // 排序方式变了：让节点列表整体重建。
+            nodeSignature = ""
+            refreshOnce()
+        }
+    }
     private val nodeSummary = UiKit.text(context, "", 12f, UiKit.MUTED)
     private val subscriptionUrlInput = input("https://example.com/sub")
     private val subscriptionList = UiKit.column(context)
@@ -83,6 +95,9 @@ class PhoneUi(
     private val modeRules = UiKit.button(context, "规则")
     private val modeGlobal = UiKit.button(context, "全局")
     private val modeGeo = UiKit.button(context, "非国内")
+    private val dnsAuto = UiKit.button(context, "自动")
+    private val dnsOn = UiKit.button(context, "走代理")
+    private val dnsOff = UiKit.button(context, "直连")
     private val bypassInput = input("example.com 或 ip:10.0.0.0/8")
     private val bypassList = UiKit.column(context)
     private val rawText = UiKit.text(context, "", 12f, UiKit.TEXT).apply {
@@ -242,6 +257,7 @@ class PhoneUi(
         val card = UiKit.card(context)
         val filterRow = UiKit.row(context)
         filterRow.addView(nodeSearch, weight(1))
+        filterRow.addView(nodeSortButton)
         filterRow.addView(
             UiKit.button(context, "测速", primary = true) { probeNodes() },
         )
@@ -323,6 +339,32 @@ class PhoneUi(
         strategyAuto.setOnClickListener { setStrategy("auto") }
         basic.addView(UiKit.spaced(context, field("选路策略", strategyRow), top = 10))
         basic.addView(UiKit.spaced(context, field("DNS 服务器", dnsInput), top = 10))
+        val dnsRow = UiKit.row(context)
+        dnsRow.addView(dnsAuto, weight(1))
+        dnsRow.addView(dnsOn, weight(1))
+        dnsRow.addView(dnsOff, weight(1))
+        dnsAuto.setOnClickListener { setDnsProxy("auto") }
+        dnsOn.setOnClickListener { setDnsProxy("on") }
+        dnsOff.setOnClickListener { setDnsProxy("off") }
+        basic.addView(
+            UiKit.spaced(
+                context,
+                field("DNS 查询", dnsRow),
+                top = 10,
+            ),
+        )
+        basic.addView(
+            UiKit.spaced(
+                context,
+                UiKit.text(
+                    context,
+                    "自动 = 除直连模式外都让节点代理解析（国内直连 DNS 会被污染，域名会被解析到错误 IP）。",
+                    12f,
+                    UiKit.MUTED,
+                ),
+                top = 4,
+            ),
+        )
         basic.addView(
             UiKit.spaced(
                 context,
@@ -576,7 +618,7 @@ class PhoneUi(
     private fun renderNodes(nodes: JSONArray) {
         val filter = nodeSearch.text.toString().trim()
         val rows = mutableListOf<String>()
-        val container = UiKit.column(context)
+        val items = mutableListOf<JSONObject>()
         var total = 0
         for (index in 0 until nodes.length()) {
             val node = nodes.optJSONObject(index) ?: continue
@@ -588,6 +630,26 @@ class PhoneUi(
                 append('|').append(node.optBoolean("effective"))
             }
             rows.add(signature)
+            items.add(node)
+        }
+        // 排序：按名称（自然序，数字按数值比：B02 < B10）或按延迟（没测速的排最后）。
+        if (sortByLatency) {
+            items.sortWith { left, right ->
+                val byLatency = latencyKey(left).compareTo(latencyKey(right))
+                if (byLatency != 0) {
+                    byLatency
+                } else {
+                    compareNatural(left.optString("name"), right.optString("name"))
+                }
+            }
+        } else {
+            items.sortWith { left, right ->
+                compareNatural(left.optString("name"), right.optString("name"))
+            }
+        }
+        val container = UiKit.column(context)
+        for (node in items) {
+            val name = node.optString("name")
             if (filter.isNotEmpty() &&
                 !name.contains(filter, ignoreCase = true) &&
                 !node.optString("server").contains(filter, ignoreCase = true)
@@ -597,7 +659,7 @@ class PhoneUi(
             container.addView(nodeRow(node))
         }
         nodeSummary.text = "共 $total 个节点" + if (filter.isEmpty()) "" else " · 命中 ${container.childCount} 个"
-        val signature = rows.joinToString(";")
+        val signature = (if (sortByLatency) "lat" else "name") + "|" + rows.joinToString(";")
         if (signature != nodeSignature) {
             nodeSignature = signature
             nodeList.removeAllViews()
@@ -614,6 +676,50 @@ class PhoneUi(
                 nodeList.addView(container)
             }
         }
+    }
+
+    /** 延迟排序键：没测速（-1）的排最后。 */
+    private fun latencyKey(node: JSONObject): Double {
+        val latency = node.optDouble("latency_ms", -1.0)
+        return if (latency < 0) Double.MAX_VALUE else latency
+    }
+
+    /** 自然序比较：数字段按数值比较，其余按字符比较（B02 排在 B10 前面）。 */
+    private fun compareNatural(left: String, right: String): Int {
+        var indexLeft = 0
+        var indexRight = 0
+        while (indexLeft < left.length && indexRight < right.length) {
+            val charLeft = left[indexLeft]
+            val charRight = right[indexRight]
+            if (charLeft.isDigit() && charRight.isDigit()) {
+                var endLeft = indexLeft
+                while (endLeft < left.length && left[endLeft].isDigit()) {
+                    endLeft++
+                }
+                var endRight = indexRight
+                while (endRight < right.length && right[endRight].isDigit()) {
+                    endRight++
+                }
+                val numberLeft = left.substring(indexLeft, endLeft).trimStart('0').ifEmpty { "0" }
+                val numberRight = right.substring(indexRight, endRight).trimStart('0').ifEmpty { "0" }
+                if (numberLeft.length != numberRight.length) {
+                    return numberLeft.length - numberRight.length
+                }
+                val compared = numberLeft.compareTo(numberRight)
+                if (compared != 0) {
+                    return compared
+                }
+                indexLeft = endLeft
+                indexRight = endRight
+                continue
+            }
+            if (charLeft != charRight) {
+                return charLeft.compareTo(charRight)
+            }
+            indexLeft++
+            indexRight++
+        }
+        return (left.length - indexLeft) - (right.length - indexRight)
     }
 
     private fun nodeRow(node: JSONObject): View {
@@ -767,6 +873,10 @@ class PhoneUi(
         modeRules.setTextColor(if (mode == "rules") UiKit.ACCENT else UiKit.TEXT)
         modeGlobal.setTextColor(if (mode == "global") UiKit.ACCENT else UiKit.TEXT)
         modeGeo.setTextColor(if (mode == "geo") UiKit.ACCENT else UiKit.TEXT)
+        val dnsProxy = config.optString("dns_proxy").ifEmpty { "auto" }
+        dnsAuto.setTextColor(if (dnsProxy == "auto") UiKit.ACCENT else UiKit.TEXT)
+        dnsOn.setTextColor(if (dnsProxy == "on") UiKit.ACCENT else UiKit.TEXT)
+        dnsOff.setTextColor(if (dnsProxy == "off") UiKit.ACCENT else UiKit.TEXT)
         renderBypass(config.optJSONArray("bypass") ?: JSONArray())
         if (rawText.text.isNullOrBlank()) {
             rawPath.text = config.optString("config_path")
@@ -822,8 +932,7 @@ class PhoneUi(
     }
 
     /** 切换代理模式（直连 / 规则分流 / 全局代理 / 非国内）。 */
-    private fun setMode(value: String) {
-        val labels = mapOf(
+    private fun setMode(value: String) {        val labels = mapOf(
             "direct" to "直连",
             "rules" to "规则分流",
             "global" to "全局代理",
@@ -835,8 +944,16 @@ class PhoneUi(
         }
     }
 
-    private fun saveBasic() {
-        val listen = listenInput.text.toString().trim()
+    /** 切换 DNS 查询方式（auto / on / off）。 */
+    private fun setDnsProxy(value: String) {
+        val labels = mapOf("auto" to "自动", "on" to "走代理", "off" to "直连")
+        actionWithResult("切换 DNS 查询方式…") {
+            val result = DaemonApi.post(context, "/config/set?key=dns_proxy&value=$value")
+            "DNS 查询：" + (labels[result.optString("dns_proxy")] ?: value)
+        }
+    }
+
+    private fun saveBasic() {        val listen = listenInput.text.toString().trim()
         val api = apiInput.text.toString().trim()
         val dns = dnsInput.text.toString().trim()
         action("保存中…") {

@@ -89,15 +89,26 @@ pub fn spawn(
     let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
+    // 流量统计：TUN 路径的字节数也要计入（Android 上整机流量都走 TUN，
+    // 不统计的话面板的「实时流量」永远是 0）。
+    let traffic = state.traffic.clone();
+
     let reader = std::thread::Builder::new()
         .name("br-tun-device".to_string())
         .spawn(move || loop {
+            // 宿主断开隧道：读线程退出，dup 出来的描述符随之关闭。
+            if device.is_cancelled() {
+                br_core::debug!("tun device detached");
+                return;
+            }
             // 先把待发包写出去，再看设备里有没有新包。
             while let Ok(packet) = outgoing_rx.try_recv() {
                 if let Err(error) = device.send(&packet) {
                     br_core::warn!("tun device write failed: {error}");
                     return;
                 }
+                // 写回给客户端的算下载。
+                traffic.record_down(packet.len() as u64);
             }
             if !device.has_pending() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -105,6 +116,8 @@ pub fn spawn(
             }
             match device.receive() {
                 Some(packet) => {
+                    // 客户端发出来的算上传。
+                    traffic.record_up(packet.len() as u64);
                     if incoming_tx.send(packet).is_err() {
                         return;
                     }
@@ -281,6 +294,8 @@ impl TunService {
             )
         };
         let outcome = flow.handle(&segment)?;
+        // 连接计数：TUN 路径也要计入（Android 上整机流量都走这里）。
+        self.state.traffic.counters().conn_opened();
         for reply in outcome.replies {
             let _ = self.outgoing.send(reply);
         }
@@ -370,6 +385,7 @@ impl TunService {
         mut reader: tokio::io::ReadHalf<BoxStream>,
     ) {
         let outgoing = self.outgoing.clone();
+        let traffic = self.state.traffic.clone();
         tokio::spawn(async move {
             let mut buffer = vec![0u8; 16 * 1024];
             loop {
@@ -399,6 +415,8 @@ impl TunService {
             for packet in packets {
                 let _ = outgoing.send(packet);
             }
+            // 连接关闭。
+            traffic.counters().conn_closed();
         });
     }
 

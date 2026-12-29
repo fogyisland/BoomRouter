@@ -1,7 +1,10 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-29 01:05（**Android 分形态界面轮**：手机原生界面 / 平板 Web 面板 +
+> 最后更新：2026-12-29 20:40（**安卓端代理不生效根因修复轮**：TUN TCP 序号 off-by-one + 窗口/MSS 分段 +
+> DNS 三态 + TUN 断开取消令牌 + geoip 表扩容与 BOM 坑 + 手机端节点排序）
+>
+> 上一次：2026-12-29 01:05（**Android 分形态界面轮**：手机原生界面 / 平板 Web 面板 +
 > **内核与隧道解耦**（内核不带 TUN 启动，界面不必等 VPN 授权）+ **代理模式**（直连/规则/全局/非国内）
 > + 订阅地址入口补齐 + `GET/POST /config/raw` + `/status` 增加 platform/mode 字段 +
 > **APK 图标沿用桌面端样式**；顺带修复 **Android 交叉编译失败** 与 geoip 单测 flaky）
@@ -123,6 +126,55 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-29 · 安卓端「代理不生效」根因修复轮（TUN TCP 序号 off-by-one 等 6 个 bug）
+
+- **主症状**：手机连上代理后「国外能上、国内 App 不通」，HTTPS 报
+  `TLS connect error: ENCRYPTED_LENGTH_TOO_LONG`；实抓响应首字节是 `54 54 50 2f 31 2e 31`
+  = **"TTP/1.1 200 OK"——首字节 "H" 被吃掉**。
+- **根因（真 bug）**：`crates/br-core/src/tun/tcp.rs` 的 `TcpFlow` 用 `initial_sequence` 发 SYN-ACK，
+  **没给 SYN 占用序号**（RFC：SYN 占 1）→ 客户端期望的首个数据序号是 ISS+1，我们发的是 ISS
+  → Linux 客户端把首字节当重复数据裁掉 → **TLS 流整体错位一字节** → 记录头被解析成荒谬长度
+  → `ENCRYPTED_LENGTH_TOO_LONG`；纯 HTTP 也少一个字节（curl 报 "Received HTTP/0.9"）。
+  - 修复：SYN-ACK 固定用 ISS（新增 `build_syn_ack`），发完把 `next_sequence` 推进到 ISS+1。
+  - 回归测试：`tun::tcp::tests::syn_consumes_one_sequence_number`（锁死首字节）。
+- **顺带修的 5 个 bug**：
+  1. **超窗丢数据**：`push_upstream` 把上游一次读到的最多 16 KB 塞进**一个 TCP 段**发出去
+     （> TUN MTU 1500），且**完全无视客户端通告的窗口** → 超窗部分被客户端丢弃 → 后续字节错位。
+     修复：按 MSS 1400 分段 + 跟踪 `client_window/unacked/acked_upto`，窗口不足时入队等 ACK 再发
+     （新增 `out_queue` / `flush_output` / `fin_pending`；测试 `upstream_data_waits_for_the_client_window`）。
+  2. **TUN 路径流量统计恒为 0**：`tun/mod.rs` 的设备线程只统计 SOCKS/HTTP 入站，
+     Android 上整机流量都走 TUN → 面板「实时流量」永远是 0。修复：读写包都记 `record_up/down`，
+     新建流计 `conn_opened`、上游结束计 `conn_closed`。
+  3. **DNS 被污染**：`www.google.com` 在国内解析成 31.13.92.37（Facebook 的 IP）→ 分流失真。
+     新增 `dns_proxy` **三态**（`auto|on|off`，默认 auto = 除直连模式外都走代理）；
+     `auto` 下代理 DNS 失败会**退回直连解析**（宁可解析到坏 IP 也别解析不出来）。
+     手机/平板界面加「DNS 查询」三档开关；`/config` 返回 `dns_proxy`。
+  4. **断开代理后 VPN 图标不消失**：Rust 侧 `dup` 了 fd，`shutdown()` 对 TUN **字符设备**无效
+     （ENOTSOCK）。改为**取消令牌**（`TunCancel`：置位后读线程退出 → 关闭 dup 的 fd → 系统摘掉接口），
+     新增 `nativeDetachTun()`；Kotlin 侧 `stopVpn()` 先 detach 再关 ParcelFileDescriptor。
+  5. **内核被启动两次**（日志同一毫秒两遍启动记录）：VPN 服务的兜底启动会**停掉旧实例再拉起**。
+     新增 `nativeEnsureStarted()`（幂等：已在跑就什么都不做），「重启内核」按钮仍走 `nativeStart`。
+- **geoip 表扩容 + 两个坑**：`scripts/update-geoip.ps1` 修好后重跑，IPv4 表
+  **4109 → 9912 段**（合并 17mon/Loyalsoldier/gaoyifan），IPv6 2047 段。
+  - 坑①：脚本缺 **UTF-8 BOM** → PS 5.1 按 ANSI(GBK) 解码 → 中文注释把引号配对搞崩 → 报「Try 语句缺少 Catch」。
+  - 坑②：脚本用 `Set-Content -Encoding utf8` 写 geoip 文件会带 **BOM** → 内置表首行不是合法注释/CIDR
+    → **整张表解析失败（0 条）** → geo 模式变成「全部走代理」。修法：解析器 `trim_start_matches('\u{feff}')`
+    + 脚本改用 `[System.IO.File]::WriteAllLines(..., UTF8Encoding($false))`。
+  - 坑③：APNIC 的 delegated 文件是 `application/octet-stream` → `Invoke-WebRequest` 返回 **byte[]**，
+    按字符串切分会把每个字节当一行 → IPv6 提取到 0 段（脚本里加 `ConvertTo-Text` 解码）。
+- **手机端节点排序**：节点页新增「按名称 / 按延迟」切换；按名称用**自然序**（B02 < B10）。
+- **PAC 与规则的关系（用户问）**：PAC 是「规则」在**系统代理层面**的另一种落地，
+  两者共用同一份规则源（`pac_script()` → `mode_rules()` + `effective_default_action()`），
+  `mode=pac` 在配置解析里就是 `rules` 的别名。**但 Android 没有「系统代理」概念**，
+  PAC 只对 Windows 桌面端有意义；手机上对应的是**内核 TUN 的规则分流**。
+- **实机验证（手机 Xiaomi 15 Ultra / 2b246389）**：baidu.com → 200、gstatic → 204、google.com → 204、
+  纯 HTTP 首字节完整（`<!DOCTYPE html>`）；实时流量 up/down/rate 全部非 0。
+- **新增/改动文件**：`crates/br-core/src/tun/tcp.rs`（序号+窗口+分段）、
+  `crates/br-core/src/dns.rs`（代理 DNS 失败退回直连）、`crates/br-core/src/config.rs`（`DnsProxy`）、
+  `crates/br-core/src/geoip.rs`（BOM 容错）、`crates/br-daemon/src/tun/{device,mod}.rs`（取消令牌+流量统计）、
+  `crates/br-daemon/src/{api,settings}.rs`（`dns_proxy`）、`crates/br-android/src/lib.rs`（detach/ensure）、
+  `android/.../{BoomingCore,BoomingVpnService,BoomingApp,MainActivity,PhoneUi}.kt`。
 
 ### 2026-12-29 · 代理模式轮（直连 / 规则分流 / 全局代理 / 非国内）
 

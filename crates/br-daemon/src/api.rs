@@ -1048,7 +1048,7 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         .map(|name| json::string(name))
         .collect();
     let body = format!(
-        "{{\"listen\":{},\"api\":{},\"tun\":{},\"ipv6\":{},\"mode\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\
+        "{{\"listen\":{},\"api\":{},\"tun\":{},\"ipv6\":{},\"mode\":{},\"dns_proxy\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\
 \"strategy\":{},\"subscription\":{},\"selected\":{},\"rules\":[{}],\"process_rules\":[{}],\
 \"bypass\":[{}],\"tun_bypass\":[{}],\"dns_servers\":[{}],\"config_path\":{},\"current_profile\":{},\"profiles\":[{}]}}",
         json::string(&view.listen),
@@ -1056,6 +1056,7 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         view.tun,
         view.ipv6,
         json::string(&view.mode),
+        json::string(&view.dns_proxy),
         json::string(&view.probe_target),
         view.probe_interval,
         view.probe_timeout,

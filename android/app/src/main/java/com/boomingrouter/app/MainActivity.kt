@@ -80,12 +80,36 @@ class MainActivity : Activity() {
             setContentView(buildPanelView())
             loadPanel()
         }
+        // 支持用 intent extra 直接连/断隧道（快捷方式 / 自动化）。
+        when (intent?.getStringExtra("action")) {
+            "connect" -> requestVpnStart()
+            "disconnect" -> stopVpnService()
+        }
     }
 
     override fun onResume() {
         super.onResume()
         if (::phoneUi.isInitialized) {
             phoneUi.setTunnelState(BoomingVpnService.isRunning)
+        }
+    }
+
+    /**
+     * Activity 已存在时，intent 从 onNewIntent 进来（不会重新走 onCreate）。
+     *
+     * 不处理的话，`am start --es action disconnect` 这类快捷方式/自动化指令会被忽略。
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra("page")?.let { page ->
+            if (::phoneUi.isInitialized) {
+                phoneUi.openPage(page)
+            }
+        }
+        when (intent.getStringExtra("action")) {
+            "connect" -> requestVpnStart()
+            "disconnect" -> stopVpnService()
         }
     }
 

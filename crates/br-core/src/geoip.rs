@@ -37,8 +37,10 @@ impl ChinaGeoip {
     /// IPv4 与 IPv6 可以混排在同一份文件里。
     pub fn parse(text: &str) -> Result<Self> {
         let mut table = ChinaGeoip::default();
-        for (index, line) in text.lines().enumerate() {
-            let line = line.trim();
+        for (index, raw_line) in text.lines().enumerate() {
+            // 去掉 UTF-8 BOM：PowerShell 的 `Set-Content -Encoding utf8` 会写 BOM，
+            // 带 BOM 的首行既不是注释也不是合法 CIDR → 整张表解析失败（表变成 0 条）。
+            let line = raw_line.trim().trim_start_matches('\u{feff}').trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }

@@ -105,8 +105,15 @@ class BoomingVpnService : VpnService() {
             .setMtu(1500)
             .addAddress("10.0.0.1", 24)
             .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
-            .addDnsServer("8.8.8.8")
+        // DNS 服务器跟配置文件走（用户可能改成 8.8.4.4 等）；没配就用公共解析器。
+        val dnsServers = readConfiguredDnsServers()
+        if (dnsServers.isEmpty()) {
+            builder.addDnsServer("1.1.1.1").addDnsServer("8.8.8.8")
+        } else {
+            for (server in dnsServers) {
+                builder.addDnsServer(server)
+            }
+        }
         // IPv6 双栈：配置里 `ipv6 on` 时给接口加 ULA 地址并接管 ::/0 路由；
         // 地址必须与内核 network.rs 的 IPV6_ADDRESS 保持一致。
         val ipv6Enabled = try {
@@ -144,16 +151,15 @@ class BoomingVpnService : VpnService() {
             return false
         }
 
-        // 内核通常已随应用进程启动；这里兜底启动一次（进程被回收后重建的情况）。
-        if (!BoomingCore.nativeIsRunning()) {
-            val configPath = ConfigStore.configFile(this).absolutePath
-            val startCode = BoomingCore.nativeStart(configPath)
-            if (startCode != 0) {
-                lastError = BoomingCore.nativeLastError().ifEmpty { "内核启动失败（code=$startCode）" }
-                Log.e(TAG, lastError)
-                descriptor.close()
-                return false
-            }
+        // 内核通常已随应用进程启动；这里用「幂等启动」兜底（进程被回收后重建的情况）——
+        // 已经在跑就什么都不做，避免重复启动打断运行中的隧道。
+        val configPath = ConfigStore.configFile(this).absolutePath
+        val startCode = BoomingCore.nativeEnsureStarted(configPath)
+        if (startCode != 0) {
+            lastError = BoomingCore.nativeLastError().ifEmpty { "内核启动失败（code=$startCode）" }
+            Log.e(TAG, lastError)
+            descriptor.close()
+            return false
         }
 
         // 把 TUN 描述符挂到运行中的内核上（内核其余功能不受影响）。
@@ -173,6 +179,20 @@ class BoomingVpnService : VpnService() {
         wifiHandler.postDelayed(wifiWatcher, WIFI_POLL_MS)
         Log.i(TAG, "BOOMRouter tunnel attached")
         return true
+    }
+
+    /** 读取配置文件里的 DNS 上游（`dns <ip>` 行，可多条）。 */
+    private fun readConfiguredDnsServers(): List<String> {
+        return try {
+            ConfigStore.configFile(this).readLines()
+                .map { it.trim() }
+                .filter { it.startsWith("dns ") }
+                .map { it.removePrefix("dns ").trim() }
+                .filter { it.isNotEmpty() && it.all { character -> character.isDigit() || character == '.' || character == ':' } }
+        } catch (error: Exception) {
+            Log.w(TAG, "failed to read the configured dns servers", error)
+            emptyList()
+        }
     }
 
     /**
@@ -211,11 +231,18 @@ class BoomingVpnService : VpnService() {
         }
     }
 
-    /** 断开隧道：关闭 TUN 描述符，内核随之停止 TUN 服务（内核本身继续运行）。 */
+    /** 断开隧道：关闭 TUN 描述符，内核随之停止 TUN 服务（内核其余功能继续运行）。 */
     private fun stopVpn() {
         wifiHandler.removeCallbacks(wifiWatcher)
         if (!isRunning && tunInterface == null) {
             return
+        }
+        // 先让内核摘掉 TUN：Rust 侧持有的是 dup 出来的描述符，
+        // 只关 Java 侧的话 VPN 接口不会消失（状态栏图标一直挂着）。
+        try {
+            BoomingCore.nativeDetachTun()
+        } catch (error: Throwable) {
+            Log.w(TAG, "failed to detach the tun device", error)
         }
         try {
             tunInterface?.close()

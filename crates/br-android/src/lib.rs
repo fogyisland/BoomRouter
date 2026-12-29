@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use br_daemon::tun::device::TunDevice;
+use br_daemon::tun::device::{TunCancel, TunDevice};
 
 /// JNI 原生接口表：`JNIEnv*` 指向「函数表指针」。
 ///
@@ -59,6 +59,8 @@ fn stop_locked(state: &mut MobileState) {
     let Some(running) = state.running.take() else {
         return;
     };
+    // 先摘掉 TUN：否则 dup 出来的描述符还开着，VPN 接口不会消失。
+    detach_tun();
     let Running {
         runtime,
         handle: _,
@@ -82,16 +84,17 @@ fn stop_locked(state: &mut MobileState) {
 
 /// 打开宿主传入的 TUN 文件描述符。
 #[cfg(unix)]
-fn open_device(fd: i32) -> Result<Box<dyn TunDevice>, String> {
+fn open_device(fd: i32, cancel: TunCancel) -> Result<Box<dyn TunDevice>, String> {
     if fd < 0 {
         return Err(format!("invalid tun file descriptor: {fd}"));
     }
-    br_daemon::tun::device::from_raw_fd(fd, "android vpn").map_err(|error| error.to_string())
+    br_daemon::tun::device::from_raw_fd(fd, "android vpn", cancel)
+        .map_err(|error| error.to_string())
 }
 
 /// 非 Unix 目标没有 TUN 文件描述符。
 #[cfg(not(unix))]
-fn open_device(_fd: i32) -> Result<Box<dyn TunDevice>, String> {
+fn open_device(_fd: i32, _cancel: TunCancel) -> Result<Box<dyn TunDevice>, String> {
     Err("the Android JNI bridge is only supported on Unix targets".to_string())
 }
 
@@ -146,12 +149,60 @@ fn start(config_path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 幂等启动：内核已经在跑就直接返回，不重复启动。
+///
+/// 重复启动会把旧实例停掉再拉起一个，日志里就会出现两遍启动记录，
+/// 运行中的隧道也会被打断。界面上的「重启内核」仍走 nativeStart（那是刻意的重启）。
+fn ensure_started(config_path: String) -> Result<(), String> {
+    {
+        let state = lock_state();
+        if let Some(running) = state.running.as_ref() {
+            if running.active.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+        }
+    }
+    start(config_path)
+}
+
+/// 当前挂载的 TUN 取消令牌（断开时用）。
+///
+/// Rust 侧会 `dup` 一份 fd（`from_raw_fd`），所以**只关 Java 侧的 ParcelFileDescriptor
+/// 不会摘掉 VPN 接口**——必须让读线程退出，它持有的 dup 描述符才会关闭。
+/// TUN 的 fd 是字符设备，`shutdown()` 无效（ENOTSOCK），只能用取消标志。
+static TUN_CANCEL: Mutex<Option<TunCancel>> = Mutex::new(None);
+
+/// 断开 TUN：让设备读线程退出，它随即关闭 dup 出来的描述符，内核摘掉 VPN 接口。
+///
+/// 守护进程的控制接口、配置与日志等其余功能不受影响。
+fn detach_tun() {
+    let token = {
+        let mut guard = match TUN_CANCEL.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.take()
+    };
+    if let Some(token) = token {
+        token.cancel();
+    }
+}
+
 /// 给运行中的守护进程挂载 TUN 设备（Android：VpnService 建立接口后调用）。
 ///
-/// 挂载后设备线程持续收发 IP 包；宿主关闭 fd 后 TUN 服务自动退出，
-/// 守护进程的控制接口与配置功能继续可用。
+/// 挂载后设备线程持续收发 IP 包；宿主断开时调用 [`detach_tun`]（或关闭 fd）后 TUN 服务自动退出。
 fn attach_tun(tun_fd: i32) -> Result<(), String> {
-    let device = open_device(tun_fd)?;
+    // 先断开旧的（重复挂载时避免两个读线程抢同一个接口）。
+    detach_tun();
+    let cancel = TunCancel::new();
+    let device = open_device(tun_fd, cancel.clone())?;
+    {
+        let mut guard = match TUN_CANCEL.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(cancel);
+    }
     let handle = {
         let state = lock_state();
         match state.running.as_ref() {
@@ -250,6 +301,29 @@ pub unsafe extern "system" fn Java_com_boomingrouter_app_BoomingCore_nativeStart
     }
 }
 
+/// `nativeEnsureStarted(configPath)`：确保内核在跑；已经在跑则什么都不做。
+///
+/// # Safety
+///
+/// `env` 必须是当前 JVM 线程有效的 `JNIEnv*`；`config_path` 必须是有效的
+/// `java.lang.String` 局部引用。
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_boomingrouter_app_BoomingCore_nativeEnsureStarted(
+    env: JniEnv,
+    _class: *mut c_void,
+    config_path: *mut c_void,
+) -> i32 {
+    let Some(path) = (unsafe { jni_get_string(env, config_path) }) else {
+        let mut state = lock_state();
+        state.last_error = "config path is not a valid Java string".to_string();
+        return -2;
+    };
+    match ensure_started(path) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
 /// `nativeAttachTun(tunFd)`：把 TUN 设备挂到运行中的守护进程上，返回 0 表示成功。
 ///
 /// # Safety
@@ -271,6 +345,22 @@ pub unsafe extern "system" fn Java_com_boomingrouter_app_BoomingCore_nativeAttac
             -1
         }
     }
+}
+
+/// `nativeDetachTun()`：断开 TUN 隧道（摘掉 VPN 接口），内核其余功能继续运行。
+///
+/// 必须由宿主在关闭 `ParcelFileDescriptor` **之前**调用：Rust 侧持有的是 `dup` 出来的
+/// 描述符，只关 Java 侧不会让内核摘掉 VPN 接口（VPN 图标会一直挂着）。
+///
+/// # Safety
+///
+/// `env` 必须是当前 JVM 线程有效的 `JNIEnv*`（本函数不会解引用它）。
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_boomingrouter_app_BoomingCore_nativeDetachTun(
+    _env: JniEnv,
+    _class: *mut c_void,
+) {
+    detach_tun();
 }
 
 /// `nativeSetLocalOffset(offsetSeconds)`：设置本地时区偏移（秒，东为正）。
@@ -366,7 +456,7 @@ mod tests {
         assert!(state.running.is_none());
         drop(state);
         // 非 Unix 目标一律返回错误；Unix 目标上负 fd 也是错误。
-        assert!(open_device(-1).is_err());
+        assert!(open_device(-1, TunCancel::new()).is_err());
     }
     #[test]
     fn jni_helpers_tolerate_null_pointers() {

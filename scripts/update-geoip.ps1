@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     更新内置的中国地址段表（IPv4 + IPv6）。
 
@@ -44,13 +44,35 @@ function Get-RemoteText {
     param([string]$Uri)
     Write-Host "  下载 $Uri"
     $response = Invoke-WebRequest -Uri $Uri -TimeoutSec 120 -UseBasicParsing
-    return $response.Content
+    return (ConvertTo-Text $response.Content)
+}
+
+# PowerShell 在 Content-Type 不是文本时会把正文返回成 byte[]，
+# 直接按字符串切分会把每个字节当成一行 —— 这里统一解码成 UTF-8 文本。
+# 写文本文件（不带 BOM）：PowerShell 5.1 的 Set-Content -Encoding utf8 会写 BOM，
+# 而内核的 geoip 解析器按行读 CIDR —— 带 BOM 的首行会让整张表解析失败。
+function Write-TextFile {
+    param(
+        [string]$Path,
+        [string[]]$Lines
+    )
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($Path, $Lines, $encoding)
+}
+
+function ConvertTo-Text {
+    param($Content)
+    if ($Content -is [byte[]]) {
+        return [System.Text.Encoding]::UTF8.GetString($Content)
+    }
+    return [string]$Content
 }
 
 function Get-ApnicChinaIpv6 {
     $uri = 'https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest'
     Write-Host "  下载 $uri"
-    $text = (Invoke-WebRequest -Uri $uri -TimeoutSec 180 -UseBasicParsing).Content
+    $response = Invoke-WebRequest -Uri $uri -TimeoutSec 180 -UseBasicParsing
+    $text = ConvertTo-Text $response.Content
     $ranges = foreach ($line in ($text -split "`r?`n")) {
         if ($line -match '^apnic\|CN\|ipv6\|') {
             $parts = $line -split '\|'
@@ -87,7 +109,7 @@ if (-not $SkipIpv4) {
         '# 由 scripts/update-geoip.ps1 生成。',
         ''
     )
-    Set-Content -Path $ipv4Out -Value ($header + $ipv4Sorted) -Encoding utf8
+    Write-TextFile -Path $ipv4Out -Lines ($header + $ipv4Sorted)
     Write-Host "  → $ipv4Out：$($ipv4Sorted.Count) 段"
 }
 
@@ -103,7 +125,7 @@ try {
         '# 数据来源：APNIC delegated 统计表，由 scripts/update-geoip.ps1 自动提取生成。',
         ''
     )
-    Set-Content -Path $ipv6Out -Value ($header + $ipv6) -Encoding utf8
+    Write-TextFile -Path $ipv6Out -Lines ($header + $ipv6)
     Write-Host "  → $ipv6Out：$($ipv6.Count) 段"
 } catch {
     Write-Warning "IPv6 更新失败，内置表未改动：$($_.Exception.Message)"
@@ -125,7 +147,7 @@ if ($RuntimeDir) {
         }
     }
     $out = Join-Path $target 'china.txt'
-    Set-Content -Path $out -Value ($merged | Sort-Object -Unique) -Encoding utf8
+    Write-TextFile -Path $out -Lines @($merged | Sort-Object -Unique)
     Write-Host "运行时数据：$out（$($merged.Count) 段）"
     Write-Host '在 BOOMRouter.conf 里加一行即可生效（重启守护进程）：'
     Write-Host "  geoip_file $out"

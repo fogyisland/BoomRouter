@@ -332,6 +332,9 @@
     for (const button of document.querySelectorAll('#cfg-mode button')) {
       button.classList.toggle('active', button.dataset.value === (config.mode || 'rules'));
     }
+    for (const button of document.querySelectorAll('#cfg-dns-proxy button')) {
+      button.classList.toggle('active', button.dataset.value === (config.dns_proxy || 'auto'));
+    }
   }
 
   /** 保存基础配置：监听地址热生效，其余字段写盘（必要时提示重启）。 */
@@ -1422,6 +1425,18 @@
       toast('代理模式：' + (labels[mode] || mode));
       await Promise.all([loadStatus(), loadSettings()]);
     },
+    async 'cfg-dns-proxy'() {
+      const button = document.querySelector('#cfg-dns-proxy button.active');
+      if (!button) return;
+      const labels = { auto: '自动', on: '走代理', off: '直连' };
+      const result = await api(
+        '/config/set?key=dns_proxy&value=' + encodeURIComponent(button.dataset.value),
+        { method: 'POST' },
+      );
+      const mode = (result && result.dns_proxy) || button.dataset.value;
+      toast('DNS 查询：' + (labels[mode] || mode));
+      await loadSettings();
+    },
     async 'raw-toggle'() {
       const editor = $('raw-editor');
       if (!editor) return;
@@ -1524,7 +1539,7 @@
         return;
       }
       if (button.dataset.action === 'cfg-strategy' || button.dataset.action === 'cfg-tun'
-        || button.dataset.action === 'cfg-mode') {
+        || button.dataset.action === 'cfg-mode' || button.dataset.action === 'cfg-dns-proxy') {
         // 分段控件：先切换高亮，再执行动作（动作读取高亮项作为目标值）。
         const group = button.parentElement;
         if (group) {

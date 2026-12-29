@@ -317,6 +317,27 @@ impl DnsResolver {
             (Err(error), Err(_)) => Some(error),
         };
         if let Some(error) = upstream_error {
+            // 代理 DNS 失败时退回直连解析：答案可能被污染，但总比完全解析不出来强
+            // （应用至少能拿到一个地址，坏在“解析到错 IP”而不是“连不上”）。
+            if matches!(self.transport, DnsTransport::Proxy(_)) {
+                // 直接用直连传输重查一次（不走 resolve，避免递归）。
+                let direct = DnsResolver::new(self.servers.clone());
+                let (dv4, dv6) = tokio::join!(
+                    direct.query_upstream(&domain, QTYPE_A),
+                    direct.query_upstream(&domain, QTYPE_AAAA),
+                );
+                let mut fallback: Vec<IpAddr> = Vec::new();
+                if let Ok(mut addresses) = dv4 {
+                    fallback.append(&mut addresses);
+                }
+                if let Ok(mut addresses) = dv6 {
+                    fallback.append(&mut addresses);
+                }
+                if !fallback.is_empty() {
+                    self.store_cache(&domain, &fallback).await;
+                    return Ok(fallback);
+                }
+            }
             return Err(error.context(&format!("dns resolve {domain}")));
         }
         if records.is_empty() {
