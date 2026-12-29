@@ -38,8 +38,8 @@ object DaemonApi {
         timeoutMs: Int = READ_TIMEOUT_MS,
     ): JSONObject = request(context, "POST", path, body, timeoutMs)
 
-    /** 发起 GET 请求并解析 JSON 数组。 */
-    fun getArray(context: Context, path: String, timeoutMs: Int = READ_TIMEOUT_MS): JSONArray {
+    /** 发起 GET 请求并解析 JSON 数组（只有接口直接返回数组时才用；多数端点返回对象）。 */
+    private fun getArray(context: Context, path: String, timeoutMs: Int = READ_TIMEOUT_MS): JSONArray {
         val text = raw(context, "GET", path, null, timeoutMs)
         return if (text.isBlank()) JSONArray() else JSONArray(text)
     }
@@ -92,18 +92,16 @@ object DaemonApi {
         }
     }
 
-    /** 读取节点列表（返回空列表表示后端不可用或没有节点）。 */
+    /** 读取节点列表（`/nodes` 返回的是对象，节点数组在 `nodes` 字段里）。 */
     fun nodes(context: Context): JSONArray = try {
-        getArray(context, "/nodes")
+        get(context, "/nodes").optJSONArray("nodes") ?: JSONArray()
     } catch (error: Exception) {
         JSONArray()
     }
 
-    /** 读取最近日志（`limit` 条）。 */
+    /** 读取最近日志（`/logs` 返回的是对象，记录数组在 `records` 字段里）。 */
     fun logs(context: Context, since: Long, limit: Int): JSONArray = try {
-        // /logs 返回的是 {"records":[...]} 对象，不是数组。
-        val records = get(context, "/logs?since=$since&limit=$limit").optJSONArray("records")
-        records ?: JSONArray()
+        get(context, "/logs?since=$since&limit=$limit").optJSONArray("records") ?: JSONArray()
     } catch (error: Exception) {
         JSONArray()
     }
