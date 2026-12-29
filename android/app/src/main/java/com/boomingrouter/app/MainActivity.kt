@@ -115,43 +115,44 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 手机 / 平板判定：按**显示区尺寸**算最小宽度（600dp 为平板分界）。
+     * 手机 / 平板判定：按**屏幕物理尺寸**算最小宽度（600dp 为平板分界）。
      *
-     * 两个坑：
-     * 1. 不能用 `configuration.smallestScreenWidthDp`——MIUI 的小窗 / 分屏会把它改成
-     *    **窗口**尺寸（实测自由窗口下是 420dp），平板会被误判成手机；
-     * 2. 不能用 `display.getRealMetrics()`——它给的是**物理像素 + 物理密度**
-     *    （实测某机型是 1440×3200 @3.75 → 614dp），会把手机误判成平板。
-     *    这里用 `getMetrics()`：显示区尺寸 + 应用使用的密度，与 dp 体系一致。
+     * 踩过的坑（都因为「小窗 / 分屏会改尺寸」）：
+     * 1. `configuration.smallestScreenWidthDp`：MIUI 小窗下是**窗口**尺寸（420dp）→ 平板被误判成手机；
+     * 2. `display.getMetrics()`：小窗下同样会被改成窗口尺寸 → 平板被误判成手机；
+     * 3. `display.getRealMetrics()`：给的是物理像素 + 物理密度（某机型 1440×3200 @3.75 → 614dp）→ 手机被误判成平板；
+     * 4. dp 换算必须用 `densityDpi`（450）而不是 `density`（缩放系数 2.8125），否则差 160 倍。
+     *
+     * 现在用 `Display.Mode.physicalWidth/Height`（面板原生分辨率，小窗不会改）+ 应用密度换算。
      */
     private fun isPhoneLayout(): Boolean {
-        val metrics = DisplayMetrics()
+        val density = resources.displayMetrics.density
+        if (density <= 0f) {
+            return resources.configuration.smallestScreenWidthDp < 600
+        }
         val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             display
         } else {
             getSystemService(WindowManager::class.java)?.defaultDisplay
         }
-        if (display != null) {
-            @Suppress("DEPRECATION")
-            display.getMetrics(metrics)
-            // dp = px * 160 / dpi。注意用 `densityDpi`（真实 dpi，如 450），
-            // 不能用 `density`（缩放系数，如 2.8125），否则结果会大 160 倍。
-            val dpi = if (metrics.densityDpi > 0) metrics.densityDpi else (metrics.density * 160).toInt()
-            val widthDp = metrics.widthPixels * 160 / dpi
-            val heightDp = metrics.heightPixels * 160 / dpi
-            val smallest = minOf(widthDp, heightDp)
-            Log.i(
-                TAG,
-                "layout check: ${metrics.widthPixels}x${metrics.heightPixels} dpi=$dpi " +
-                    "smallest=${smallest}dp -> ${if (smallest < 600) "phone" else "tablet"}",
-            )
-            if (smallest > 0) {
-                return smallest < 600
-            }
+        val mode = display?.mode
+        val physicalWidth = mode?.physicalWidth ?: 0
+        val physicalHeight = mode?.physicalHeight ?: 0
+        val metrics = DisplayMetrics()
+        display?.getMetrics(metrics)
+        val smallestDp = if (physicalWidth > 0 && physicalHeight > 0) {
+            minOf(physicalWidth, physicalHeight) / density
+        } else {
+            // 兜底：显示区逻辑尺寸（极端情况下仍会被小窗改写）。
+            minOf(metrics.widthPixels, metrics.heightPixels) / density
         }
-        val fallback = resources.configuration.smallestScreenWidthDp
-        Log.i(TAG, "layout check fallback: sw=${fallback}dp")
-        return fallback < 600
+        Log.i(
+            TAG,
+            "layout check: metrics=${metrics.widthPixels}x${metrics.heightPixels} density=$density " +
+                "physical=${physicalWidth}x$physicalHeight -> smallestDp=$smallestDp " +
+                (if (smallestDp < 600f) "phone" else "tablet"),
+        )
+        return smallestDp < 600f
     }
 
     // ---------- 面板（平板及以上） ----------
