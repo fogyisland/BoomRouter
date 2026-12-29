@@ -168,13 +168,16 @@
 ### 2026-12-29 · 手机端首页优化 + 形态判定修复（dp/density 换算坑）
 
 
-- **形态判定连踩两个坑**（都在 `MainActivity.isPhoneLayout()`）：
+- **形态判定连踩四个坑**（都在 `MainActivity.isPhoneLayout()`）：
   1. `configuration.smallestScreenWidthDp`：MIUI 小窗/分屏会改成**窗口**尺寸（自由窗口 420dp）→ 平板被误判成手机；
   2. `display.getRealMetrics()`：给的是**物理像素 + 物理密度**（某机型 1440×3200 @3.75）→ 手机被误判成平板；
   3. **真正的元凶**：dp 换算用错了字段——`dp = px * 160 / dpi`，**dpi 要用 `densityDpi`（450），
-     不能用 `density`（缩放系数 2.8125）**，否则结果大 160 倍（384dp 算成 61440dp）。
-  最终实现：`display.getMetrics()`（显示区尺寸 + 应用密度）+ `densityDpi` 换算。
-  判定日志留在 logcat（`BoomingRouter: layout check: ...`），便于现场核对。
+     不能用 `density`（缩放系数 2.8125）**，否则结果大 160 倍（384dp 算成 61440dp）；
+  4. **MIUI 小窗连 `display.getMetrics()` 也不可信**（小窗里返回窗口尺寸 1050×1867）→
+     平板在自由窗口里跑出了手机界面。**最终方案：`Display.Mode.physicalWidth/Height`
+     （面板原生分辨率，小窗不会改）+ 应用密度** → 平板 2032×3048@2.5 = 812dp、
+     手机 1440×3200@2.8125 = 512dp。
+  判定日志留在 logcat（`BoomingRouter: layout check: metrics=… physical=… -> smallestDp=… tablet`），便于现场核对。
 - **手机端首页（状态页）重做**：
   - 主卡片：当前节点 + 副标题（模式 · 选路策略 · 监听地址 · 节点/规则数）+ **实心主按钮**
     （未连接=蓝色实心「连接代理」，已连接=红色描边「断开代理」）+ **代理模式快捷切换**（四档分段控件）；
