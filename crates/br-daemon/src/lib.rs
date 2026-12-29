@@ -17,6 +17,7 @@ pub mod settings;
 pub mod state;
 pub mod tasks;
 pub mod tun;
+pub mod tz;
 pub mod udp;
 pub mod wifi;
 pub mod win;
@@ -89,6 +90,9 @@ pub fn init_logging() -> Arc<log::Hub> {
             None => eprintln!("BOOMRouter-daemon: ignoring invalid BR_LOG_LEVEL={level:?}"),
         }
     }
+    // 探测本地时区：日志在桌面端 / 手机端 / 平板端都按本地时间显示。
+    // 宿主已显式给出偏移时（Android 传系统时区）不覆盖。
+    log::set_local_offset_if_unset(crate::tz::detect_local_offset_secs());
     log::init(config)
 }
 

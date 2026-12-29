@@ -273,6 +273,23 @@ pub unsafe extern "system" fn Java_com_boomingrouter_app_BoomingCore_nativeAttac
     }
 }
 
+/// `nativeSetLocalOffset(offsetSeconds)`：设置本地时区偏移（秒，东为正）。
+///
+/// Android 的 C 库时区不一定跟系统设置一致（`TZ` 环境变量通常没设），
+/// 由 Kotlin 用 `TimeZone.getDefault()` 算出权威偏移后传进来。
+///
+/// # Safety
+///
+/// `env` 必须是当前 JVM 线程有效的 `JNIEnv*`（本函数不会解引用它）。
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_boomingrouter_app_BoomingCore_nativeSetLocalOffset(
+    _env: JniEnv,
+    _class: *mut c_void,
+    offset_seconds: i64,
+) {
+    br_core::log::set_local_offset(offset_seconds);
+}
+
 /// `nativeStop()`：停止守护进程，返回是否确实有实例在运行。
 ///
 /// # Safety

@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -294,7 +294,7 @@ pub fn emit(level: Level, target: &'static str, args: fmt::Arguments<'_>) {
     if hub.to_stderr.load(Ordering::Relaxed) {
         eprintln!(
             "{} {:<5} {} {}",
-            format_time(unix_millis()),
+            format_time_local(unix_millis()),
             level.as_str(),
             target,
             message
@@ -313,8 +313,15 @@ fn unix_millis() -> u64 {
 
 /// 把 Unix 毫秒格式化为 `YYYY-MM-DD HH:MM:SS.mmm`（UTC）。
 pub fn format_time(time_ms: u64) -> String {
-    let secs = (time_ms / 1000) as i64;
-    let millis = time_ms % 1000;
+    format_time_signed(time_ms as i64)
+}
+
+/// 把 Unix 毫秒（有符号）格式化为 `YYYY-MM-DD HH:MM:SS.mmm`（UTC）。
+///
+/// 负数（1970 之前）也能正确显示：时区偏移可能把时间戳推到纪元之前。
+fn format_time_signed(time_ms: i64) -> String {
+    let secs = time_ms.div_euclid(1000);
+    let millis = time_ms.rem_euclid(1000);
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -328,6 +335,42 @@ pub fn format_time(time_ms: u64) -> String {
         rem % 60,
         millis
     )
+}
+
+/// 本地时区偏移（秒，相对 UTC，东为正）。
+///
+/// 由宿主（守护进程）启动时探测一次写入；未设置时按 UTC 处理。
+static LOCAL_OFFSET_SECS: AtomicI64 = AtomicI64::new(0);
+
+/// 偏移是否已被显式设置过（宿主给出权威值时不再被自动探测覆盖）。
+static LOCAL_OFFSET_SET: AtomicBool = AtomicBool::new(false);
+
+/// 设置本地时区偏移（秒，东为正）。
+pub fn set_local_offset(secs: i64) {
+    LOCAL_OFFSET_SECS.store(secs, Ordering::Relaxed);
+    LOCAL_OFFSET_SET.store(true, Ordering::Relaxed);
+}
+
+/// 仅在**没有显式设置过**时写入本地时区偏移（秒，东为正）。
+///
+/// 宿主（Android）已经给出权威偏移时，自动探测的结果不应覆盖它。
+pub fn set_local_offset_if_unset(secs: i64) {
+    if !LOCAL_OFFSET_SET.load(Ordering::Relaxed) {
+        LOCAL_OFFSET_SECS.store(secs, Ordering::Relaxed);
+    }
+}
+
+/// 当前生效的本地时区偏移（秒，东为正）。
+pub fn local_offset_secs() -> i64 {
+    LOCAL_OFFSET_SECS.load(Ordering::Relaxed)
+}
+
+/// 把 Unix 毫秒格式化为本地时区的 `YYYY-MM-DD HH:MM:SS.mmm`。
+///
+/// 日志在界面上一律按**本地时区**显示（桌面端 / 手机端 / 平板端一致）。
+pub fn format_time_local(time_ms: u64) -> String {
+    let offset_ms = local_offset_secs() * 1000;
+    format_time_signed(time_ms as i64 + offset_ms)
 }
 
 /// Howard Hinnant 的 days -> 年月日 算法（格里高利历）。
@@ -433,5 +476,17 @@ mod tests {
     fn time_format_is_stable() {
         assert_eq!(format_time(0), "1970-01-01 00:00:00.000");
         assert_eq!(format_time(1_700_000_000_123), "2023-11-14 22:13:20.123");
+    }
+
+    #[test]
+    fn local_time_applies_the_configured_offset() {
+        // 偏移是进程级全局，测试期间独占（用完恢复，避免影响并行用例）。
+        let previous = local_offset_secs();
+        set_local_offset(8 * 3600);
+        assert_eq!(format_time_local(0), "1970-01-01 08:00:00.000");
+        set_local_offset(-5 * 3600);
+        assert_eq!(format_time_local(0), "1969-12-31 19:00:00.000");
+        set_local_offset(previous);
+        assert_eq!(format_time_local(0), format_time(0));
     }
 }

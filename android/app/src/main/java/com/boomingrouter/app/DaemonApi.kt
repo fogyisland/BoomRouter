@@ -101,7 +101,9 @@ object DaemonApi {
 
     /** 读取最近日志（`limit` 条）。 */
     fun logs(context: Context, since: Long, limit: Int): JSONArray = try {
-        getArray(context, "/logs?since=$since&limit=$limit")
+        // /logs 返回的是 {"records":[...]} 对象，不是数组。
+        val records = get(context, "/logs?since=$since&limit=$limit").optJSONArray("records")
+        records ?: JSONArray()
     } catch (error: Exception) {
         JSONArray()
     }

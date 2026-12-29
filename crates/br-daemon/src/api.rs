@@ -2215,7 +2215,7 @@ fn logs_response(request: &Request, wants_text: bool) -> Response {
             out.push_str(&format!(
                 "{} {} {} {} {}\n",
                 record.seq,
-                log::format_time(record.time_ms),
+                log::format_time_local(record.time_ms),
                 record.level.as_str(),
                 record.target,
                 record.message
@@ -2227,10 +2227,11 @@ fn logs_response(request: &Request, wants_text: bool) -> Response {
         .iter()
         .map(|record| {
             format!(
-                "{{\"seq\":{},\"time_ms\":{},\"time\":{},\"level\":{},\"target\":{},\"message\":{}}}",
+                "{{\"seq\":{},\"time_ms\":{},\"time\":{},\"time_local\":{},\"level\":{},\"target\":{},\"message\":{}}}",
                 record.seq,
                 record.time_ms,
                 json::string(&log::format_time(record.time_ms)),
+                json::string(&log::format_time_local(record.time_ms)),
                 json::string(record.level.as_str()),
                 json::string(record.target),
                 json::string(&record.message)
@@ -2271,7 +2272,7 @@ fn history_logs_response(state: &AppState, request: &Request, wants_text: bool) 
                 for row in &rows {
                     out.push_str(&format!(
                         "{} {} {} {}\n",
-                        log::format_time(row.ts.max(0) as u64),
+                        log::format_time_local(row.ts.max(0) as u64),
                         row.level,
                         row.target,
                         row.message
@@ -2283,9 +2284,10 @@ fn history_logs_response(state: &AppState, request: &Request, wants_text: bool) 
                 .iter()
                 .map(|row| {
                     format!(
-                        "{{\"ts\":{},\"time\":{},\"level\":{},\"target\":{},\"message\":{}}}",
+                        "{{\"ts\":{},\"time\":{},\"time_local\":{},\"level\":{},\"target\":{},\"message\":{}}}",
                         row.ts,
                         json::string(&log::format_time(row.ts.max(0) as u64)),
+                        json::string(&log::format_time_local(row.ts.max(0) as u64)),
                         json::string(&row.level),
                         json::string(&row.target),
                         json::string(&row.message)
@@ -2322,7 +2324,7 @@ fn history_traffic_response(state: &AppState, request: &Request, wants_text: boo
                 for row in &rows {
                     out.push_str(&format!(
                         "{} up={} down={}\n",
-                        log::format_time(row.ts.max(0) as u64 * 1000),
+                        log::format_time_local(row.ts.max(0) as u64 * 1000),
                         row.up,
                         row.down
                     ));
@@ -2363,7 +2365,7 @@ fn history_latency_response(state: &AppState, request: &Request, wants_text: boo
                     };
                     out.push_str(&format!(
                         "{} {} via {}: {}\n",
-                        log::format_time(row.ts.max(0) as u64),
+                        log::format_time_local(row.ts.max(0) as u64),
                         row.node,
                         row.target,
                         result

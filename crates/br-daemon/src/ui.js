@@ -731,12 +731,27 @@
   }
 
   // ---------- 日志 ----------
+  /** 日志时间：优先按**浏览器时区**换算纪元毫秒（远端面板看到的也是本地时间）；
+   *  没有纪元毫秒时退回接口给的本地时间串。 */
+  function formatLogTime(record) {
+    if (record.time_ms != null) {
+      const date = new Date(Number(record.time_ms));
+      if (!isNaN(date.getTime())) {
+        const pad = (value, size) => String(value).padStart(size || 2, '0');
+        return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+          + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds())
+          + '.' + pad(date.getMilliseconds(), 3);
+      }
+    }
+    return record.time || '';
+  }
+
   function logLine(record) {
     const line = document.createElement('div');
     line.className = 'log-line';
     const time = document.createElement('span');
     time.className = 't';
-    time.textContent = record.time || '';
+    time.textContent = formatLogTime(record);
     const level = document.createElement('span');
     level.className = 'lv lv-' + record.level;
     level.textContent = record.level;

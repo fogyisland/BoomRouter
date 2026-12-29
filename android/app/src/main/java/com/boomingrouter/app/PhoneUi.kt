@@ -162,15 +162,9 @@ class PhoneUi(
             setPadding(UiKit.dp(context, 16), 0, UiKit.dp(context, 16), UiKit.dp(context, 24))
         }
 
-        // 主卡片：当前节点 + 连接按钮 + 代理模式快捷切换
+        // 代理模式快捷切换（当前节点与连接按钮在顶部卡片里，全页面可见）
         val hero = UiKit.card(context)
-        hero.addView(statusValue)
-        hero.addView(statusHint)
-        hero.addView(UiKit.spaced(context, busyText, top = 6))
-        hero.addView(UiKit.spaced(context, connectButton, top = 12))
-        hero.addView(
-            UiKit.spaced(context, UiKit.text(context, "代理模式", 12f, UiKit.MUTED), top = 14),
-        )
+        hero.addView(UiKit.text(context, "代理模式", 13f, UiKit.MUTED))
         val modeRow = UiKit.row(context)
         for ((key, label) in listOf(
             "direct" to "直连",
@@ -184,7 +178,7 @@ class PhoneUi(
             heroModeButtons[key] = button
             modeRow.addView(button, weight(1))
         }
-        hero.addView(UiKit.spaced(context, modeRow, top = 6))
+        hero.addView(UiKit.spaced(context, modeRow, top = 8))
         column.addView(hero)
 
         // 实时流量
@@ -385,25 +379,35 @@ class PhoneUi(
 
     private fun buildNav() {
         // 底栏：顶部分隔线 + 略亮的底色，选中项用图标底色块标出（文字不用整条高亮）。
+        // 注意分隔线必须放在**竖向**容器里：横向 LinearLayout 里 MATCH_PARENT 宽会把整行占满。
         navBar.setBackgroundColor(UiKit.PANEL)
         navBar.elevation = UiKit.dp(context, 12).toFloat()
-        navBar.setPadding(0, UiKit.dp(context, 6), 0, UiKit.dp(context, 6))
-        val separator = View(context).apply {
-            setBackgroundColor(UiKit.BORDER)
+        navBar.orientation = LinearLayout.VERTICAL
+        navBar.addView(
+            View(context).apply {
+                setBackgroundColor(UiKit.BORDER)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    UiKit.dp(context, 1),
+                )
+            },
+        )
+        val itemsRow = UiKit.row(context).apply {
+            setPadding(0, UiKit.dp(context, 6), 0, UiKit.dp(context, 6))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                UiKit.dp(context, 1),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
-        navBar.addView(separator)
         for ((key, icon, label) in listOf(
             Triple("status", "◈", "状态"),
             Triple("nodes", "≣", "节点"),
             Triple("logs", "≡", "日志"),
             Triple("settings", "⚙", "设置"),
         )) {
-            navBar.addView(navItem(key, icon, label), weight(1))
+            itemsRow.addView(navItem(key, icon, label), weight(1))
         }
+        navBar.addView(itemsRow)
     }
 
     /** 底栏单项：图标 + 文字，选中时图标带底色块。 */
@@ -597,7 +601,18 @@ class PhoneUi(
         if (signature != nodeSignature) {
             nodeSignature = signature
             nodeList.removeAllViews()
-            nodeList.addView(container)
+            if (total == 0) {
+                nodeList.addView(
+                    UiKit.text(
+                        context,
+                        if (filter.isEmpty()) "还没有节点，添加订阅或导入节点链接即可。" else "没有匹配的节点。",
+                        12f,
+                        UiKit.MUTED,
+                    ),
+                )
+            } else {
+                nodeList.addView(container)
+            }
         }
     }
 
@@ -701,7 +716,11 @@ class PhoneUi(
         for (index in 0 until records.length()) {
             val record = records.optJSONObject(index) ?: continue
             logSeq = maxOf(logSeq, record.optLong("seq"))
-            val line = "${record.optString("time")} ${record.optString("level")} " +
+            // 时间用本地时区：优先接口给的本地时间串，没有就用纪元毫秒按设备时区格式化。
+            val stamp = record.optString("time_local").ifEmpty {
+                record.optString("time")
+            }.ifEmpty { formatLocalMillis(record.optLong("time_ms")) }
+            val line = "$stamp ${record.optString("level")} " +
                 "${record.optString("target")} ${record.optString("message")}"
             logBuffer.addLast(line)
         }
@@ -710,6 +729,17 @@ class PhoneUi(
         }
         logCount.text = "${logBuffer.size} 条 · seq $logSeq"
         logView.text = logBuffer.joinToString("\n")
+    }
+
+    /** 按设备时区格式化纪元毫秒（`yyyy-MM-dd HH:mm:ss.SSS`）。 */
+    private fun formatLocalMillis(timeMs: Long): String {
+        if (timeMs <= 0) return ""
+        return try {
+            val format = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+            format.format(java.util.Date(timeMs))
+        } catch (error: Exception) {
+            ""
+        }
     }
 
     // ---------- 设置页 ----------
@@ -1032,4 +1062,11 @@ class PhoneUi(
 
     /** 当前是否停在日志页（供 Activity 判断是否需要立刻刷新）。 */
     fun currentPageName(): String = currentPage
+
+    /** 直接打开某个页面（非法名字忽略；供 intent extra / 快捷方式使用）。 */
+    fun openPage(name: String) {
+        if (pages.containsKey(name)) {
+            showPage(name)
+        }
+    }
 }

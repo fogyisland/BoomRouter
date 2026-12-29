@@ -176,7 +176,11 @@ pub struct ConnectionSnapshot {
 pub struct LogEntrySnapshot {
     #[allow(dead_code)]
     pub seq: u64,
+    /// UTC 时间串（兼容旧接口；界面用 `time_local`）。
+    #[allow(dead_code)]
     pub time: String,
+    /// 本地时区时间串（接口新字段；缺失时回落到 `time`）。
+    pub time_local: String,
     pub level: String,
     pub target: String,
     pub message: String,
@@ -914,12 +918,21 @@ impl DaemonClient {
         };
         Ok(arr
             .iter()
-            .map(|item| LogEntrySnapshot {
-                seq: item.num_field("seq").unwrap_or(0.0) as u64,
-                time: item.str_field("time").unwrap_or("").to_string(),
-                level: item.str_field("level").unwrap_or("INFO").to_string(),
-                target: item.str_field("target").unwrap_or("").to_string(),
-                message: item.str_field("message").unwrap_or("").to_string(),
+            .map(|item| {
+                let time = item.str_field("time").unwrap_or("").to_string();
+                LogEntrySnapshot {
+                    seq: item.num_field("seq").unwrap_or(0.0) as u64,
+                    // 本地时区优先；老版本守护进程没有该字段时用 UTC 串。
+                    time_local: item
+                        .str_field("time_local")
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(&time)
+                        .to_string(),
+                    time,
+                    level: item.str_field("level").unwrap_or("INFO").to_string(),
+                    target: item.str_field("target").unwrap_or("").to_string(),
+                    message: item.str_field("message").unwrap_or("").to_string(),
+                }
             })
             .collect())
     }

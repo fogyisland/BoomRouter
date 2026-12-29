@@ -1858,7 +1858,7 @@ impl DesktopApp {
                             ui.label(
                                 RichText::new(format!(
                                     "{} [{}] {}: {}",
-                                    rec.time, rec.level, rec.target, rec.message
+                                    rec.time_local, rec.level, rec.target, rec.message
                                 ))
                                 .small()
                                 .monospace()

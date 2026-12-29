@@ -74,6 +74,8 @@ class MainActivity : Activity() {
             val phoneView = phoneUi.view()
             applySystemBarInsets(phoneView)
             setContentView(phoneView)
+            // 支持用 intent extra 直接打开某个页面（桌面快捷方式 / 调试）。
+            intent?.getStringExtra("page")?.let { phoneUi.openPage(it) }
         } else {
             setContentView(buildPanelView())
             loadPanel()

@@ -26,6 +26,15 @@ object BoomingCore {
      */
     external fun nativeAttachTun(tunFd: Int): Int
 
+    /**
+     * 设置本地时区偏移（秒，东为正）。
+     *
+     * Android 的 C 库时区常常是 UTC（`TZ` 环境变量没设），
+     * 这里用系统时区（`TimeZone.getDefault()`）算出权威偏移交给内核，
+     * 日志时间才与手机时钟一致。
+     */
+    external fun nativeSetLocalOffset(offsetSeconds: Long)
+
     /** 停止守护进程；返回是否有实例在运行。 */
     external fun nativeStop(): Boolean
 

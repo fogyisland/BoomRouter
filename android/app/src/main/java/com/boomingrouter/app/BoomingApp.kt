@@ -12,6 +12,10 @@ class BoomingApp : Application() {
     override fun onCreate() {
         super.onCreate()
         ConfigStore.ensureExists(this)
+        // 时区：Android 的 C 库默认是 UTC，用系统时区把权威偏移交给内核。
+        val offsetSeconds = java.util.TimeZone.getDefault()
+            .getOffset(System.currentTimeMillis()) / 1000L
+        BoomingCore.nativeSetLocalOffset(offsetSeconds)
         val configPath = ConfigStore.configFile(this).absolutePath
         val code = BoomingCore.nativeStart(configPath)
         if (code != 0) {

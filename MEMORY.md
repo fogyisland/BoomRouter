@@ -141,7 +141,32 @@
 - **单测**：br-core `proxy_mode_changes_the_effective_routing`（四种模式的有效规则/默认动作 +
   配置往返 + 非法值拒绝）。
 
+### 2026-12-29 · 手机端崩溃修复 + 底栏分隔线 bug + 日志本地时区（桌面/手机/平板三端）
+
+- **手机端打不开（崩溃）**：`IllegalStateException: The specified child already has a parent`
+  —— 首页重做时把 `statusValue`/`statusHint` 同时加进了「顶部卡片」和「首页主卡片」，
+  一个 View 不能有两个父容器。修法：节点/连接按钮留在顶部卡片（所有页面都可见），
+  首页只放「代理模式」分段控件。
+  → 教训：复用 View 前先确认它只被 addView 一次；已加 `D:\Temp\opencode\check-phoneui.js` 静态检查。
+- **底栏整行空白**：分隔线放在**横向** LinearLayout 里且宽度 MATCH_PARENT → 把整行占满，
+  4 个图标被挤成 0 宽。修法：底栏改成竖向容器（分隔线 + 横向图标行）。
+- **日志时间显示成 UTC（桌面/手机/平板都有）**：
+  - br-core 新增 `set_local_offset` / `format_time_local`（UTC 串 `format_time` 保持不变，兼容旧客户端）；
+  - br-daemon 新增 `tz.rs`：Unix 用 `localtime_r` + `mktime`/`timegm` 差值（musl 无 `tm_gmtoff`），
+    Windows 用 `GetTimeZoneInformation`（新增 windows crate 的 `Win32_System_Time` feature）；
+    守护进程启动时探测一次写进 br-core → **stderr 日志文件也是本地时间**；
+  - 接口：日志记录新增 `time_local`（本地时区）与 `time_ms`（纪元毫秒）；
+  - 三端显示：桌面端用 `time_local`；手机端用 `time_local`（缺失时按纪元毫秒本地格式化）；
+    平板/Web 面板按**浏览器时区**换算 `time_ms`（远端路由器上的面板看到的也是用户本地时间）。
+  - **Android 的坑**：C 库时区在 Android 上通常是 UTC（`TZ` 环境变量没设），
+    所以 `localtime_r` 探测不到真实时区 → 由 Kotlin 用 `TimeZone.getDefault()` 算权威偏移，
+    经 `nativeSetLocalOffset` 传给内核（br-core 的 `set_local_offset_if_unset` 保证
+    宿主给出的值不被自动探测覆盖）。
+  - **32 位 Android 编译坑**：`libc::time_t` 在 armeabi-v7a 是 i32，
+    `local_secs - utc_secs` 类型不匹配 → 显式转 i64（Windows 门禁发现不了）。
+
 ### 2026-12-29 · 手机端首页优化 + 形态判定修复（dp/density 换算坑）
+
 
 - **形态判定连踩两个坑**（都在 `MainActivity.isPhoneLayout()`）：
   1. `configuration.smallestScreenWidthDp`：MIUI 小窗/分屏会改成**窗口**尺寸（自由窗口 420dp）→ 平板被误判成手机；
