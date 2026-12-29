@@ -42,7 +42,10 @@ class PhoneUi(
     private val pageHost = UiKit.column(context)
     private val navBar = UiKit.row(context)
     private val pages = linkedMapOf<String, View>()
-    private val navButtons = linkedMapOf<String, TextView>()
+    private val navIcons = linkedMapOf<String, TextView>()
+    private val navLabels = linkedMapOf<String, TextView>()
+    private val heroModeButtons = linkedMapOf<String, TextView>()
+    private val emptyHint = UiKit.card(context)
 
     private val statusNode = UiKit.text(context, "当前节点", 12f, UiKit.MUTED)
     private val statusValue = UiKit.text(context, "-", 19f, UiKit.TEXT, bold = true)
@@ -159,6 +162,32 @@ class PhoneUi(
             setPadding(UiKit.dp(context, 16), 0, UiKit.dp(context, 16), UiKit.dp(context, 24))
         }
 
+        // 主卡片：当前节点 + 连接按钮 + 代理模式快捷切换
+        val hero = UiKit.card(context)
+        hero.addView(statusValue)
+        hero.addView(statusHint)
+        hero.addView(UiKit.spaced(context, busyText, top = 6))
+        hero.addView(UiKit.spaced(context, connectButton, top = 12))
+        hero.addView(
+            UiKit.spaced(context, UiKit.text(context, "代理模式", 12f, UiKit.MUTED), top = 14),
+        )
+        val modeRow = UiKit.row(context)
+        for ((key, label) in listOf(
+            "direct" to "直连",
+            "rules" to "规则",
+            "global" to "全局",
+            "geo" to "非国内",
+        )) {
+            val button = UiKit.button(context, label).apply {
+                setOnClickListener { setMode(key) }
+            }
+            heroModeButtons[key] = button
+            modeRow.addView(button, weight(1))
+        }
+        hero.addView(UiKit.spaced(context, modeRow, top = 6))
+        column.addView(hero)
+
+        // 实时流量
         val traffic = UiKit.card(context)
         traffic.addView(UiKit.text(context, "实时流量", 13f, UiKit.MUTED))
         val grid = UiKit.row(context)
@@ -169,6 +198,23 @@ class PhoneUi(
         traffic.addView(UiKit.spaced(context, trafficMeta, top = 8))
         column.addView(traffic)
 
+        // 还没有节点时的引导
+        emptyHint.addView(UiKit.text(context, "还没有节点", 14f, UiKit.TEXT, bold = true))
+        emptyHint.addView(
+            UiKit.spaced(
+                context,
+                UiKit.text(context, "添加订阅地址或导入节点链接后即可开始代理。", 12f, UiKit.MUTED),
+                top = 4,
+            ),
+        )
+        val emptyRow = UiKit.row(context)
+        emptyRow.addView(UiKit.button(context, "添加节点") { showPage("nodes") }, weight(1))
+        emptyRow.addView(UiKit.button(context, "添加订阅") { showPage("nodes") }, weight(1))
+        emptyHint.addView(UiKit.spaced(context, emptyRow, top = 10))
+        emptyHint.visibility = View.GONE
+        column.addView(emptyHint)
+
+        // 快速操作
         val actions = UiKit.card(context)
         actions.addView(UiKit.text(context, "快速操作", 13f, UiKit.MUTED))
         val buttonRow = UiKit.row(context)
@@ -338,25 +384,51 @@ class PhoneUi(
     }
 
     private fun buildNav() {
+        // 底栏：顶部分隔线 + 略亮的底色，选中项用图标底色块标出（文字不用整条高亮）。
         navBar.setBackgroundColor(UiKit.PANEL)
-        navBar.setPadding(0, UiKit.dp(context, 6), 0, UiKit.dp(context, 8))
-        val labels = listOf(
-            "status" to "状态",
-            "nodes" to "节点",
-            "logs" to "日志",
-            "settings" to "设置",
-        )
-        for ((key, label) in labels) {
-            val button = UiKit.text(context, label, 13f, UiKit.MUTED).apply {
-                gravity = Gravity.CENTER
-                minHeight = UiKit.dp(context, 44)
-                setPadding(UiKit.dp(context, 8), UiKit.dp(context, 10), UiKit.dp(context, 8), UiKit.dp(context, 10))
-                isClickable = true
-                setOnClickListener { showPage(key) }
-            }
-            navButtons[key] = button
-            navBar.addView(button, weight(1))
+        navBar.elevation = UiKit.dp(context, 12).toFloat()
+        navBar.setPadding(0, UiKit.dp(context, 6), 0, UiKit.dp(context, 6))
+        val separator = View(context).apply {
+            setBackgroundColor(UiKit.BORDER)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                UiKit.dp(context, 1),
+            )
         }
+        navBar.addView(separator)
+        for ((key, icon, label) in listOf(
+            Triple("status", "◈", "状态"),
+            Triple("nodes", "≣", "节点"),
+            Triple("logs", "≡", "日志"),
+            Triple("settings", "⚙", "设置"),
+        )) {
+            navBar.addView(navItem(key, icon, label), weight(1))
+        }
+    }
+
+    /** 底栏单项：图标 + 文字，选中时图标带底色块。 */
+    private fun navItem(key: String, icon: String, label: String): View {
+        val item = UiKit.column(context).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            minimumHeight = UiKit.dp(context, 48)
+            setOnClickListener { showPage(key) }
+        }
+        val iconView = UiKit.text(context, icon, 17f, UiKit.MUTED).apply {
+            gravity = Gravity.CENTER
+            minWidth = UiKit.dp(context, 40)
+            setPadding(UiKit.dp(context, 6), UiKit.dp(context, 4), UiKit.dp(context, 6), UiKit.dp(context, 4))
+        }
+        val labelView = UiKit.text(context, label, 11f, UiKit.MUTED).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, UiKit.dp(context, 2), 0, 0)
+        }
+        item.addView(iconView)
+        item.addView(labelView)
+        navIcons[key] = iconView
+        navLabels[key] = labelView
+        return item
     }
 
     private fun showPage(key: String) {
@@ -364,10 +436,11 @@ class PhoneUi(
         for ((name, page) in pages) {
             page.visibility = if (name == key) View.VISIBLE else View.GONE
         }
-        for ((name, button) in navButtons) {
+        for ((name, icon) in navIcons) {
             val active = name == key
-            button.setTextColor(if (active) UiKit.ACCENT else UiKit.MUTED)
-            button.background = if (active) UiKit.rounded(0x334C8DFF.toInt(), null, 8) else null
+            icon.setTextColor(if (active) UiKit.ACCENT else UiKit.MUTED)
+            icon.background = if (active) UiKit.rounded(0x334C8DFF.toInt(), null, 10) else null
+            navLabels[name]?.setTextColor(if (active) UiKit.ACCENT else UiKit.MUTED)
         }
         refreshOnce()
     }
@@ -446,7 +519,14 @@ class PhoneUi(
     }
 
     private fun apply(snapshot: Snapshot) {
-        connectButton.text = if (BoomingVpnService.isRunning) "断开代理" else "连接代理"
+        val running = BoomingVpnService.isRunning
+        connectButton.text = if (running) "断开代理" else "连接代理"
+        connectButton.background = if (running) {
+            UiKit.rounded(0x33F85149.toInt(), UiKit.BAD, 12)
+        } else {
+            UiKit.rounded(UiKit.ACCENT, UiKit.ACCENT, 12)
+        }
+        connectButton.setTextColor(if (running) UiKit.BAD else 0xFFFFFFFF.toInt())
         if (snapshot.error != null) {
             statusHint.text = snapshot.error
             statusValue.text = "内核未就绪"
@@ -457,13 +537,24 @@ class PhoneUi(
             val selected = status.optString("effective").takeIf { it.isNotEmpty() && it != "null" }
             statusValue.text = selected ?: "未选择"
             val strategy = if (status.optString("strategy") == "auto") "自动选路" else "手动选路"
-            val mode = modeLabel(status.optString("mode"))
-            statusHint.text = "$mode · $strategy · 监听 ${status.optString("listen")} · " +
-                "节点 ${status.optInt("nodes")} / 规则 ${status.optInt("rules")}"
+            statusHint.text = "${modeLabel(status.optString("mode"))} · $strategy · " +
+                "监听 ${status.optString("listen")} · 节点 ${status.optInt("nodes")} / 规则 ${status.optInt("rules")}"
             statusNode.text = "v" + status.optString("version")
             trafficMeta.text = "累计 上 ${UiKit.fmtBytes(snapshot.stats?.optLong("up") ?: 0)}" +
                 " · 下 ${UiKit.fmtBytes(snapshot.stats?.optLong("down") ?: 0)}" +
                 " · 配置代次 ${status.optInt("generation")}"
+            // 一个节点都没有时，给出「去添加」的引导。
+            emptyHint.visibility = if (status.optInt("nodes") == 0) View.VISIBLE else View.GONE
+            val mode = status.optString("mode").ifEmpty { "rules" }
+            for ((key, button) in heroModeButtons) {
+                val active = key == mode
+                button.setTextColor(if (active) UiKit.ACCENT else UiKit.TEXT)
+                button.background = if (active) {
+                    UiKit.rounded(0x334C8DFF.toInt(), UiKit.ACCENT, 10)
+                } else {
+                    UiKit.rounded(UiKit.PANEL_2, UiKit.BORDER, 10)
+                }
+            }
         }
         snapshot.stats?.let { stats ->
             trafficUp.text = UiKit.fmtBytes(stats.optLong("up_rate")) + "/s"

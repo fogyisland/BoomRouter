@@ -113,10 +113,14 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 手机 / 平板判定：按**真实屏幕尺寸**算最小宽度（600dp 为平板分界）。
+     * 手机 / 平板判定：按**显示区尺寸**算最小宽度（600dp 为平板分界）。
      *
-     * 不能直接用 `configuration.smallestScreenWidthDp`：MIUI 的小窗 / 分屏会把
-     * 它改成**窗口**尺寸（实测自由窗口下是 420dp），平板会被误判成手机。
+     * 两个坑：
+     * 1. 不能用 `configuration.smallestScreenWidthDp`——MIUI 的小窗 / 分屏会把它改成
+     *    **窗口**尺寸（实测自由窗口下是 420dp），平板会被误判成手机；
+     * 2. 不能用 `display.getRealMetrics()`——它给的是**物理像素 + 物理密度**
+     *    （实测某机型是 1440×3200 @3.75 → 614dp），会把手机误判成平板。
+     *    这里用 `getMetrics()`：显示区尺寸 + 应用使用的密度，与 dp 体系一致。
      */
     private fun isPhoneLayout(): Boolean {
         val metrics = DisplayMetrics()
@@ -127,15 +131,25 @@ class MainActivity : Activity() {
         }
         if (display != null) {
             @Suppress("DEPRECATION")
-            display.getRealMetrics(metrics)
-            val widthDp = metrics.widthPixels * 160 / metrics.density
-            val heightDp = metrics.heightPixels * 160 / metrics.density
+            display.getMetrics(metrics)
+            // dp = px * 160 / dpi。注意用 `densityDpi`（真实 dpi，如 450），
+            // 不能用 `density`（缩放系数，如 2.8125），否则结果会大 160 倍。
+            val dpi = if (metrics.densityDpi > 0) metrics.densityDpi else (metrics.density * 160).toInt()
+            val widthDp = metrics.widthPixels * 160 / dpi
+            val heightDp = metrics.heightPixels * 160 / dpi
             val smallest = minOf(widthDp, heightDp)
+            Log.i(
+                TAG,
+                "layout check: ${metrics.widthPixels}x${metrics.heightPixels} dpi=$dpi " +
+                    "smallest=${smallest}dp -> ${if (smallest < 600) "phone" else "tablet"}",
+            )
             if (smallest > 0) {
                 return smallest < 600
             }
         }
-        return resources.configuration.smallestScreenWidthDp < 600
+        val fallback = resources.configuration.smallestScreenWidthDp
+        Log.i(TAG, "layout check fallback: sw=${fallback}dp")
+        return fallback < 600
     }
 
     // ---------- 面板（平板及以上） ----------
