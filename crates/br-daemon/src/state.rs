@@ -118,17 +118,66 @@ pub struct AppState {
     dns_resolver: RwLock<SharedDnsResolver>,
 }
 
+/// 国内公共 DNS 的**内置默认**（直连解析用，用户未配置 `dns_domestic` 时生效）。
+///
+/// 直连解析走这些服务器：8.8.4.4 / 1.1.1.1 在境内会被污染，
+/// 返回的是假地址（微信这类会解析到海外边缘 IP → 连不上）。
+pub const CHINA_DNS_SERVERS: [&str; 4] = ["223.5.5.5", "119.29.29.29", "114.114.114.114", "180.76.76.76"];
+
+/// 国际公共 DNS 的**内置默认**（代理解析用，用户未配置 `dns` 时生效）。
+pub const DEFAULT_INTERNATIONAL_DNS: [&str; 2] = ["8.8.4.4", "1.1.1.1"];
+
+/// 挑出适合**直连解析**的 DNS 上游（国内 DNS）。
+///
+/// 优先用用户配置的 `dns_domestic`；没配时兼容旧配置——从 `dns` 列表里
+/// 挑出国内公共 DNS；都没有则用内置列表。
+fn domestic_dns_servers(configured: &[String], domestic: &[String]) -> Vec<String> {
+    if !domestic.is_empty() {
+        return domestic.to_vec();
+    }
+    let picked: Vec<String> = configured
+        .iter()
+        .filter(|server| CHINA_DNS_SERVERS.contains(&server.as_str()))
+        .cloned()
+        .collect();
+    if !picked.is_empty() {
+        return picked;
+    }
+    CHINA_DNS_SERVERS
+        .iter()
+        .map(|server| server.to_string())
+        .collect()
+}
+
+/// 挑出**代理解析**用的 DNS 上游（国际 DNS）。
+///
+/// 用用户配置的 `dns`；没配时用内置国际公共 DNS（经节点在境外查询，
+/// 用 8.8.4.4 / 1.1.1.1 最不容易拿到被污染的答案）。
+fn international_dns_servers(configured: &[String]) -> Vec<String> {
+    if !configured.is_empty() {
+        return configured.to_vec();
+    }
+    DEFAULT_INTERNATIONAL_DNS
+        .iter()
+        .map(|server| server.to_string())
+        .collect()
+}
+
 /// 共享 DNS 解析器：上游列表 / 代理开关 / 选中节点变化时重建。
 #[derive(Debug, Default)]
 struct SharedDnsResolver {
-    /// 构建当前解析器时使用的上游快照。
+    /// 构建当前解析器时使用的上游快照（国际 / 代理）。
     servers: Vec<String>,
+    /// 直连解析器的上游快照（国内 DNS）。
+    domestic: Vec<String>,
     /// 是否经代理节点查询。
     proxy: bool,
     /// 走代理时使用的节点名。
     node: Option<String>,
     /// 解析器实例（首次使用时创建）。
     resolver: Option<Arc<br_core::dns::DnsResolver>>,
+    /// 直连解析器（DNS 传输方式跟随路由判定时用：直连域名直连解析）。
+    direct: Option<Arc<br_core::dns::DnsResolver>>,
 }
 
 impl AppState {
@@ -193,7 +242,10 @@ impl AppState {
     /// 同一个域名不会被重复查询。
     pub fn dns_resolver(&self) -> Arc<br_core::dns::DnsResolver> {
         let runtime = self.runtime();
-        let servers = runtime.config.dns_servers.clone();
+        let configured = runtime.config.dns_servers.clone();
+        // 代理解析用「国际 DNS」（`dns`），直连解析用「国内 DNS」（`dns_domestic`）。
+        let servers = international_dns_servers(&configured);
+        let domestic = domestic_dns_servers(&configured, &runtime.config.dns_domestic);
         // DNS 是否走代理：auto 时除直连模式外都走（国内直连 DNS 会被污染）。
         let proxy = runtime.config.dns_proxy.enabled_for(runtime.config.mode);
         // 走代理时用当前选中的节点；节点名变化也要重建解析器。
@@ -216,10 +268,12 @@ impl AppState {
         };
         let stale = guard.resolver.is_none()
             || guard.servers != servers
+            || guard.domestic != domestic
             || guard.proxy != proxy
             || guard.node != node;
         if stale {
             guard.servers = servers.clone();
+            guard.domestic = domestic.clone();
             guard.proxy = proxy;
             guard.node = node;
             // 走代理但没选中节点时退回直连（否则 DNS 全废）。
@@ -230,10 +284,64 @@ impl AppState {
                 _ => br_core::dns::DnsTransport::Direct,
             };
             guard.resolver = Some(Arc::new(br_core::dns::DnsResolver::with_transport(
-                servers, transport,
+                servers.clone(),
+                transport,
+            )));
+            // 直连解析器：按路由判定分流 DNS 时用（国内域名直连解析）。
+            // **分离 DNS**：直连解析必须用国内 DNS —— 配置里的 8.8.4.4 这类在境内
+            // 会被污染/劫持，返回的是假地址（微信这类就会解析到海外边缘 IP）。
+            guard.direct = Some(Arc::new(br_core::dns::DnsResolver::with_transport(
+                domestic.clone(),
+                br_core::dns::DnsTransport::Direct,
             )));
         }
         guard.resolver.clone().unwrap()
+    }
+
+    /// 直连 DNS 解析器（不经代理节点）。
+    pub fn dns_direct_resolver(&self) -> Arc<br_core::dns::DnsResolver> {
+        // 确保解析器已构建（顺带刷新上游与节点快照）。
+        let _ = self.dns_resolver();
+        let guard = match self.dns_resolver.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .direct
+            .clone()
+            .unwrap_or_else(|| Arc::new(br_core::dns::DnsResolver::new(Vec::new())))
+    }
+
+    /// 按域名挑选 DNS 解析器（respect-rules）。
+    ///
+    /// 语义对齐 mihomo 的 `respect-rules` / sing-box 的路由-DNS 耦合：
+    /// - `dns_proxy on`：一律走代理（用户强制）；
+    /// - `dns_proxy off`：一律直连；
+    /// - `dns_proxy auto`：**按路由判定**——判定为直连的域名用直连解析，
+    ///   判定为代理的域名用代理解析。
+    ///
+    /// 这一步很关键：国内域名若在境外解析，会拿到海外 CDN 边缘地址，
+    /// 随后「非国内」模式会把它当国外流量走代理 —— 微信 / 淘宝这类就会连不上。
+    pub fn dns_resolver_for(&self, domain: &str) -> Arc<br_core::dns::DnsResolver> {
+        use br_core::config::DnsProxy;
+        match self.runtime().config.dns_proxy {
+            DnsProxy::On => self.dns_resolver(),
+            DnsProxy::Off => self.dns_direct_resolver(),
+            DnsProxy::Auto => {
+                let runtime = self.runtime();
+                let action = runtime.router.route(&br_core::router::Target {
+                    host: Some(domain),
+                    ip: None,
+                    port: 443,
+                    process: None,
+                });
+                drop(runtime);
+                match action {
+                    br_core::router::Action::Direct => self.dns_direct_resolver(),
+                    _ => self.dns_resolver(),
+                }
+            }
+        }
     }
 
     /// 为路由判定解析域名（按需）：优先 IPv4，失败退回任意地址族。
@@ -247,6 +355,10 @@ impl AppState {
             Ok(address) => {
                 let address = IpAddr::V4(address);
                 br_core::debug!("routing resolve {host} -> {address}");
+                // 国内域名解析出来的 IP 记成「国内 IP」，后续按国内流量处理。
+                if br_core::geoip::is_china_domain(host) {
+                    br_core::geoip::learn_china_ip(address);
+                }
                 Some(address)
             }
             Err(error) => {

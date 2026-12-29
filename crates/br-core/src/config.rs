@@ -381,8 +381,15 @@ pub struct Config {
     pub tun: bool,
     /// TUN 适配器名称
     pub tun_adapter: String,
-    /// DNS 上游服务器列表（TUN 劫持与本地解析使用；为空用内置默认）
+    /// DNS 上游服务器列表（**国际 / 代理解析用**：域名走代理解析时由节点发出；
+    /// 为空用内置默认 8.8.4.4 / 1.1.1.1）
     pub dns_servers: Vec<String>,
+    /// 国内 DNS 上游（**直连解析用**：国内域名直连解析、Android VPN 交给系统的 DNS）。
+    ///
+    /// 与 `dns_servers` 分开配置：境内可用的解析器（223.5.5.5 / 114.114.114.114 等）
+    /// 和境外可用的解析器（8.8.4.4 / 1.1.1.1）在不同地区可达性完全不同。
+    /// 为空时用内置默认（见 `br-daemon` 的 `CHINA_DNS_SERVERS`）。
+    pub dns_domestic: Vec<String>,
     /// DNS 查询是否经代理节点发出（UDP over 节点，由节点在境外解析，避开本地污染）。
     pub dns_proxy: DnsProxy,
     /// 外部中国地址段表路径（每行一条 CIDR，IPv4 / IPv6 可混排）。
@@ -432,6 +439,7 @@ impl Default for Config {
             tun: false,
             tun_adapter: "BOOMRouter".to_string(),
             dns_servers: Vec::new(),
+            dns_domestic: Vec::new(),
             dns_proxy: DnsProxy::Auto,
             geoip_file: None,
             ipv6: false,
@@ -486,6 +494,11 @@ impl Config {
             ProxyMode::Direct | ProxyMode::Global => Vec::new(),
             ProxyMode::Geo => {
                 let mut rules = self.bypass_rules();
+                // 国内域名库直连（`geosite:cn`）：IP 表覆盖不到的新 CDN（微信 / 淘宝这类）
+                // 也能直连。单条规则在路由时做后缀哈希查找，不必把十万条后缀摊成规则。
+                if let Ok(matcher) = crate::router::Matcher::parse("geosite:cn") {
+                    rules.push(Rule::new(matcher, Action::Direct));
+                }
                 if let Ok(matcher) = crate::router::Matcher::parse("geoip:cn") {
                     rules.push(Rule::new(matcher, Action::Direct));
                 }
@@ -688,6 +701,22 @@ impl Config {
                     }
                     if !config.dns_servers.contains(&entry) {
                         config.dns_servers.push(entry);
+                    }
+                }
+                "dns_domestic" => {
+                    let entry = value.trim().trim_end_matches('.').to_string();
+                    if entry.is_empty() {
+                        return Err(Error::config(format!(
+                            "line {line_number}: dns_domestic server must not be empty"
+                        )));
+                    }
+                    if entry.parse::<std::net::IpAddr>().is_err() {
+                        return Err(Error::config(format!(
+                            "line {line_number}: dns_domestic server {entry:?} must be an IP address"
+                        )));
+                    }
+                    if !config.dns_domestic.contains(&entry) {
+                        config.dns_domestic.push(entry);
                     }
                 }
                 "ipv6" => {
@@ -930,6 +959,9 @@ impl Config {
         }
         for server in &self.dns_servers {
             out.push_str(&format!("dns {server}\n"));
+        }
+        for server in &self.dns_domestic {
+            out.push_str(&format!("dns_domestic {server}\n"));
         }
         if self.pool_enabled {
             out.push_str("pool on\n");
@@ -2119,6 +2151,7 @@ mod tests {
             tun: true,
             tun_adapter: "MyTunnel".to_string(),
             dns_servers: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+            dns_domestic: vec!["223.5.5.5".to_string(), "114.114.114.114".to_string()],
             dns_proxy: DnsProxy::On,
             geoip_file: Some("C:/geoip/china.txt".to_string()),
             ipv6: true,
@@ -2157,6 +2190,7 @@ mod tests {
         assert_eq!(parsed.tun, config.tun, "tun");
         assert_eq!(parsed.tun_adapter, config.tun_adapter, "tun_adapter");
         assert_eq!(parsed.dns_servers, config.dns_servers, "dns_servers");
+        assert_eq!(parsed.dns_domestic, config.dns_domestic, "dns_domestic");
         assert_eq!(parsed.dns_proxy, config.dns_proxy, "dns_proxy");
         assert_eq!(parsed.geoip_file, config.geoip_file, "geoip_file");
         assert_eq!(parsed.ipv6, config.ipv6, "ipv6");
@@ -2182,6 +2216,71 @@ mod tests {
         let parsed = Config::parse(&text).unwrap();
         assert!(!parsed.db_enabled);
         assert!(parsed.db_path.is_none());
+    }
+
+    #[test]
+    fn geo_mode_routes_wechat_domains_direct_by_name() {
+        // 内核路由按域名判定：微信的域名必须直连（它的 IP 不在国内表里）。
+        let config = Config {
+            mode: ProxyMode::Geo,
+            ..Config::default()
+        };
+        let router = crate::router::Router::new(
+            config.effective_rules(),
+            config.effective_default_action(),
+        );
+        for host in [
+            "szminorshort.weixin.qq.com",
+            "long.weixin.qq.com",
+            "res.wx.qq.com",
+            "news.qq.com",
+            "www.taobao.com",
+        ] {
+            let action = router.route(&crate::router::Target {
+                host: Some(host),
+                ip: None,
+                port: 443,
+                process: None,
+            });
+            assert_eq!(action, Action::Direct, "{host} should go direct");
+        }
+        // 境外域名仍然走代理。
+        let action = router.route(&crate::router::Target {
+            host: Some("www.google.com"),
+            ip: None,
+            port: 443,
+            process: None,
+        });
+        assert_eq!(action, Action::Proxy);
+    }
+
+    #[test]
+    fn geo_mode_routes_china_domains_direct() {
+        let config = Config {
+            mode: ProxyMode::Geo,
+            ..Config::default()
+        };
+        let rules = config.effective_rules();
+        // 国内域名库以单条 `geosite:cn` 规则参与直连（十万条后缀不必摊成十万条规则）。
+        let has_geosite = rules.iter().any(|rule| {
+            rule.matcher == crate::router::Matcher::GeoSiteCn && rule.action == Action::Direct
+        });
+        assert!(has_geosite, "geo mode should include geosite:cn direct rule");
+        // 域名库生效：国内域名直连、境外域名走默认代理。
+        let router = crate::router::Router::new(rules, config.effective_default_action());
+        let route = |host: &str| {
+            router.route(&crate::router::Target {
+                host: Some(host),
+                ip: None,
+                port: 443,
+                process: None,
+            })
+        };
+        assert_eq!(route("szminorshort.weixin.qq.com"), Action::Direct);
+        assert_eq!(route("www.taobao.com"), Action::Direct);
+        assert_eq!(route("www.google.com"), Action::Proxy);
+        // geo 模式的默认动作仍是代理（境外流量走代理）。
+        assert_eq!(config.effective_default_action(), Action::Proxy);
     }
 
     #[test]
@@ -2270,11 +2369,43 @@ mod tests {
         assert_eq!(config.effective_default_action(), Action::Proxy);
         assert!(config.mode_rules().is_empty());
 
-        // 非国内：例外 + geoip:cn 直连，默认走代理。
+        // 非国内：例外 + 国内域名库直连（geosite:cn）+ geoip:cn 直连，默认走代理。
         config.mode = ProxyMode::Geo;
         let rules = config.effective_rules();
-        assert_eq!(rules.len(), 2);
-        assert!(matches!(rules[1].matcher, crate::router::Matcher::GeoCn));
+        // 例外 1 条 + geosite:cn 1 条 + geoip:cn 1 条。
+        assert_eq!(rules.len(), 3);
+        assert!(matches!(
+            rules[1].matcher,
+            crate::router::Matcher::GeoSiteCn
+        ));
+        // 最后一条是 geoip:cn，中间的规则全部直连。
+        assert!(matches!(
+            rules[rules.len() - 1].matcher,
+            crate::router::Matcher::GeoCn
+        ));
+        assert!(rules[1..rules.len() - 1]
+            .iter()
+            .all(|rule| rule.action == Action::Direct));
+        // 域名库生效：国内域名直连、国外域名走默认代理。
+        let router = crate::router::Router::new(rules.clone(), config.effective_default_action());
+        assert_eq!(
+            router.route(&crate::router::Target {
+                host: Some("szminorshort.weixin.qq.com"),
+                ip: None,
+                port: 443,
+                process: None,
+            }),
+            Action::Direct
+        );
+        assert_eq!(
+            router.route(&crate::router::Target {
+                host: Some("www.google.com"),
+                ip: None,
+                port: 443,
+                process: None,
+            }),
+            Action::Proxy
+        );
         assert_eq!(config.effective_default_action(), Action::Proxy);
 
         // 配置文件往返：非默认模式要写进文件。
@@ -2380,6 +2511,13 @@ mod tests {
         // 重复条目去重。
         let deduped = Config::parse("dns 1.1.1.1\ndns 1.1.1.1\n").unwrap();
         assert_eq!(deduped.dns_servers, vec!["1.1.1.1".to_string()]);
+
+        // 国内 DNS 与「国际 DNS」分开配置，互不混淆。
+        let split = Config::parse("dns 8.8.4.4\ndns_domestic 114.114.114.114\n").unwrap();
+        assert_eq!(split.dns_servers, vec!["8.8.4.4".to_string()]);
+        assert_eq!(split.dns_domestic, vec!["114.114.114.114".to_string()]);
+        assert!(Config::parse("dns_domestic not-an-ip\n").is_err());
+        assert!(Config::parse("dns_domestic\n").is_err());
 
         // 往返保持一致。
         let config = Config {

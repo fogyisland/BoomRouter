@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>BOOMRouter 控制台</title>
 <link rel="stylesheet" href="/ui.css">
 </head>
@@ -217,8 +217,12 @@
             </div>
           </div>
           <div class="setting">
-            <div><strong>DNS 服务器</strong><small>留空表示使用系统 DNS；多个用逗号分隔（如 1.1.1.1,8.8.8.8）</small></div>
-            <div class="actions"><input id="cfg-dns" placeholder="1.1.1.1,8.8.8.8" autocomplete="off" inputmode="text" /></div>
+            <div><strong>国际 DNS（走代理时使用）</strong><small>多个用逗号分隔（如 8.8.4.4,1.1.1.1）；留空用内置默认</small></div>
+            <div class="actions"><input id="cfg-dns" placeholder="8.8.4.4,1.1.1.1" autocomplete="off" inputmode="text" /></div>
+          </div>
+          <div class="setting">
+            <div><strong>国内 DNS（直连解析 / 系统 DNS）</strong><small>国内域名直连解析与手机 VPN 交给系统的 DNS；多个用逗号分隔（如 223.5.5.5,114.114.114.114）；留空用内置默认。境外使用时换成当地解析器</small></div>
+            <div class="actions"><input id="cfg-dns-domestic" placeholder="223.5.5.5,114.114.114.114" autocomplete="off" inputmode="text" /></div>
           </div>
           <div class="setting">
             <div><strong>DNS 查询</strong><small>自动 = 除直连模式外都让节点代理解析（国内直连 DNS 会被污染，域名会被解析到错误 IP）</small></div>
@@ -242,6 +246,21 @@
           <div class="actions row-end">
             <button type="button" class="primary" data-action="cfg-save">保存基础配置</button>
           </div>
+        </div>
+
+        <div class="panel" data-android-only>
+          <div class="panel-head">
+            <h2>分应用代理</h2>
+            <input id="app-filter" placeholder="按应用名或包名筛选" autocomplete="off" />
+          </div>
+          <div class="setting">
+            <div>
+              <strong>按应用分流</strong>
+              <small>默认所有应用都进隧道；「直连」的应用不进隧道（银行 / 政务类会检测代理特征）；只要有应用设为「走代理」，就切成「只有这些应用进隧道」</small>
+            </div>
+            <div class="actions"><span id="app-summary">-</span></div>
+          </div>
+          <div id="app-list" class="app-list"></div>
         </div>
 
         <div class="panel">

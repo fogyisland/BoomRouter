@@ -271,11 +271,88 @@
     for (const element of document.querySelectorAll('[data-not-android]')) {
       element.hidden = platform === 'android';
     }
+    // 分应用代理是 Android 的 VpnService 能力（白名单 / 排除名单）。
+    for (const element of document.querySelectorAll('[data-android-only]')) {
+      element.hidden = platform !== 'android';
+    }
     const vpnPanel = $('panel-vpn');
     if (vpnPanel) vpnPanel.hidden = !ANDROID_BRIDGE;
     const vpnButton = $('btn-vpn');
     if (vpnButton) vpnButton.hidden = !ANDROID_BRIDGE;
     if (ANDROID_BRIDGE) refreshVpnState();
+  }
+
+  /** 分应用代理：读取已安装应用并渲染列表。 */
+  function renderAppRules() {
+    const list = $('app-list');
+    if (!list || !ANDROID_BRIDGE) return;
+    let entries = [];
+    try {
+      entries = JSON.parse(ANDROID_BRIDGE.listApps() || '[]');
+    } catch (failure) {
+      entries = [];
+    }
+    const filter = (($('app-filter') || {}).value || '').trim().toLowerCase();
+    const matched = entries.filter((entry) => {
+      if (!filter) return true;
+      return (
+        String(entry.label || '').toLowerCase().includes(filter) ||
+        String(entry.package || '').toLowerCase().includes(filter)
+      );
+    });
+    const directCount = entries.filter((entry) => entry.mode === 'direct').length;
+    const proxyCount = entries.filter((entry) => entry.mode === 'proxy').length;
+    const summary = $('app-summary');
+    if (summary) {
+      summary.textContent =
+        '共 ' + entries.length + ' 个应用 · 直连 ' + directCount + ' · 强制走代理 ' + proxyCount;
+    }
+    list.innerHTML = '';
+    const limit = 60;
+    for (const entry of matched.slice(0, limit)) {
+      const row = document.createElement('div');
+      row.className = 'app-row';
+      const name = document.createElement('div');
+      name.className = 'app-name';
+      name.textContent = entry.label || entry.package;
+      name.title = entry.package;
+      row.appendChild(name);
+      const seg = document.createElement('div');
+      seg.className = 'seg';
+      for (const option of [
+        { value: 'default', label: '默认' },
+        { value: 'direct', label: '直连' },
+        { value: 'proxy', label: '代理' },
+      ]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = option.label;
+        if (entry.mode === option.value) button.classList.add('active');
+        button.addEventListener('click', () => {
+          try {
+            ANDROID_BRIDGE.setAppMode(entry.package, option.value);
+            toast((entry.label || entry.package) + ' → ' + option.label);
+          } catch (failure) {
+            toast('保存失败：' + failure, true);
+          }
+          renderAppRules();
+        });
+        seg.appendChild(button);
+      }
+      row.appendChild(seg);
+      list.appendChild(row);
+    }
+    if (matched.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'app-empty';
+      empty.textContent = entries.length === 0 ? '没有可设置的应用。' : '没有匹配的应用。';
+      list.appendChild(empty);
+    } else if (matched.length > limit) {
+      const more = document.createElement('div');
+      more.className = 'app-empty';
+      more.textContent = '仅显示前 ' + limit + ' 个（共 ' + matched.length + ' 个），用筛选框缩小范围。';
+      list.appendChild(more);
+    }
   }
 
   /** 读取 Android 壳层的 VPN 状态并刷新界面文案。 */
@@ -323,6 +400,7 @@
     setInputValue('cfg-listen', config.listen);
     setInputValue('cfg-api', config.api);
     setInputValue('cfg-dns', (config.dns_servers || []).join(','));
+    setInputValue('cfg-dns-domestic', (config.dns_domestic || []).join(','));
     for (const button of document.querySelectorAll('#cfg-strategy button')) {
       button.classList.toggle('active', button.dataset.value === config.strategy);
     }
@@ -342,13 +420,16 @@
     const listen = (($('cfg-listen') || {}).value || '').trim();
     const apiAddress = (($('cfg-api') || {}).value || '').trim();
     const dns = (($('cfg-dns') || {}).value || '').trim();
+    const dnsDomestic = (($('cfg-dns-domestic') || {}).value || '').trim();
     let restart = false;
     if (listen) {
       await api('/listen/set?address=' + encodeURIComponent(listen), { method: 'POST' });
     }
     const fields = [];
     if (apiAddress) fields.push(['api', apiAddress]);
-    if (dns) fields.push(['dns', dns]);
+    // 空值也发：清空后回退内置默认。
+    fields.push(['dns', dns]);
+    fields.push(['dns_domestic', dnsDomestic]);
     const strategyButton = document.querySelector('#cfg-strategy button.active');
     if (strategyButton) fields.push(['strategy', strategyButton.dataset.value]);
     const tunButton = document.querySelector('#cfg-tun button.active');
@@ -593,9 +674,10 @@
     }
   }
 
-  function cell(text, className) {
+  function cell(text, className, label) {
     const td = document.createElement('td');
     if (className) td.className = className;
+    if (label) td.dataset.label = label;
     td.textContent = text;
     return td;
   }
@@ -651,13 +733,14 @@
       const tr = document.createElement('tr');
       if (node.effective) tr.className = 'current';
       tr.append(
-        cell(node.name + (node.effective ? ' ★' : '')),
-        cell(node.server + ':' + node.port, 'mono'),
-        cell((node.protocol || '-') + ' / ' + node.transport + ' / ' + node.security + (node.flow ? ' / ' + node.flow : ''), 'mono'),
-        cell(node.latency_ms != null ? Number(node.latency_ms).toFixed(1) + ' ms' : '-', 'num'),
-        cell(geminiCellText(node), 'num'),
+        cell(node.name + (node.effective ? ' ★' : ''), '', '名称'),
+        cell(node.server + ':' + node.port, 'mono', '地址'),
+        cell((node.protocol || '-') + ' / ' + node.transport + ' / ' + node.security + (node.flow ? ' / ' + node.flow : ''), 'mono', '协议'),
+        cell(node.latency_ms != null ? Number(node.latency_ms).toFixed(1) + ' ms' : '-', 'num', '延迟'),
+        cell(geminiCellText(node), 'num', 'Gemini'),
       );
       const statusTd = document.createElement('td');
+      statusTd.dataset.label = '状态';
       const pill = document.createElement('span');
       if (node.ok) {
         pill.className = 'pill ok'; pill.textContent = '正常';
@@ -667,8 +750,9 @@
         pill.className = 'pill'; pill.textContent = '未知';
       }
       statusTd.appendChild(pill);
-      tr.append(statusTd, cell(node.last_error || '-', 'err'));
+      tr.append(statusTd, cell(node.last_error || '-', 'err', '错误'));
       const actionTd = document.createElement('td');
+      actionTd.className = 'actions-cell';
       const wrap = document.createElement('div');
       wrap.className = 'node-actions';
       const btn = document.createElement('button');
@@ -719,14 +803,14 @@
     for (const item of rows) {
       const tr = document.createElement('tr');
       tr.append(
-        cell('#' + item.id, 'mono'),
-        cell(item.target, 'mono'),
-        cell(item.action),
-        cell(item.route),
-        cell(item.process || '-'),
-        cell(fmtDuration(item.duration_ms || 0), 'num'),
-        cell(fmtBytes(item.up), 'num'),
-        cell(fmtBytes(item.down), 'num'),
+        cell('#' + item.id, 'mono', '#'),
+        cell(item.target, 'mono', '目标'),
+        cell(item.action, '', '动作'),
+        cell(item.route, '', '路由'),
+        cell(item.process || '-', '', '进程'),
+        cell(fmtDuration(item.duration_ms || 0), 'num', '时长'),
+        cell(fmtBytes(item.up), 'num', '上传'),
+        cell(fmtBytes(item.down), 'num', '下载'),
       );
       frag.appendChild(tr);
     }
@@ -1072,6 +1156,8 @@
       state.currentProfile = results[1].value.current || state.currentProfile || '';
     }
     renderProfileList();
+    // 分应用代理（Android 专属）。
+    renderAppRules();
   }
 
   // ---------- 节点池（跳板） ----------
@@ -1586,6 +1672,8 @@
     }
 
     $('node-filter').addEventListener('input', renderNodes);
+  const appFilter = $('app-filter');
+  if (appFilter) appFilter.addEventListener('input', renderAppRules);
     const sortBtn = $('btn-sort-speed');
     if (sortBtn) {
       sortBtn.addEventListener('click', () => {

@@ -35,6 +35,20 @@ class BoomingVpnService : VpnService() {
         /** WiFi 状态轮询间隔（毫秒）。 */
         private const val WIFI_POLL_MS = 2000L
 
+        /**
+         * 内置默认的国内 DNS（配置里没写 `dns_domestic` 时使用）。
+         *
+         * 为什么默认不用 8.8.4.4：它在境内会被污染/劫持，解析出的地址是假的
+         * （微信这类会拿到海外边缘 IP → 连不上）。
+         * 用户可以在设置页改（`dns_domestic`），例如在欧洲换成当地解析器。
+         */
+        private val DEFAULT_DOMESTIC_DNS = listOf(
+            "223.5.5.5",
+            "119.29.29.29",
+            "114.114.114.114",
+            "180.76.76.76",
+        )
+
         /** 隧道当前是否已建立（主界面轮询该状态刷新界面）。 */
         @Volatile
         var isRunning: Boolean = false
@@ -92,6 +106,25 @@ class BoomingVpnService : VpnService() {
         super.onDestroy()
     }
 
+    /**
+     * 读取配置里的国内 DNS（`dns_domestic <ip>` 行，可多条）。
+     *
+     * 配置里没写时用内置默认 [DEFAULT_DOMESTIC_DNS]。
+     */
+    private fun domesticDnsServers(): List<String> {
+        val servers = try {
+            ConfigStore.configFile(this).readLines()
+                .map { it.trim() }
+                .filter { it.startsWith("dns_domestic ") }
+                .map { it.removePrefix("dns_domestic ").trim() }
+                .filter { server -> server.isNotEmpty() && server.all { ch -> ch.isDigit() || ch == '.' || ch == ':' } }
+        } catch (error: Exception) {
+            Log.w(TAG, "failed to read dns_domestic from the config", error)
+            emptyList()
+        }
+        return if (servers.isEmpty()) DEFAULT_DOMESTIC_DNS else servers
+    }
+
     /** 建立 TUN 并挂到内核上；失败时把原因写入 [lastError]。 */
     private fun startVpn(): Boolean {
         if (isRunning) {
@@ -105,14 +138,14 @@ class BoomingVpnService : VpnService() {
             .setMtu(1500)
             .addAddress("10.0.0.1", 24)
             .addRoute("0.0.0.0", 0)
-        // DNS 服务器跟配置文件走（用户可能改成 8.8.4.4 等）；没配就用公共解析器。
-        val dnsServers = readConfiguredDnsServers()
-        if (dnsServers.isEmpty()) {
-            builder.addDnsServer("1.1.1.1").addDnsServer("8.8.8.8")
-        } else {
-            for (server in dnsServers) {
-                builder.addDnsServer(server)
-            }
+        // 系统把 DNS 查询发给 VPN 指定的 DNS 服务器；这些查询会被内核劫持
+        // （UDP 53）按路由规则应答（respect-rules）。
+        //
+        // 这里用**国内 DNS**（用户可在设置页配置 `dns_domestic`）：系统查询
+        // 走的是物理网络（不穿隧道）时也能拿到未被污染的答案；隧道内的查询
+        // 则由内核自己解析，目标地址只是「名义上的服务器」。
+        for (server in domesticDnsServers()) {
+            builder.addDnsServer(server)
         }
         // IPv6 双栈：配置里 `ipv6 on` 时给接口加 ULA 地址并接管 ::/0 路由；
         // 地址必须与内核 network.rs 的 IPV6_ADDRESS 保持一致。
@@ -131,11 +164,37 @@ class BoomingVpnService : VpnService() {
             builder.addRoute("::", 0)
             Log.i(TAG, "ipv6 dual-stack enabled on the vpn interface")
         }
-        try {
-            builder.addDisallowedApplication(packageName)
-        } catch (error: Exception) {
-            // 排除自身失败会导致代理回环，但不同 ROM 行为不一致，记录后继续
-            Log.w(TAG, "failed to exclude this app from the VPN", error)
+        // 分应用代理（银行 / 政务类 App 需要直连，或只让某些 App 走代理）：
+        // Android 的 addAllowedApplication 与 addDisallowedApplication **互斥**，
+        // 所以有「强制走代理」的应用时用白名单模式，否则把「直连」的应用排除掉。
+        val proxyApps = AppRules.proxyPackages(this)
+        val directApps = AppRules.directPackages(this)
+        if (proxyApps.isNotEmpty()) {
+            for (appPackage in proxyApps) {
+                try {
+                    builder.addAllowedApplication(appPackage)
+                } catch (error: Exception) {
+                    Log.w(TAG, "failed to add $appPackage to the VPN allow list", error)
+                }
+            }
+            Log.i(TAG, "vpn allow-list mode: ${proxyApps.size} app(s) go through the tunnel")
+        } else {
+            try {
+                builder.addDisallowedApplication(packageName)
+            } catch (error: Exception) {
+                // 排除自身失败会导致代理回环，但不同 ROM 行为不一致，记录后继续
+                Log.w(TAG, "failed to exclude this app from the VPN", error)
+            }
+            for (appPackage in directApps) {
+                try {
+                    builder.addDisallowedApplication(appPackage)
+                } catch (error: Exception) {
+                    Log.w(TAG, "failed to exclude $appPackage from the VPN", error)
+                }
+            }
+            if (directApps.isNotEmpty()) {
+                Log.i(TAG, "vpn direct mode: ${directApps.size} app(s) bypass the tunnel")
+            }
         }
 
         val descriptor = try {
@@ -179,20 +238,6 @@ class BoomingVpnService : VpnService() {
         wifiHandler.postDelayed(wifiWatcher, WIFI_POLL_MS)
         Log.i(TAG, "BOOMRouter tunnel attached")
         return true
-    }
-
-    /** 读取配置文件里的 DNS 上游（`dns <ip>` 行，可多条）。 */
-    private fun readConfiguredDnsServers(): List<String> {
-        return try {
-            ConfigStore.configFile(this).readLines()
-                .map { it.trim() }
-                .filter { it.startsWith("dns ") }
-                .map { it.removePrefix("dns ").trim() }
-                .filter { it.isNotEmpty() && it.all { character -> character.isDigit() || character == '.' || character == ':' } }
-        } catch (error: Exception) {
-            Log.w(TAG, "failed to read the configured dns servers", error)
-            emptyList()
-        }
     }
 
     /**

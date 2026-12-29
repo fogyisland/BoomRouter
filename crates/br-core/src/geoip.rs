@@ -150,6 +150,117 @@ pub fn use_embedded() {
     *guard = Arc::new(embedded().clone());
 }
 
+/// 内置中国域名后缀文本（每行一条后缀，`#` 注释）。
+///
+/// 约 10 万条，来自社区维护的中国域名表（见文件头注释）。
+/// 内核规则（`geosite:cn`）、DNS 劫持判定与 PAC 脚本共用这一份数据，
+/// 避免「规则判定」与「脚本判定」两套表漂移。
+pub const CHINA_DOMAIN_LIST: &str = include_str!("geoip/china-domains.txt");
+
+/// 解析域名后缀文本：忽略空行与 `#` 注释，统一小写。
+fn parse_domain_suffixes(text: &'static str) -> Vec<&'static str> {
+    let mut suffixes: Vec<&'static str> = Vec::new();
+    for raw_line in text.lines() {
+        // 去 BOM：带 BOM 的首行会被当成一条非法后缀（与 geoip 表同一坑）。
+        let line = raw_line.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let suffix = line.to_ascii_lowercase();
+        // 借不到静态字符串（小写化后是新串）；大小写变体在数据里不存在，
+        // 这里只在原本已是小写时直接借用，否则跳过（数据文件由脚本生成，必然小写）。
+        if suffix == line {
+            suffixes.push(line);
+        }
+    }
+    suffixes
+}
+
+/// 内置中国域名后缀表（懒解析一次）。
+pub fn china_domain_suffixes() -> &'static [&'static str] {
+    static SUFFIXES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    SUFFIXES
+        .get_or_init(|| parse_domain_suffixes(CHINA_DOMAIN_LIST))
+        .as_slice()
+}
+
+/// 后缀哈希集合：`is_china_domain` 每次查询只需按标签数查几次哈希。
+fn china_domain_set() -> &'static std::collections::HashSet<&'static str> {
+    static SET: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| china_domain_suffixes().iter().copied().collect())
+}
+
+/// 判断域名是否属于中国域名后缀（如 `weixin.qq.com` 命中 `qq.com`）。
+pub fn is_china_domain(domain: &str) -> bool {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() {
+        return false;
+    }
+    let set = china_domain_set();
+    // 逐级后缀查找：`a.b.c` 依次查 `a.b.c`、`b.c`、`c`（O(标签数) 次哈希查找）。
+    if set.contains(domain.as_str()) {
+        return true;
+    }
+    let mut rest = domain.as_str();
+    while let Some(index) = rest.find('.') {
+        rest = &rest[index + 1..];
+        if rest.is_empty() {
+            break;
+        }
+        if set.contains(rest) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 运行时学到的中国 IP 上限（防御异常增长）。
+const MAX_LEARNED_IPS: usize = 8192;
+
+/// 运行时学到的中国 IP（来自国内域名的解析结果）。
+///
+/// 内置表覆盖不到的新 CDN 段常常是「国内域名 + 境外段 IP」（腾讯云海外段就是），
+/// 一旦我们解析过这个域名，就把它的 IP 记下来 → 后续按国内流量直连。
+/// 这样即便 Android 的 netd 命中了 DNS 缓存（没走我们的劫持），分流依然正确。
+static LEARNED_CHINA_IPS: std::sync::RwLock<Option<std::collections::HashSet<IpAddr>>> =
+    std::sync::RwLock::new(None);
+
+/// 记录一个「从国内域名解析到的 IP」→ 后续按国内流量处理。
+pub fn learn_china_ip(address: IpAddr) {
+    let mut guard = match LEARNED_CHINA_IPS.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if set.len() >= MAX_LEARNED_IPS {
+        // 超上限就整体清空（旧的解析结果早已过期）。
+        set.clear();
+    }
+    set.insert(address);
+}
+
+/// 判断地址是否是运行时学到的中国 IP。
+fn is_learned_china_ip(address: IpAddr) -> bool {
+    let guard = match LEARNED_CHINA_IPS.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
+        .as_ref()
+        .is_some_and(|set| set.contains(&address))
+}
+
+/// 清空运行时学到的中国 IP（配置重载时用）。
+pub fn clear_learned_china_ips() {
+    let mut guard = match LEARNED_CHINA_IPS.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(set) = guard.as_mut() {
+        set.clear();
+    }
+}
+
 /// 判断 IPv4 地址是否属于中国段。
 pub fn is_china_ipv4(address: Ipv4Addr) -> bool {
     is_china_ip(IpAddr::V4(address))
@@ -157,6 +268,10 @@ pub fn is_china_ipv4(address: Ipv4Addr) -> bool {
 
 /// 判断地址（IPv4 / IPv6）是否属于中国段。
 pub fn is_china_ip(address: IpAddr) -> bool {
+    // 运行时学到的（国内域名解析出来的）IP 也算国内。
+    if is_learned_china_ip(address) {
+        return true;
+    }
     let table = match active_store().read() {
         Ok(guard) => guard.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
@@ -199,6 +314,40 @@ mod tests {
             };
             assert!(is_china_ipv4(ip), "{text} should be china");
         }
+    }
+
+    #[test]
+    fn china_domain_suffixes_are_matched() {
+        // 微信 / 淘宝这类国内域名必须命中（否则会被当成国外流量走代理）。
+        for domain in [
+            "weixin.qq.com",
+            "szminorshort.weixin.qq.com",
+            "apd-pcdnwxstat.teg.tencent-cloud.net",
+            "www.taobao.com",
+            "cdn.example.cn",
+            "MIUI.COM",
+            "example.cn.",
+            "www.bilibili.com",
+        ] {
+            assert!(is_china_domain(domain), "{domain} should be a china domain");
+        }
+        for domain in ["google.com", "www.facebook.com", "notqq.com", "example.org", "github.com"] {
+            assert!(!is_china_domain(domain), "{domain} should not be a china domain");
+        }
+    }
+
+    #[test]
+    fn china_domain_library_is_sane() {
+        let suffixes = china_domain_suffixes();
+        // 收集到的域名表应当有足够规模（社区表约 10 万条），且不含空的/带注释的行。
+        assert!(suffixes.len() > 50_000, "domain library too small: {}", suffixes.len());
+        assert!(suffixes.iter().all(|entry| !entry.is_empty() && !entry.starts_with('#')));
+        // 通用顶级域不能整条收录（否则 *.top / *.com 全被判成国内）。
+        for generic in ["com", "net", "org", "top", "wang", "me", "xyz", "shop"] {
+            assert!(!suffixes.contains(&generic), "{generic} must not be a suffix entry");
+        }
+        // .cn 整域直连是刻意为之（国家顶级域）。
+        assert!(suffixes.contains(&"cn"));
     }
 
     #[test]

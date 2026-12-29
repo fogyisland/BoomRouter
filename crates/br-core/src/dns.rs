@@ -236,6 +236,17 @@ fn decode_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
     Some((labels.join("."), end))
 }
 
+/// 判断一个解析结果是不是「废地址」（不可用）。
+fn is_unusable_address(address: &std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 0 || octets[0] == 127 || octets[0] >= 224
+        }
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+    }
+}
+
 /// DNS 查询的传输方式。
 #[derive(Debug, Clone)]
 pub enum DnsTransport {
@@ -281,6 +292,11 @@ impl DnsResolver {
             cache: tokio::sync::Mutex::new(HashMap::new()),
             transport,
         }
+    }
+
+    /// 当前传输方式是否是直连（供调用方记录日志 / 排障）。
+    pub fn is_direct_transport(&self) -> bool {
+        matches!(self.transport, DnsTransport::Direct)
     }
 
     /// 当前传输方式。
@@ -340,8 +356,12 @@ impl DnsResolver {
             }
             return Err(error.context(&format!("dns resolve {domain}")));
         }
+        // 废地址（0.0.0.0 / 0.0.0.1 / 回环 / 组播）不可用：
+        // 境外解析器对国内域名常返回这种「有应答但没内容」的结果，
+        // 留着它会让连接直接失败 —— 当成解析失败，触发「代理解析 → 直连解析」回退。
+        records.retain(|address| !is_unusable_address(address));
         if records.is_empty() {
-            return Err(Error::NotFound(format!("dns: no records for {domain}")));
+            return Err(Error::NotFound(format!("dns: no usable records for {domain}")));
         }
         self.store_cache(&domain, &records).await;
         Ok(records)

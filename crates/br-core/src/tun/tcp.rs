@@ -299,6 +299,38 @@ impl TcpFlow {
         self.state == TcpState::Closed
     }
 
+    /// 构造复位（RST）回复：让客户端**立刻**放弃这条连接。
+    ///
+    /// 用于「DoT 连不上就立刻回退普通 DNS」这类场景 —— 只丢弃 SYN 的话，
+    /// 客户端要等 30 秒超时才放弃。
+    ///
+    /// RFC 793 的序号语义：
+    /// - 对端已发 ACK → seq 取对方的确认号、ack = 0、只带 RST；
+    /// - 对端只发了 SYN → seq = 0、ack = 对方的序号 + 1、带 RST|ACK。
+    ///
+    /// 序号错了客户端会直接忽略这个 RST（等于没发）。
+    pub fn reset_reply(&self, segment: &TcpSegment) -> Vec<u8> {
+        let (sequence, acknowledgement, flags) = if segment.flags & tcp_flags::ACK != 0 {
+            (segment.acknowledgement, 0, tcp_flags::RST)
+        } else {
+            (
+                0,
+                segment.sequence.wrapping_add(1),
+                tcp_flags::RST | tcp_flags::ACK,
+            )
+        };
+        let reply = TcpSegment::build(
+            self.destination_port,
+            self.source_port,
+            sequence,
+            acknowledgement,
+            flags,
+            0,
+            &[],
+        );
+        self.wrap(reply)
+    }
+
     /// 构造 SYN-ACK：序号固定为 ISS（SYN 占用一个序号，数据从 ISS+1 开始）。
     fn build_syn_ack(&self) -> Vec<u8> {
         let segment = TcpSegment::build(

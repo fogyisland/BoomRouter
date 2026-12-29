@@ -197,6 +197,10 @@ class MainActivity : Activity() {
             settings.allowContentAccess = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.setSupportZoom(false)
+            settings.builtInZoomControls = false
+            settings.displayZoomControls = false
+            settings.setUseWideViewPort(false)
+            settings.setLoadWithOverviewMode(false)
             settings.textZoom = 100
             webViewClient = PanelWebViewClient()
             addJavascriptInterface(AndroidBridge(), BRIDGE_NAME)
@@ -388,6 +392,58 @@ class MainActivity : Activity() {
         fun stopVpn(): String {
             runOnUiThread { stopVpnService() }
             return "stopping"
+        }
+
+        /** 已安装应用列表（分应用代理用）：JSON 数组字符串。 */
+        @JavascriptInterface
+        fun listApps(): String {
+            val entries = AppRules.installedApps(this@MainActivity)
+            val json = StringBuilder("[")
+            for ((index, entry) in entries.withIndex()) {
+                if (index > 0) {
+                    json.append(',')
+                }
+                json.append("{\"label\":\"").append(escapeJson(entry.label))
+                    .append("\",\"package\":\"").append(escapeJson(entry.packageName))
+                    .append("\",\"mode\":\"").append(entry.mode).append("\"}")
+            }
+            json.append(']')
+            return json.toString()
+        }
+
+        /** 设置某个应用的分应用模式：default / direct / proxy。 */
+        @JavascriptInterface
+        fun setAppMode(packageName: String, mode: String) {
+            if (packageName.isEmpty()) {
+                return
+            }
+            AppRules.setMode(this@MainActivity, packageName, mode)
+        }
+
+        /** 清空分应用规则。 */
+        @JavascriptInterface
+        fun clearAppModes() {
+            AppRules.clear(this@MainActivity)
+        }
+
+        /** JSON 字符串转义。 */
+        private fun escapeJson(text: String): String {
+            val out = StringBuilder()
+            for (character in text) {
+                when (character) {
+                    '\\' -> out.append("\\\\")
+                    '"' -> out.append("\\\"")
+                    '\n' -> out.append("\\n")
+                    '\r' -> out.append("\\r")
+                    '\t' -> out.append("\\t")
+                    else -> if (character.code < 0x20) {
+                        out.append("\\u").append(character.code.toString(16).padStart(4, '0'))
+                    } else {
+                        out.append(character)
+                    }
+                }
+            }
+            return out.toString()
         }
     }
 

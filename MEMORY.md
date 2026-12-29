@@ -127,6 +127,40 @@
 
 ## 最近完成的轮次
 
+### 2026-12-30 · TUN「下载恒为 0」根因修复 + 分流/DNS/域名库/界面收尾轮
+
+- **主症状**：手机 TUN 连接后上传字节持续增长，**下载几乎不动**（`/stats` `down` 长期不变），
+  经代理的 TUN 连接建连后没有数据回传；同一目标不断换新源端口重试。
+- **根因**：`TunService::run()` 是**单任务串行循环**，每处理一个包就 `await` 网络 I/O：
+  - 新连接直接在循环里 `connect_tcp().await`（代理握手 0.5~1s、不可达目标挂到系统超时 ~35s）；
+  - 已存在流在循环里 `writer.write_all().await`；UDP 也在循环里 `await` 上游解析/建连。
+  → 只要有一条慢连接，**整个隧道停摆**，所有连接的下载数据都发不出去。
+  日志时间线佐证：`tun tcp … -> 0.0.0.1:43861 direct` 之后下一条 TUN 日志要等 **35.5 秒**。
+- **修复（`crates/br-daemon/src/tun/mod.rs`）**：
+  - 主循环 `handle_packet` 改为**纯解析 + 投递、零网络 I/O**；
+  - 每个 TCP 连接一个独立任务（`spawn_tcp_flow` → `run_tcp_flow`：建连 → 握手 → 双向转发全在任务里，
+    `TcpEntry` 只存 `sender` 通道 + `last_seen`）；
+  - 每个 UDP 会话一个独立任务（`spawn_udp_flow` / `build_udp_upstream`）；
+  - 直连建连加 10s 超时（`DIRECT_CONNECT_TIMEOUT`）；不可路由目标（`0.0.0.0/8`、`::`）
+    **直接复位**（`is_unroutable_target`）；UDP 同样补上 `is_local_target` 一律直连；
+  - 建连失败立刻回 RST 并记 `tun tcp … connect failed` 日志。
+- **实机验证（手机 2b246389，新 APK）**：开淘宝 12s `down 125 KB → 8.37 MB`（`up 89 KB → 636 KB`）；
+  开 B 站 `down_rate` 峰值 **687 KB/s**、`down` 累计 11.8 MB、`conns_active` 43；日志连续无 35s 空洞。
+- **本轮同批未提交改动（8ca91c3 之后）**：
+  - **国内域名库**：`crates/br-core/src/geoip/china-domains.txt`（107,590 条，源 `felixonmars/dnsmasq-china-list`），
+    `scripts/update-china-domains.ps1` 更新脚本；`Matcher::GeoSiteCn`（`geosite:cn`）+ 后缀 `HashSet` 按标签查；
+    GEO 模式 `effective_rules()` 用 3 条规则替代 N 条 `domain:`；PAC 压成 `CN_SUFFIX_BLOB` + 运行时 `chinaSuffixMap()`。
+  - **可配置 DNS**：`dns_domestic`（国内 / 直连解析）与 `dns_servers`（国际 / 代理解析），
+    Android `addDnsServer` 改用国内 DNS；DNS 日志 `dns <domain> via direct|proxy -> [...]`；
+    DoT（TCP 853）全局回 RST 让 Android 专用 DNS 秒回退；`is_unusable_address()` 过滤废地址。
+  - **分应用代理**：`AppRules.kt`（白名单 `addAllowedApplication` / 排除 `addDisallowedApplication` 互斥）。
+  - **界面**：平板 Web 面板锁定 1:1 不缩放（`ui.css` / `ui.html` viewport / `MainActivity.kt` WebView 禁用缩放）、
+    长订阅链接折行、窄屏（≤900px）表格改纵向卡片（`td.dataset.label` + `::before`）；
+    Playwright 六个视图全部 `scrollWidth == innerWidth`。
+- **门禁与产物**：clippy 0 error、全 workspace 测试全过（br-core 367 / br-daemon 82 / br-relay 46 /
+  br-desktop 21 / br-android 2）；`package.ps1 -Direct` → `build-android.ps1`（三 ABI）→ `package-apk.ps1`；
+  `Up/` 52 文件 / 165.4 MB（APK 已同步新包 30,824,675 字节）。
+
 ### 2026-12-29 · 安卓端「代理不生效」根因修复轮（TUN TCP 序号 off-by-one 等 6 个 bug）
 
 - **主症状**：手机连上代理后「国外能上、国内 App 不通」，HTTPS 报

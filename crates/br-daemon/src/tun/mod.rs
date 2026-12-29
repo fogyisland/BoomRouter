@@ -11,7 +11,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use br_core::dns::DnsResolver;
 use br_core::fakeip::FakeIpPool;
 use br_core::error::{Error, Result};
 use br_core::outbound::{self, BoxStream};
@@ -35,10 +34,11 @@ struct TcpKey {
 
 /// 一个 TCP 流的运行时状态。
 struct TcpEntry {
-    /// 状态机（读写任务共享）。
-    flow: Arc<tokio::sync::Mutex<TcpFlow>>,
-    /// 到上游（代理）的写半部。
-    writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>>,
+    /// 往流任务投递客户端 TCP 段的通道。
+    ///
+    /// 每个连接由独立任务处理（建连、状态机、双向转发都在任务里），
+    /// 主循环只负责投递报文 —— 单个连接慢或上游阻塞不会卡住其他连接。
+    sender: mpsc::UnboundedSender<TcpSegment>,
     /// 最近一次活动时间，用于回收空闲连接。
     last_seen: std::time::Instant,
 }
@@ -60,8 +60,18 @@ struct UdpEntry {
 
 /// TCP 连接的空闲回收时间。
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// 直连建连超时：避免一个不可达目标把连接任务拖太久。
+const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// UDP 会话的空闲回收时间。
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// DNS 解析结果（IP → 域名）的有效期：超过就当没解析过。
+const DOMAIN_MAP_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// DNS 劫持记录表：IP → (域名, 记录时间)。
+///
+/// TUN 里的包只有 IP 没有域名，DNS 劫持解析成功时记下「IP → 域名」，
+/// 建连时反查域名，域名类规则（国内域名直连等）在 TUN 下同样生效。
+type DnsDomainMap = Arc<Mutex<HashMap<IpAddr, (String, std::time::Instant)>>>;
 
 /// TUN 服务。
 pub struct TunService {
@@ -72,10 +82,13 @@ pub struct TunService {
     udp: HashMap<UdpKey, UdpEntry>,
     /// 适配器的网络配置（地址与路由），用于定期刷新回环规避路由。
     network: Option<Arc<tokio::sync::Mutex<network::Guard>>>,
-    /// 共享 DNS 解析器（带缓存）；与路由层的「按需解析」共用同一份实例。
-    dns: Arc<DnsResolver>,
     /// Fake-IP 池（启用 `fakeip on` 时存在）：域名 ↔ 假 IP 的双向映射。
     fakeip: Option<Arc<Mutex<FakeIpPool>>>,
+    /// DNS 解析结果：IP → 域名。
+    ///
+    /// TUN 里的包只有 IP，没有域名；把 DNS 劫持时解析到的「域名 → IP」记下来，
+    /// 建连时就能反查域名，**域名类规则（国内域名直连等）在 TUN 下同样生效**。
+    dns_domains: DnsDomainMap,
 }
 
 /// 启动 TUN 服务：设备线程负责收发 IP 包，异步任务负责协议处理。
@@ -136,6 +149,10 @@ pub fn spawn(
         enabled.then(|| Arc::new(Mutex::new(FakeIpPool::with_defaults())))
     };
 
+    // DNS 解析结果映射：IP → 域名（建连时还原域名，好让域名规则生效）。
+    let dns_domains: DnsDomainMap =
+        Arc::new(Mutex::new(HashMap::new()));
+
     let service = TunService {
         state,
         incoming: incoming_rx,
@@ -143,8 +160,9 @@ pub fn spawn(
         tcp: HashMap::new(),
         udp: HashMap::new(),
         network,
-        dns: Arc::new(DnsResolver::new(Vec::new())),
+
         fakeip,
+        dns_domains: dns_domains.clone(),
     };
     tokio::spawn(async move {
         let mut service = service;
@@ -167,7 +185,7 @@ impl TunService {
             tokio::select! {
                 packet = self.incoming.recv() => {
                     let Some(packet) = packet else { break };
-                    if let Err(error) = self.handle_packet(&packet).await {
+                    if let Err(error) = self.handle_packet(&packet) {
                         br_core::debug!("tun packet dropped: {error}");
                     }
                 }
@@ -220,17 +238,20 @@ impl TunService {
     }
 
     /// 处理一个 IP 包。
-    async fn handle_packet(&mut self, raw: &[u8]) -> Result<()> {
+    ///
+    /// 只做解析与投递，不做任何网络 I/O：连接的建立、读写都在各自的
+    /// 任务里，避免一条慢连接（不可达目标、代理握手）卡住整个隧道。
+    fn handle_packet(&mut self, raw: &[u8]) -> Result<()> {
         let packet = IpPacket::parse(raw)?;
         match packet.transport() {
-            Some(br_core::tun::packet::PROTO_TCP) => self.handle_tcp(&packet).await,
-            Some(br_core::tun::packet::PROTO_UDP) => self.handle_udp(&packet).await,
+            Some(br_core::tun::packet::PROTO_TCP) => self.handle_tcp(&packet),
+            Some(br_core::tun::packet::PROTO_UDP) => self.handle_udp(&packet),
             _ => Ok(()),
         }
     }
 
-    /// 处理 TCP 段。
-    async fn handle_tcp(&mut self, packet: &IpPacket) -> Result<()> {
+    /// 处理 TCP 段：已有流投递给流任务，新连接（SYN）创建流任务。
+    fn handle_tcp(&mut self, packet: &IpPacket) -> Result<()> {
         let segment = TcpSegment::parse(&packet.payload)?;
         let (source_ip, destination_ip) = br_core::tun::flow_addrs(packet);
         let key = TcpKey {
@@ -238,30 +259,11 @@ impl TunService {
             destination: SocketAddr::new(destination_ip, segment.destination_port),
         };
 
-        // 已存在的流：把数据交给上游。
+        // 已存在的流：把段交给流任务处理（写上游在任务里做，不阻塞主循环）。
         if let Some(entry) = self.tcp.get_mut(&key) {
-            let outcome = {
-                let mut flow = entry.flow.lock().await;
-                flow.handle(&segment)?
-            };
             entry.last_seen = std::time::Instant::now();
-            for reply in outcome.replies {
-                let _ = self.outgoing.send(reply);
-            }
-            if !outcome.to_upstream.is_empty() {
-                let writer = entry.writer.clone();
-                let mut guard = writer.lock().await;
-                guard
-                    .write_all(&outcome.to_upstream)
-                    .await
-                    .map_err(|error| Error::Io(error).context("tun upstream write"))?;
-            }
-            if outcome.upstream_closed {
-                let writer = entry.writer.clone();
-                let mut guard = writer.lock().await;
-                let _ = guard.shutdown().await;
-            }
-            if outcome.reset {
+            if entry.sender.send(segment).is_err() {
+                // 流任务已经退出（上游关闭 / 复位）：回收表项。
                 self.tcp.remove(&key);
             }
             return Ok(());
@@ -271,271 +273,480 @@ impl TunService {
         if segment.flags & tcp_flags::SYN == 0 || segment.flags & tcp_flags::ACK != 0 {
             return Ok(());
         }
-        let (reader, writer) = self.connect_tcp(key.source, key.destination).await?;
-        let mut flow = if packet.protocol == IpProtocol::V6 {
-            TcpFlow::new_v6(
-                packet.source,
-                segment.source_port,
-                packet.destination,
-                segment.destination_port,
-                random_sequence(),
-            )
-        } else {
-            let mut source = [0u8; 4];
-            source.copy_from_slice(&packet.source[..4]);
-            let mut destination = [0u8; 4];
-            destination.copy_from_slice(&packet.destination[..4]);
-            TcpFlow::new(
-                source,
-                segment.source_port,
-                destination,
-                segment.destination_port,
-                random_sequence(),
-            )
-        };
-        let outcome = flow.handle(&segment)?;
-        // 连接计数：TUN 路径也要计入（Android 上整机流量都走这里）。
-        self.state.traffic.counters().conn_opened();
-        for reply in outcome.replies {
+        // DoT（TCP 853）**直接复位**：
+        // Android 的「专用 DNS（自动）」会先试 DoT，用 IP 形式做 DoT 必然 TLS 失败，
+        // 客户端要等 30 秒超时才回退普通 DNS —— 期间整个网络都是「没网」。
+        // 立刻 RST 让它秒回退到普通 DNS（我们在 UDP 53 上劫持并按规则应答）。
+        if key.destination.port() == 853 {
+            let flow = make_flow(packet, &segment);
+            let reply = flow.reset_reply(&segment);
             let _ = self.outgoing.send(reply);
+            br_core::info!("tun dot (tcp 853) reset: {}", key.destination);
+            return Ok(());
         }
-        let flow = Arc::new(tokio::sync::Mutex::new(flow));
+        // 0.0.0.0/8、:: 这类地址不可路由：连接会一直挂到系统超时（约 35 秒），
+        // 直接复位让客户端立刻放弃。
+        if is_unroutable_target(key.destination.ip()) {
+            let flow = make_flow(packet, &segment);
+            let reply = flow.reset_reply(&segment);
+            let _ = self.outgoing.send(reply);
+            return Ok(());
+        }
+        let (sender, receiver) = mpsc::unbounded_channel();
         self.tcp.insert(
             key,
             TcpEntry {
-                flow: flow.clone(),
-                writer: Arc::new(tokio::sync::Mutex::new(writer)),
+                sender,
                 last_seen: std::time::Instant::now(),
             },
         );
-        self.spawn_tcp_reader(flow, reader);
+        spawn_tcp_flow(
+            self.state.clone(),
+            self.outgoing.clone(),
+            self.fakeip.clone(),
+            self.dns_domains.clone(),
+            packet.clone(),
+            segment,
+            receiver,
+        );
         Ok(())
     }
+}
 
-    /// 查出假 IP 对应的域名（fake-ip 启用且该地址在池内时）。
-    fn fakeip_domain(&self, ip: std::net::IpAddr) -> Option<String> {
-        let pool = self.fakeip.as_ref()?;
-        let address = match ip {
-            std::net::IpAddr::V4(address) => address,
-            std::net::IpAddr::V6(_) => return None,
-        };
-        let guard = match pool.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.lookup(address).map(|value| value.to_string())
+/// 反查目标地址对应的域名：fake-ip 优先，其次 DNS 解析时记下的映射（带有效期）。
+fn domain_for(
+    fakeip: &Option<Arc<Mutex<FakeIpPool>>>,
+    dns_domains: &DnsDomainMap,
+    ip: IpAddr,
+) -> Option<String> {
+    if let Some(pool) = fakeip {
+        if let IpAddr::V4(address) = ip {
+            let guard = match pool.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(domain) = guard.lookup(address) {
+                return Some(domain.to_string());
+            }
+        }
     }
+    let mut guard = match dns_domains.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    // 顺带清掉过期条目，避免表无限增长。
+    let now = std::time::Instant::now();
+    guard.retain(|_, (_, at)| now.duration_since(*at) < DOMAIN_MAP_TTL);
+    guard.get(&ip).map(|(domain, _)| domain.clone())
+}
 
-    /// 建立到上游的 TCP 连接（走代理或直连），在 Windows 下反查本地进程名以支持 `process:` 规则。
-    async fn connect_tcp(
-        &self,
-        source: SocketAddr,
-        target: SocketAddr,
-    ) -> Result<(tokio::io::ReadHalf<BoxStream>, tokio::io::WriteHalf<BoxStream>)> {
-        // fake-ip：目标是假地址时还原成域名 —— 路由能按域名匹配，出站也用域名（节点境外解析）。
-        let domain = self.fakeip_domain(target.ip());
-        let process = lookup_tun_process(source, target).await;
-        let runtime = self.state.runtime();
-        let action = runtime.router.route(&Target {
+/// 不可路由的目标（0.0.0.0/8、::）：连接只会挂到系统超时，直接复位。
+fn is_unroutable_target(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => v4.octets()[0] == 0,
+        IpAddr::V6(v6) => v6.is_unspecified(),
+    }
+}
+
+/// 建立到上游的 TCP 连接（走代理或直连），在 Windows 下反查本地进程名以支持 `process:` 规则。
+async fn connect_tcp_upstream(
+    state: &Arc<AppState>,
+    fakeip: &Option<Arc<Mutex<FakeIpPool>>>,
+    dns_domains: &DnsDomainMap,
+    source: SocketAddr,
+    target: SocketAddr,
+) -> Result<(tokio::io::ReadHalf<BoxStream>, tokio::io::WriteHalf<BoxStream>)> {
+    // 目标是假地址或 DNS 解析过的地址时还原成域名 ——
+    // 路由能按域名匹配（国内域名直连），出站也用域名（节点境外解析）。
+    let domain = domain_for(fakeip, dns_domains, target.ip());
+    let process = lookup_tun_process(source, target).await;
+    let runtime = state.runtime();
+    // 本机 / 保留地址（0.0.0.0、局域网段）一律直连：
+    // 送进远端节点必然失败，有些 App（本机服务端口）会因此连不上。
+    let action = if is_local_target(target.ip()) {
+        Action::Direct
+    } else {
+        runtime.router.route(&Target {
             host: domain.as_deref(),
             ip: Some(target.ip()),
             port: target.port(),
             process: process.as_deref(),
-        });
-        let node = runtime
-            .config
-            .nodes
-            .iter()
-            .find(|node| Some(node.name.as_str()) == runtime.config.selected.as_deref())
-            .cloned();
-        drop(runtime);
-        match action {
-            Action::Block => Err(Error::protocol("tun target blocked")),
-            Action::Direct => {
-                let stream = match &domain {
-                    Some(domain) => tokio::net::TcpStream::connect((domain.as_str(), target.port()))
-                        .await
-                        .map_err(|error| Error::Io(error).context("tun direct connect"))?,
-                    None => tokio::net::TcpStream::connect(target)
-                        .await
-                        .map_err(|error| Error::Io(error).context("tun direct connect"))?,
-                };
-                let boxed: BoxStream = Box::new(stream);
-                let (reader, writer) = tokio::io::split(boxed);
-                Ok((reader, writer))
-            }            Action::Proxy => {
-                let node = node.ok_or_else(|| Error::not_found("no node selected for tun proxy"))?;
-                // 假地址换成真实域名：由节点在境外解析，避开本地污染。
-                let address = match &domain {
-                    Some(domain) => Address::Domain(domain.clone()),
-                    None => Address::Ip(target.ip()),
-                };
-                let stream = outbound::connect(&node, &address, target.port(), Duration::from_secs(15))
-                    .await?;
-                let (reader, writer) = tokio::io::split(stream);
-                Ok((reader, writer))
-            }
+        })
+    };
+    let node = runtime
+        .config
+        .nodes
+        .iter()
+        .find(|node| Some(node.name.as_str()) == runtime.config.selected.as_deref())
+        .cloned();
+    drop(runtime);
+    // 路由判定结果写进日志：排障时能直接看到「这个连接走没走代理」。
+    let route = match action {
+        Action::Direct => "direct",
+        Action::Proxy => "proxy",
+        Action::Block => "block",
+    };
+    br_core::info!("tun tcp {} -> {} {}", source, target, route);
+    match action {
+        Action::Block => Err(Error::protocol("tun target blocked")),
+        Action::Direct => {
+            let connect = async {
+                match &domain {
+                    Some(domain) => {
+                        tokio::net::TcpStream::connect((domain.as_str(), target.port())).await
+                    }
+                    None => tokio::net::TcpStream::connect(target).await,
+                }
+            };
+            let stream = tokio::time::timeout(DIRECT_CONNECT_TIMEOUT, connect)
+                .await
+                .map_err(|_| Error::protocol("tun direct connect timed out"))?
+                .map_err(|error| Error::Io(error).context("tun direct connect"))?;
+            let boxed: BoxStream = Box::new(stream);
+            let (reader, writer) = tokio::io::split(boxed);
+            Ok((reader, writer))
+        }
+        Action::Proxy => {
+            let node = node.ok_or_else(|| Error::not_found("no node selected for tun proxy"))?;
+            // 假地址换成真实域名：由节点在境外解析，避开本地污染。
+            let address = match &domain {
+                Some(domain) => Address::Domain(domain.clone()),
+                None => Address::Ip(target.ip()),
+            };
+            let stream = outbound::connect(&node, &address, target.port(), Duration::from_secs(15))
+                .await?;
+            let (reader, writer) = tokio::io::split(stream);
+            Ok((reader, writer))
         }
     }
+}
 
-    /// 读取上游数据并回写到设备。
-    fn spawn_tcp_reader(
-        &self,
-        flow: Arc<tokio::sync::Mutex<TcpFlow>>,
-        mut reader: tokio::io::ReadHalf<BoxStream>,
-    ) {
-        let outgoing = self.outgoing.clone();
-        let traffic = self.state.traffic.clone();
-        tokio::spawn(async move {
-            let mut buffer = vec![0u8; 16 * 1024];
-            loop {
-                let read = match reader.read(&mut buffer).await {
-                    Ok(0) => break,
-                    Ok(read) => read,
+/// 启动一个 TCP 流任务：建连、握手、双向转发都在任务里完成。
+fn spawn_tcp_flow(
+    state: Arc<AppState>,
+    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+    fakeip: Option<Arc<Mutex<FakeIpPool>>>,
+    dns_domains: DnsDomainMap,
+    packet: IpPacket,
+    first: TcpSegment,
+    receiver: mpsc::UnboundedReceiver<TcpSegment>,
+) {
+    tokio::spawn(async move {
+        run_tcp_flow(state, outgoing, fakeip, dns_domains, packet, first, receiver).await;
+    });
+}
+
+/// 单个 TCP 连接的处理：建立上游连接 → 完成握手 → 双向转发。
+async fn run_tcp_flow(
+    state: Arc<AppState>,
+    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+    fakeip: Option<Arc<Mutex<FakeIpPool>>>,
+    dns_domains: DnsDomainMap,
+    packet: IpPacket,
+    first: TcpSegment,
+    mut incoming: mpsc::UnboundedReceiver<TcpSegment>,
+) {
+    let (source_ip, destination_ip) = br_core::tun::flow_addrs(&packet);
+    let source = SocketAddr::new(source_ip, first.source_port);
+    let destination = SocketAddr::new(destination_ip, first.destination_port);
+    let (mut reader, mut writer) =
+        match connect_tcp_upstream(&state, &fakeip, &dns_domains, source, destination).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                br_core::info!(
+                    "tun tcp {} -> {} connect failed: {error}",
+                    source,
+                    destination
+                );
+                // 立刻复位：客户端不用等到连接超时。
+                let flow = make_flow(&packet, &first);
+                let _ = outgoing.send(flow.reset_reply(&first));
+                return;
+            }
+        };
+    // 连接计数：TUN 路径也要计入（Android 上整机流量都走这里）。
+    state.traffic.counters().conn_opened();
+    let mut flow = new_flow(&packet, &first, random_sequence());
+    match flow.handle(&first) {
+        Ok(outcome) => {
+            for reply in outcome.replies {
+                if outgoing.send(reply).is_err() {
+                    state.traffic.counters().conn_closed();
+                    return;
+                }
+            }
+        }
+        Err(error) => {
+            br_core::debug!("tun tcp handshake rejected: {error}");
+            state.traffic.counters().conn_closed();
+            return;
+        }
+    }
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut client_open = true;
+    let mut upstream_open = true;
+    while client_open && upstream_open {
+        tokio::select! {
+            segment = incoming.recv(), if client_open => {
+                let Some(segment) = segment else {
+                    client_open = false;
+                    continue;
+                };
+                let outcome = match flow.handle(&segment) {
+                    Ok(outcome) => outcome,
                     Err(error) => {
-                        br_core::debug!("tun upstream read failed: {error}");
-                        break;
+                        br_core::debug!("tun tcp segment rejected: {error}");
+                        continue;
                     }
                 };
-                let packets = {
-                    let mut guard = flow.lock().await;
-                    guard.push_upstream(&buffer[..read])
-                };
-                for packet in packets {
-                    if outgoing.send(packet).is_err() {
-                        return;
+                let mut delivered = true;
+                for reply in outcome.replies {
+                    if outgoing.send(reply).is_err() {
+                        delivered = false;
+                        break;
+                    }
+                }
+                if !delivered {
+                    break;
+                }
+                if !outcome.to_upstream.is_empty() {
+                    if let Err(error) = writer.write_all(&outcome.to_upstream).await {
+                        br_core::debug!("tun upstream write failed: {error}");
+                        break;
+                    }
+                }
+                if outcome.upstream_closed {
+                    let _ = writer.shutdown().await;
+                }
+                if outcome.reset {
+                    break;
+                }
+            }
+            read = reader.read(&mut buffer), if upstream_open => {
+                match read {
+                    Ok(0) => {
+                        upstream_open = false;
+                        // 上游结束：给客户端回 FIN。
+                        for packet in flow.close_upstream() {
+                            let _ = outgoing.send(packet);
+                        }
+                    }
+                    Ok(read) => {
+                        for packet in flow.push_upstream(&buffer[..read]) {
+                            if outgoing.send(packet).is_err() {
+                                upstream_open = false;
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        br_core::debug!("tun upstream read failed: {error}");
+                        upstream_open = false;
+                        for packet in flow.close_upstream() {
+                            let _ = outgoing.send(packet);
+                        }
                     }
                 }
             }
-            // 上游结束：给客户端回 FIN。
-            let packets = {
-                let mut guard = flow.lock().await;
-                guard.close_upstream()
-            };
-            for packet in packets {
-                let _ = outgoing.send(packet);
-            }
-            // 连接关闭。
-            traffic.counters().conn_closed();
-        });
+        }
     }
+    // 连接关闭。
+    state.traffic.counters().conn_closed();
+}
 
-    /// 处理 UDP 报文（IPv4 / IPv6 通用）。
-    async fn handle_udp(&mut self, packet: &IpPacket) -> Result<()> {
+impl TunService {
+    /// 处理 UDP 报文（IPv4 / IPv6 通用）：投递到会话任务。
+    fn handle_udp(&mut self, packet: &IpPacket) -> Result<()> {
         let (flow_key, payload) = br_core::tun::parse_udp_flow(packet)?;
         let key = UdpKey {
             source: flow_key.source,
             destination: flow_key.destination,
         };
-        if !self.udp.contains_key(&key) {
-            let sender = self.spawn_udp_flow(key).await?;
-            self.udp.insert(
-                key,
-                UdpEntry {
-                    sender,
-                    last_seen: std::time::Instant::now(),
-                },
-            );
-        }
         if let Some(entry) = self.udp.get_mut(&key) {
             entry.last_seen = std::time::Instant::now();
-            let _ = entry.sender.send(payload);
+            if entry.sender.send(payload).is_err() {
+                self.udp.remove(&key);
+            }
+            return Ok(());
         }
+        let (sender, receiver) = mpsc::unbounded_channel();
+        if sender.send(payload).is_err() {
+            return Ok(());
+        }
+        self.udp.insert(
+            key,
+            UdpEntry {
+                sender,
+                last_seen: std::time::Instant::now(),
+            },
+        );
+        spawn_udp_flow(
+            self.state.clone(),
+            self.outgoing.clone(),
+            self.fakeip.clone(),
+            self.dns_domains.clone(),
+            key,
+            receiver,
+        );
         Ok(())
     }
+}
 
-    /// 返回共享的 DNS 解析器；`dns` 配置变化时用新上游重建（热生效）。
-    fn shared_dns_resolver(&mut self) -> Arc<DnsResolver> {
-        // 统一走 AppState 的共享解析器：TUN 劫持与路由层按需解析共用缓存。
-        self.dns = self.state.dns_resolver();
-        Arc::clone(&self.dns)
-    }
-
-    /// 启动一个 UDP 会话任务：收发都在任务内完成。
-    ///
-    /// 路由规则与入站保持一致；目标端口为 53 的 DNS 查询由内置 DNS 内核
-    /// （`br_core::dns`）按配置的上游解析后本地应答，无法识别的报文或
-    /// 解析失败时回退直连转发到客户端原本查询的服务器。
-    async fn spawn_udp_flow(&mut self, key: UdpKey) -> Result<mpsc::UnboundedSender<Vec<u8>>> {
-        let target = key.destination;
-        let is_dns = target.port() == br_core::dns::DNS_PORT;
-
-        let mut upstream = if is_dns {
-            let resolver = self.shared_dns_resolver();
-            let fallback = bind_udp_any(target).await?;
-            UdpUpstream::Dns {
-                resolver,
-                fallback,
-                pending: None,
-                fakeip: self.fakeip.clone(),
-            }
-        } else {
-            // fake-ip：目标是假地址时还原成域名（路由按域名匹配，出站也用域名）。
-            let domain = self.fakeip_domain(target.ip());
-            let runtime = self.state.runtime();
-            // UDP 也反查进程名：TUN 捕获的源端点即应用 socket 本地端点，
-            // 这样 `process:` 规则在 TUN + UDP（游戏 / QUIC）下同样生效。
-            let process = lookup_tun_udp_process(key.source).await;
-            let action = runtime.router.route(&Target {
-                host: domain.as_deref(),
-                ip: Some(target.ip()),
-                port: target.port(),
-                process: process.as_deref(),
-            });
-            let node = runtime
-                .config
-                .nodes
-                .iter()
-                .find(|node| Some(node.name.as_str()) == runtime.config.selected.as_deref())
-                .cloned();
-            drop(runtime);
-            match action {
-                Action::Block => return Err(Error::protocol("tun udp target blocked")),
-                Action::Direct => {
-                    let socket = bind_udp_any(target).await?;
-                    UdpUpstream::Direct(socket)
-                }
-                Action::Proxy => {
-                    let node = node
-                        .ok_or_else(|| Error::not_found("no node selected for tun proxy"))?;
-                    let address = match &domain {
-                        Some(domain) => Address::Domain(domain.clone()),
-                        None => Address::Ip(target.ip()),
-                    };
-                    let stream = outbound::connect_udp(
-                        &node,
-                        &address,
-                        target.port(),
-                        Duration::from_secs(15),
-                    )
-                    .await?;
-                    UdpUpstream::Proxy(stream)
-                }
+/// 启动一个 UDP 会话任务：建立上游通道并收发报文。
+///
+/// 路由规则与入站保持一致；目标端口为 53 的 DNS 查询由内置 DNS 内核
+/// （`br_core::dns`）按配置的上游解析后本地应答，无法识别的报文或
+/// 解析失败时回退直连转发到客户端原本查询的服务器。
+fn spawn_udp_flow(
+    state: Arc<AppState>,
+    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+    fakeip: Option<Arc<Mutex<FakeIpPool>>>,
+    dns_domains: DnsDomainMap,
+    key: UdpKey,
+    mut payload_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) {
+    tokio::spawn(async move {
+        let mut upstream = match build_udp_upstream(&state, &fakeip, &dns_domains, &key).await {
+            Ok(upstream) => upstream,
+            Err(error) => {
+                br_core::debug!(
+                    "tun udp {} -> {} upstream failed: {error}",
+                    key.source,
+                    key.destination
+                );
+                return;
             }
         };
-
-        let (payload_tx, mut payload_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let outgoing = self.outgoing.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    payload = payload_rx.recv() => {
-                        let Some(payload) = payload else { break };
-                        if upstream.send(&payload).await.is_err() {
-                            break;
-                        }
+        loop {
+            tokio::select! {
+                payload = payload_rx.recv() => {
+                    let Some(payload) = payload else { break };
+                    if let Err(error) = upstream.send(&payload).await {
+                        br_core::debug!("tun udp send failed: {error}");
+                        break;
                     }
-                    reply = upstream.recv() => {
-                        let Ok(Some(reply)) = reply else { break };
-                        let packet = build_udp_reply(&key, &reply);
-                        if outgoing.send(packet).is_err() {
-                            break;
-                        }
+                }
+                reply = upstream.recv() => {
+                    let Ok(Some(reply)) = reply else { break };
+                    let packet = build_udp_reply(&key, &reply);
+                    if packet.is_empty() {
+                        continue;
+                    }
+                    if outgoing.send(packet).is_err() {
+                        break;
                     }
                 }
             }
+        }
+    });
+}
+
+/// 为一个 UDP 会话建立上游通道（DNS 劫持 / 直连 / 代理）。
+async fn build_udp_upstream(
+    state: &Arc<AppState>,
+    fakeip: &Option<Arc<Mutex<FakeIpPool>>>,
+    dns_domains: &DnsDomainMap,
+    key: &UdpKey,
+) -> Result<UdpUpstream> {
+    let target = key.destination;
+    if target.port() == br_core::dns::DNS_PORT {
+        let fallback = bind_udp_any(target).await?;
+        return Ok(UdpUpstream::Dns {
+            state: state.clone(),
+            fallback,
+            pending: None,
+            fakeip: fakeip.clone(),
+            domains: Some(dns_domains.clone()),
         });
-        Ok(payload_tx)
+    }
+    // 目标是假地址或 DNS 解析过的地址时还原成域名（路由按域名匹配）。
+    let domain = domain_for(fakeip, dns_domains, target.ip());
+    let runtime = state.runtime();
+    // UDP 也反查进程名：TUN 捕获的源端点即应用 socket 本地端点，
+    // 这样 `process:` 规则在 TUN + UDP（游戏 / QUIC）下同样生效。
+    let process = lookup_tun_udp_process(key.source).await;
+    let action = if is_local_target(target.ip()) {
+        Action::Direct
+    } else {
+        runtime.router.route(&Target {
+            host: domain.as_deref(),
+            ip: Some(target.ip()),
+            port: target.port(),
+            process: process.as_deref(),
+        })
+    };
+    let node = runtime
+        .config
+        .nodes
+        .iter()
+        .find(|node| Some(node.name.as_str()) == runtime.config.selected.as_deref())
+        .cloned();
+    drop(runtime);
+    match action {
+        Action::Block => Err(Error::protocol("tun udp target blocked")),
+        Action::Direct => {
+            let socket = bind_udp_any(target).await?;
+            Ok(UdpUpstream::Direct(socket))
+        }
+        Action::Proxy => {
+            let node = node.ok_or_else(|| Error::not_found("no node selected for tun proxy"))?;
+            let address = match &domain {
+                Some(domain) => Address::Domain(domain.clone()),
+                None => Address::Ip(target.ip()),
+            };
+            let stream = outbound::connect_udp(&node, &address, target.port(), Duration::from_secs(15))
+                .await?;
+            Ok(UdpUpstream::Proxy(stream))
+        }
+    }
+}
+
+/// 构造一个用于回复的 TCP 流（只用到序号与地址，不建立上游连接）。
+fn make_flow(packet: &IpPacket, segment: &TcpSegment) -> TcpFlow {
+    new_flow(packet, segment, 0)
+}
+
+/// 按地址族创建 TCP 流状态机（v4 / v6）。
+fn new_flow(packet: &IpPacket, segment: &TcpSegment, initial_sequence: u32) -> TcpFlow {
+    if packet.protocol == IpProtocol::V6 {
+        TcpFlow::new_v6(
+            packet.source,
+            segment.source_port,
+            packet.destination,
+            segment.destination_port,
+            initial_sequence,
+        )
+    } else {
+        let mut source = [0u8; 4];
+        source.copy_from_slice(&packet.source[..4]);
+        let mut destination = [0u8; 4];
+        destination.copy_from_slice(&packet.destination[..4]);
+        TcpFlow::new(
+            source,
+            segment.source_port,
+            destination,
+            segment.destination_port,
+            initial_sequence,
+        )
+    }
+}
+
+/// 判断目标地址是否是「本机 / 保留段」（这类必须直连，不能送进远端节点）。
+fn is_local_target(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 0
+                || octets[0] == 10
+                || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31)
+                || (octets[0] == 192 && octets[1] == 168)
+                || octets[0] == 127
+                || (octets[0] == 169 && octets[1] == 254)
+                || octets[0] >= 224
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
     }
 }
 
@@ -589,12 +800,15 @@ enum UdpUpstream {
     /// DNS 劫持：可识别的 A / AAAA 查询由内核解析应答；其余报文或解析
     /// 失败时经 `fallback` 直连转发到客户端原本查询的服务器。
     Dns {
-        resolver: Arc<DnsResolver>,
+        /// 守护进程状态：按查询域名挑选解析器（respect-rules）。
+        state: Arc<AppState>,
         fallback: tokio::net::UdpSocket,
         /// 已构造待取走的应答报文。
         pending: Option<Vec<u8>>,
         /// Fake-IP 池（启用时存在）：A 查询直接答假 IP。
         fakeip: Option<Arc<Mutex<FakeIpPool>>>,
+        /// 解析结果记录（IP → 域名），供建连时还原域名。
+        domains: Option<DnsDomainMap>,
     },
 }
 
@@ -608,10 +822,11 @@ impl UdpUpstream {
                 .map(|_| ())
                 .map_err(|error| Error::Io(error).context("tun udp direct send")),
             UdpUpstream::Dns {
-                resolver,
+                state,
                 fallback,
                 pending,
                 fakeip,
+                domains,
             } => {
                 match br_core::dns::parse_query(payload) {
                     Some(query) => {
@@ -636,6 +851,9 @@ impl UdpUpstream {
                             }
                         }
                         let want_ipv6 = query.qtype == br_core::dns::QTYPE_AAAA;
+                        // 按域名选解析器：直连域名直连解析，代理域名走代理解析。
+                        let resolver = state.dns_resolver_for(&query.domain);
+                        let via = if resolver.is_direct_transport() { "direct" } else { "proxy" };
                         match resolver.resolve(&query.domain).await {
                             Ok(records) => {
                                 let matched: Vec<std::net::IpAddr> = records
@@ -646,6 +864,30 @@ impl UdpUpstream {
                                     // 记录类型不匹配（如只有 AAAA 却问 A）：回退直连。
                                     fallback_send(fallback, payload).await
                                 } else {
+                                    // 国内域名解析出来的 IP 记成「国内 IP」——
+                                    // 内置表覆盖不到的段（腾讯云海外段等）也能直连。
+                                    if br_core::geoip::is_china_domain(&query.domain) {
+                                        for address in &matched {
+                                            br_core::geoip::learn_china_ip(*address);
+                                        }
+                                    }
+                                    // 记下「IP → 域名」，建连时好还原域名（域名规则在 TUN 下生效）。
+                                    if let Some(domains) = domains {
+                                        let now = std::time::Instant::now();
+                                        let mut guard = match domains.lock() {
+                                            Ok(guard) => guard,
+                                            Err(poisoned) => poisoned.into_inner(),
+                                        };
+                                        for address in &matched {
+                                            guard.insert(*address, (query.domain.clone(), now));
+                                        }
+                                    }
+                                    br_core::info!(
+                                        "dns {} via {} -> {:?}",
+                                        query.domain,
+                                        via,
+                                        matched
+                                    );
                                     *pending = Some(br_core::dns::build_response(&query, &matched));
                                     Ok(())
                                 }
@@ -952,16 +1194,20 @@ mod tests {
             tcp: HashMap::new(),
             udp: HashMap::new(),
             network: None,
-            dns: Arc::new(DnsResolver::new(Vec::new())),
+            dns_domains: Arc::new(Mutex::new(HashMap::new())),
             fakeip: Some(pool),
         };
         assert_eq!(
-            service.fakeip_domain(IpAddr::V4(address)),
+            domain_for(&service.fakeip, &service.dns_domains, IpAddr::V4(address)),
             Some("www.example.com".to_string())
         );
         // 非假地址没有映射。
         assert_eq!(
-            service.fakeip_domain(IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4))),
+            domain_for(
+                &service.fakeip,
+                &service.dns_domains,
+                IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4))
+            ),
             None
         );
     }
@@ -979,7 +1225,7 @@ mod tests {
             tcp: HashMap::new(),
             udp: HashMap::new(),
             network: None,
-            dns: Arc::new(DnsResolver::new(Vec::new())),
+            dns_domains: Arc::new(Mutex::new(HashMap::new())),
             fakeip: None,
         };
 
@@ -1004,7 +1250,6 @@ mod tests {
         };
         service
             .handle_packet(&syn.build())
-            .await
             .expect("handle syn");
         let syn_ack = parse_segment(&outgoing_rx.recv().await.expect("syn-ack"));
         assert_eq!(syn_ack.flags & tcp_flags::SYN, tcp_flags::SYN);
@@ -1024,7 +1269,6 @@ mod tests {
         );
         service
             .handle_packet(&ack.build())
-            .await
             .expect("handle ack");
         let ack_reply = parse_segment(&outgoing_rx.recv().await.expect("ack reply"));
         assert_eq!(ack_reply.flags & tcp_flags::ACK, tcp_flags::ACK);
@@ -1042,7 +1286,6 @@ mod tests {
         );
         service
             .handle_packet(&data.build())
-            .await
             .expect("handle data");
 
         // 4) 等待回显数据。

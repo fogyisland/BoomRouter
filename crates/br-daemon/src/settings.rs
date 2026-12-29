@@ -23,6 +23,7 @@ pub const HOT_FIELDS: &[&str] = &[
     "subscription",
     "selected",
     "dns",
+    "dns_domestic",
     "tun_bypass",
     "mode",
     "dns_proxy",
@@ -70,6 +71,8 @@ pub struct ConfigView {
     /// TUN 绕过网段（CIDR）：这些目标的流量直接走物理网卡，不进 TUN 设备。
     pub tun_bypass: Vec<String>,
     pub dns_servers: Vec<String>,
+    /// 国内 DNS 上游（直连解析 / Android VPN 交给系统的 DNS）。
+    pub dns_domestic: Vec<String>,
     pub config_path: String,
     pub profiles: Vec<String>,
     pub current_profile: String,
@@ -105,6 +108,7 @@ pub fn config_view(state: &AppState) -> ConfigView {
         bypass: config.bypass.clone(),
         tun_bypass: config.tun_bypass.clone(),
         dns_servers: config.dns_servers.clone(),
+        dns_domestic: config.dns_domestic.clone(),
         config_path: state.config_path.display().to_string(),
         profiles: list_profiles(state).unwrap_or_default(),
         current_profile: state.current_profile().to_string(),
@@ -209,7 +213,7 @@ fn validate_hot_value(state: &AppState, key: &str, value: &str) -> Result<()> {
             // 逗号/空白分隔的 CIDR 列表；空值表示清空。
             parse_tun_bypass_list(value)?;
         }
-        "dns" => {
+        "dns" | "dns_domestic" => {
             // 逗号分隔的上游列表；空值表示清空（回退内置默认）。
             for server in parse_dns_servers(value)? {
                 if server.parse::<std::net::IpAddr>().is_err() {
@@ -286,6 +290,9 @@ fn apply_hot_value(config: &mut Config, key: &str, value: &str) {
         }
         "dns" => {
             config.dns_servers = parse_dns_servers(value).unwrap_or_default();
+        }
+        "dns_domestic" => {
+            config.dns_domestic = parse_dns_servers(value).unwrap_or_default();
         }
         "tun_bypass" => {
             config.tun_bypass = parse_tun_bypass_list(value).unwrap_or_default();

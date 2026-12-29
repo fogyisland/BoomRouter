@@ -1042,6 +1042,11 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         .iter()
         .map(|item| json::string(item))
         .collect();
+    let dns_domestic: Vec<String> = view
+        .dns_domestic
+        .iter()
+        .map(|item| json::string(item))
+        .collect();
     let profiles: Vec<String> = view
         .profiles
         .iter()
@@ -1050,7 +1055,7 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
     let body = format!(
         "{{\"listen\":{},\"api\":{},\"tun\":{},\"ipv6\":{},\"mode\":{},\"dns_proxy\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\
 \"strategy\":{},\"subscription\":{},\"selected\":{},\"rules\":[{}],\"process_rules\":[{}],\
-\"bypass\":[{}],\"tun_bypass\":[{}],\"dns_servers\":[{}],\"config_path\":{},\"current_profile\":{},\"profiles\":[{}]}}",
+\"bypass\":[{}],\"tun_bypass\":[{}],\"dns_servers\":[{}],\"dns_domestic\":[{}],\"config_path\":{},\"current_profile\":{},\"profiles\":[{}]}}",
         json::string(&view.listen),
         json::string(&view.api),
         view.tun,
@@ -1068,6 +1073,7 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         bypass.join(","),
         tun_bypass.join(","),
         dns_servers.join(","),
+        dns_domestic.join(","),
         json::string(&view.config_path),
         json::string(&view.current_profile),
         profiles.join(","),

@@ -141,6 +141,8 @@ pub enum Matcher {
     Process(String),
     /// 按内置国家地址段匹配（当前仅支持 `geoip:cn`，数据见 [`crate::geoip`]）
     GeoCn,
+    /// 按内置中国域名库匹配（当前仅支持 `geosite:cn`，数据见 [`crate::geoip`]）
+    GeoSiteCn,
 }
 
 impl Matcher {
@@ -200,6 +202,15 @@ impl Matcher {
                     )))
                 }
             }
+            "geosite" => {
+                if value.eq_ignore_ascii_case("cn") {
+                    Ok(Matcher::GeoSiteCn)
+                } else {
+                    Err(Error::unsupported(format!(
+                        "route matcher {text:?}: only geosite:cn is supported"
+                    )))
+                }
+            }
             other => Err(Error::unsupported(format!(
                 "route matcher kind {other:?} is not supported"
             ))),
@@ -216,6 +227,7 @@ impl Matcher {
                         && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
             }
             Matcher::DomainKeyword(keyword) => host.contains(keyword.as_str()),
+            Matcher::GeoSiteCn => crate::geoip::is_china_domain(host),
             Matcher::Ip(_) | Matcher::Port { .. } | Matcher::Process(_) | Matcher::GeoCn => false,
         }
     }
@@ -262,6 +274,7 @@ impl fmt::Display for Matcher {
             Matcher::Port { start, end } => write!(f, "port:{start}-{end}"),
             Matcher::Process(value) => write!(f, "process:{value}"),
             Matcher::GeoCn => write!(f, "geoip:cn"),
+            Matcher::GeoSiteCn => write!(f, "geosite:cn"),
         }
     }
 }
@@ -373,7 +386,10 @@ impl Router {
         self.rules.iter().any(|rule| {
             matches!(
                 rule.matcher,
-                Matcher::DomainFull(_) | Matcher::DomainSuffix(_) | Matcher::DomainKeyword(_)
+                Matcher::DomainFull(_)
+                    | Matcher::DomainSuffix(_)
+                    | Matcher::DomainKeyword(_)
+                    | Matcher::GeoSiteCn
             )
         })
     }
@@ -393,7 +409,10 @@ impl Router {
         }
         for rule in &self.rules {
             let hit = match &rule.matcher {
-                Matcher::DomainFull(_) | Matcher::DomainSuffix(_) | Matcher::DomainKeyword(_) => {
+                Matcher::DomainFull(_)
+                | Matcher::DomainSuffix(_)
+                | Matcher::DomainKeyword(_)
+                | Matcher::GeoSiteCn => {
                     host.as_deref()
                         .map(|value| rule.matcher.matches_domain(value))
                         .unwrap_or(false)
@@ -535,8 +554,10 @@ mod tests {
             Matcher::parse("regexp:.*\\.cn$"),
             Err(Error::Unsupported(_))
         ));
+        // geosite:cn 是内置中国域名库（支持），其它地区不支持。
+        assert_eq!(Matcher::parse("geosite:cn").unwrap(), Matcher::GeoSiteCn);
         assert!(matches!(
-            Matcher::parse("geosite:cn"),
+            Matcher::parse("geosite:jp"),
             Err(Error::Unsupported(_))
         ));
         assert!(matches!(

@@ -113,6 +113,11 @@ pub fn generate(rules: &[Rule], bypass: &[String], default_action: Action, proxy
             Matcher::GeoCn => {
                 script.push_str("  // geoip: rule skipped: PAC cannot evaluate server-side geo tables.\n");
             }
+            Matcher::GeoSiteCn => {
+                script.push_str(
+                    "  // geosite: rule skipped: PAC cannot evaluate the server-side domain table.\n",
+                );
+            }
         }
     }
     script.push_str(&format!(

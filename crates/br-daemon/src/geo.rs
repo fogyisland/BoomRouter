@@ -14,21 +14,12 @@ use std::collections::BTreeMap;
 /// 避免「规则判定」与「PAC 脚本判定」两套表漂移。
 const CHINA_IPV4_LIST: &str = br_core::geoip::CHINA_IPV4_LIST;
 
-/// GEO 模式直连的常见中国域名后缀（裸域名，生成脚本时补点号边界）。
-const CHINA_DOMAIN_SUFFIXES: [&str; 79] = [
-    "cn", "baidu.com", "qq.com", "weibo.com", "weibo.cn", "sina.com.cn", "sina.cn", "taobao.com",
-    "tmall.com", "alipay.com", "alibaba.com", "jd.com", "163.com", "126.com", "netease.com",
-    "youdao.com", "bilibili.com", "bilivideo.com", "hdslb.com", "zhihu.com", "douyin.com",
-    "bytedance.com", "toutiao.com", "byteimg.com", "iqiyi.com", "youku.com", "sohu.com",
-    "sogou.com", "so.com", "360.cn", "qihoo.com", "360buyimg.com", "xiaomi.com", "mi.com",
-    "miui.com", "huawei.com", "tencent.com", "gtimg.com", "qpic.cn", "aliyun.com", "alicdn.com",
-    "taobaocdn.com", "meituan.com", "dianping.com", "ctrip.com", "qunar.com", "ele.me", "ke.com",
-    "lianjia.com", "58.com", "ganji.com", "csdn.net", "oschina.net", "cnblogs.com", "gitee.com",
-    "12306.cn", "10086.cn", "189.cn", "10010.com", "icbc.com.cn", "ccb.com", "abchina.com",
-    "boc.cn", "bocom.com", "psbc.com", "cmbchina.com", "aliyundrive.com", "alipan.com",
-    "douban.com", "doubanio.com", "xinhuanet.com", "people.com.cn", "chinadaily.com.cn",
-    "thepaper.cn", "ifeng.com", "acfun.cn", "kuaishou.com", "kugou.com", "xueqiu.com",
-];
+/// GEO 模式直连的中国域名库（约 10 万条后缀）。
+///
+/// 与内核规则 `geosite:cn` 共用 br-core 的同一份数据（避免「规则判定」与
+/// 「PAC 脚本判定」两套表漂移）。脚本里压成一个字符串 + 运行时建哈希表：
+/// 若直接写成数组字面量，每请求线性扫十万条会超时。
+use br_core::geoip::china_domain_suffixes;
 
 /// 生成 GEO 模式 PAC 脚本。
 ///
@@ -88,16 +79,19 @@ fn push_bypass_tables(script: &mut String, bypass: &[String]) {
     script.push_str("];\n");
 }
 
-/// 生成中国域名后缀表（全部带前导点，配合边界匹配）。
+/// 生成中国域名后缀表（`|` 分隔的紧凑字符串，运行时切成哈希表）。
+///
+/// 10 万条后缀写成 JS 数组字面量约 1.5 MB 且每请求线性扫描会超时；
+/// 压成一个字符串后 `isChinaDomain` 按标签数做几次哈希查找。
 fn push_domain_table(script: &mut String) {
-    script.push_str("var CN_SUFFIXES = [");
-    for (index, suffix) in CHINA_DOMAIN_SUFFIXES.iter().enumerate() {
+    script.push_str("var CN_SUFFIX_BLOB = \"");
+    for (index, suffix) in china_domain_suffixes().iter().enumerate() {
         if index > 0 {
-            script.push(',');
+            script.push('|');
         }
-        script.push_str(&format!("\".{suffix}\""));
+        script.push_str(suffix);
     }
-    script.push_str("];\n");
+    script.push_str("\";\nvar CN_SUFFIX_MAP = null;\n");
 }
 
 /// 把 CIDR 表按首段分桶后生成 JS 对象（var CN_IPS = {1:[net,mask,...],...};）。
@@ -125,10 +119,22 @@ fn push_helpers(script: &mut String, bypass: &[String]) {
     // 静态助手函数：无插值，直接原样输出（花括号无需转义）。
     script.push_str(
         r#"
+function chinaSuffixMap() {
+  if (CN_SUFFIX_MAP) return CN_SUFFIX_MAP;
+  var map = {};
+  var items = CN_SUFFIX_BLOB.split("|");
+  for (var i = 0; i < items.length; i++) map["." + items[i]] = 1;
+  CN_SUFFIX_MAP = map;
+  return map;
+}
 function isChinaDomain(host) {
-  for (var i = 0; i < CN_SUFFIXES.length; i++) {
-    var suffix = CN_SUFFIXES[i];
-    if (host.length >= suffix.length && host.indexOf(suffix, host.length - suffix.length) !== -1) return true;
+  var map = chinaSuffixMap();
+  var candidate = "." + host;
+  while (candidate.length > 1) {
+    if (map[candidate] === 1) return true;
+    var dot = candidate.indexOf(".", 1);
+    if (dot === -1) break;
+    candidate = candidate.slice(dot);
   }
   return false;
 }
@@ -297,8 +303,10 @@ mod tests {
         assert!(script.contains("var PROXY = \"PROXY 127.0.0.1:10810\";"));
         assert!(script.contains("function FindProxyForURL"));
         assert!(script.contains("var CN_IPS = {"));
-        // 域名表带点号边界。
-        assert!(script.contains(".baidu.com"));
+        // 域名库压成紧凑字符串（运行时建哈希表），且含国内域名。
+        assert!(script.contains("var CN_SUFFIX_BLOB = \""));
+        assert!(script.contains("baidu.com"));
+        assert!(script.contains("tencent-cloud.net"));
         // 分桶表中至少包含 1.x 与 223.x 两个桶（真实数据）。
         assert!(script.contains("1:["));
         assert!(script.contains("223:["));
@@ -328,7 +336,13 @@ mod tests {
         assert!(script.contains("if (isBypassDomain(host)) return DIRECT;"));
         assert!(script.contains("if (isBypassIp(ip)) return DIRECT;"));
         // 非法条目静默跳过。
-        assert!(!script.contains("bad"));
+        // 只看例外表：CN_SUFFIX_BLOB 是十万条域名，里面难免出现 "bad" 子串。
+        let suffix_line = script
+            .lines()
+            .find(|line| line.starts_with("var BYPASS_SUFFIXES = "))
+            .expect("BYPASS_SUFFIXES 声明缺失");
+        assert!(!suffix_line.contains("bad"), "非法例外条目未被过滤：{suffix_line}");
+        assert!(!table.contains("bad"), "非法 IP 例外未被过滤：{table}");
         // 例外判断必须先于中国域名判断（比较 FindProxyForURL 里的调用行）。
         let bypass_pos = script.find("if (isBypassDomain(host))").unwrap();
         let china_pos = script.find("if (isChinaDomain(host))").unwrap();

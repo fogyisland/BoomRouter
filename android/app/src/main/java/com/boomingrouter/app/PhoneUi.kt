@@ -35,6 +35,9 @@ class PhoneUi(
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
 
+    /** 分应用代理列表一次最多渲染多少行（应用太多时避免卡顿）。 */
+    private val appListLimit = 50
+
     private val root = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(UiKit.BG)
@@ -76,6 +79,10 @@ class PhoneUi(
         }
     }
     private val nodeSummary = UiKit.text(context, "", 12f, UiKit.MUTED)
+    /** 分应用代理：搜索框 / 摘要 / 列表容器。 */
+    private val appSearch = input("按应用名或包名筛选")
+    private val appSummary = UiKit.text(context, "", 12f, UiKit.MUTED)
+    private val appList = UiKit.column(context)
     private val subscriptionUrlInput = input("https://example.com/sub")
     private val subscriptionList = UiKit.column(context)
 
@@ -87,7 +94,8 @@ class PhoneUi(
 
     private val listenInput = input("127.0.0.1:10808")
     private val apiInput = input("127.0.0.1:9090")
-    private val dnsInput = input("留空表示使用系统 DNS")
+    private val dnsInput = input("国际 DNS，如 8.8.4.4,1.1.1.1")
+    private val domesticDnsInput = input("国内 DNS，如 223.5.5.5,114.114.114.114")
     private val subscriptionInput = input("订阅地址（可留空）")
     private val strategyManual = UiKit.button(context, "手动")
     private val strategyAuto = UiKit.button(context, "自动")
@@ -338,7 +346,20 @@ class PhoneUi(
         strategyManual.setOnClickListener { setStrategy("manual") }
         strategyAuto.setOnClickListener { setStrategy("auto") }
         basic.addView(UiKit.spaced(context, field("选路策略", strategyRow), top = 10))
-        basic.addView(UiKit.spaced(context, field("DNS 服务器", dnsInput), top = 10))
+        basic.addView(UiKit.spaced(context, field("国际 DNS（走代理时使用）", dnsInput), top = 10))
+        basic.addView(UiKit.spaced(context, field("国内 DNS（直连解析 / 系统 DNS）", domesticDnsInput), top = 10))
+        basic.addView(
+            UiKit.spaced(
+                context,
+                UiKit.text(
+                    context,
+                    "多个用逗号分隔；留空用内置默认（国内 223.5.5.5 等，国际 8.8.4.4 / 1.1.1.1）。境外使用时把国内 DNS 换成当地解析器。",
+                    12f,
+                    UiKit.MUTED,
+                ),
+                top = 4,
+            ),
+        )
         val dnsRow = UiKit.row(context)
         dnsRow.addView(dnsAuto, weight(1))
         dnsRow.addView(dnsOn, weight(1))
@@ -402,6 +423,34 @@ class PhoneUi(
         bypass.addView(UiKit.spaced(context, bypassRow, top = 8))
         column.addView(bypass)
 
+        // 分应用代理：银行 / 政务类 App 可单独直连（或反过来只让某些 App 走代理）。
+        val apps = UiKit.card(context)
+        apps.addView(UiKit.text(context, "分应用代理", 13f, UiKit.MUTED))
+        apps.addView(
+            UiKit.spaced(
+                context,
+                UiKit.text(
+                    context,
+                    "默认所有应用都进隧道。设为「直连」的应用不进隧道（银行 / 政务类会检测代理特征）；" +
+                        "只要有应用设为「走代理」，就切成「只有这些应用进隧道」。",
+                    12f,
+                    UiKit.MUTED,
+                ),
+                top = 4,
+            ),
+        )
+        apps.addView(UiKit.spaced(context, appSearch, top = 8))
+        apps.addView(UiKit.spaced(context, appSummary, top = 6))
+        apps.addView(UiKit.spaced(context, appList, top = 6))
+        appSearch.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {
+                loadAppRules()
+            }
+            override fun afterTextChanged(editable: android.text.Editable?) = Unit
+        })
+        column.addView(apps)
+
         val raw = UiKit.card(context)
         raw.addView(UiKit.text(context, "原始配置", 13f, UiKit.MUTED))
         raw.addView(UiKit.spaced(context, rawPath, top = 4))
@@ -417,6 +466,75 @@ class PhoneUi(
         )
         column.addView(raw)
         return column
+    }
+
+    /** 载入并渲染分应用代理列表。 */
+    private fun loadAppRules() {
+        val filter = appSearch.text.toString().trim()
+        val all = try {
+            AppRules.installedApps(context)
+        } catch (error: Exception) {
+            emptyList()
+        }
+        val matched = if (filter.isEmpty()) {
+            all
+        } else {
+            all.filter {
+                it.label.contains(filter, ignoreCase = true) ||
+                    it.packageName.contains(filter, ignoreCase = true)
+            }
+        }
+        val directCount = all.count { it.mode == AppRules.MODE_DIRECT }
+        val proxyCount = all.count { it.mode == AppRules.MODE_PROXY }
+        appSummary.text = "共 ${all.size} 个应用 · 直连 ${directCount} · 强制走代理 ${proxyCount}" +
+            if (matched.size > appListLimit) " · 显示前 ${appListLimit} 个" else ""
+
+        appList.removeAllViews()
+        for (entry in matched.take(appListLimit)) {
+            appList.addView(appRuleRow(entry))
+        }
+        if (matched.isEmpty()) {
+            appList.addView(
+                UiKit.text(
+                    context,
+                    if (all.isEmpty()) "没有可设置的应用。" else "没有匹配的应用。",
+                    12f,
+                    UiKit.MUTED,
+                ),
+            )
+        }
+    }
+
+    /** 一行分应用规则：应用名 + 默认 / 直连 / 走代理 三档。 */
+    private fun appRuleRow(entry: AppRules.AppEntry): View {
+        val row = UiKit.row(context).apply {
+            setPadding(0, UiKit.dp(context, 4), 0, UiKit.dp(context, 4))
+        }
+        val name = UiKit.text(context, entry.label, 14f, UiKit.TEXT)
+        name.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        row.addView(name)
+        val options = UiKit.row(context)
+        val buttons = mutableMapOf<String, android.widget.TextView>()
+        for (pair in listOf(
+            AppRules.MODE_DEFAULT to "默认",
+            AppRules.MODE_DIRECT to "直连",
+            AppRules.MODE_PROXY to "代理",
+        )) {
+            val mode = pair.first
+            val button = UiKit.button(context, pair.second)
+            buttons[mode] = button
+            button.setOnClickListener {
+                AppRules.setMode(context, entry.packageName, mode)
+                loadAppRules()
+            }
+            options.addView(button)
+        }
+        row.addView(options)
+        // 高亮当前模式。
+        for (pair in buttons) {
+            pair.value.setTextColor(if (pair.key == entry.mode) UiKit.ACCENT else UiKit.TEXT)
+        }
+        return row
     }
 
     private fun buildNav() {
@@ -487,6 +605,9 @@ class PhoneUi(
             icon.setTextColor(if (active) UiKit.ACCENT else UiKit.MUTED)
             icon.background = if (active) UiKit.rounded(0x334C8DFF.toInt(), null, 10) else null
             navLabels[name]?.setTextColor(if (active) UiKit.ACCENT else UiKit.MUTED)
+        }
+        if (key == "settings") {
+            loadAppRules()
         }
         refreshOnce()
     }
@@ -862,6 +983,11 @@ class PhoneUi(
             val text = (0 until servers.length()).joinToString(",") { servers.optString(it) }
             dnsInput.setText(text)
         }
+        if (!domesticDnsInput.hasFocus()) {
+            val servers = config.optJSONArray("dns_domestic") ?: JSONArray()
+            val text = (0 until servers.length()).joinToString(",") { servers.optString(it) }
+            domesticDnsInput.setText(text)
+        }
         if (!subscriptionInput.hasFocus()) {
             subscriptionInput.setText(config.optString("subscription"))
         }
@@ -956,6 +1082,7 @@ class PhoneUi(
     private fun saveBasic() {        val listen = listenInput.text.toString().trim()
         val api = apiInput.text.toString().trim()
         val dns = dnsInput.text.toString().trim()
+        val domesticDns = domesticDnsInput.text.toString().trim()
         action("保存中…") {
             if (listen.isNotEmpty()) {
                 DaemonApi.post(context, "/listen/set?address=" + encode(listen))
@@ -963,9 +1090,9 @@ class PhoneUi(
             if (api.isNotEmpty()) {
                 DaemonApi.post(context, "/config/set?key=api&value=" + encode(api))
             }
-            if (dns.isNotEmpty()) {
-                DaemonApi.post(context, "/config/set?key=dns&value=" + encode(dns))
-            }
+            // 空值也要发：清空配置后回退内置默认。
+            DaemonApi.post(context, "/config/set?key=dns&value=" + encode(dns))
+            DaemonApi.post(context, "/config/set?key=dns_domestic&value=" + encode(domesticDns))
         }
     }
 
