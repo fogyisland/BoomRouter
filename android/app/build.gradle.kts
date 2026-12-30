@@ -11,8 +11,8 @@ android {
         applicationId = "com.boomingrouter.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         ndk {
             // 预编译的 Rust 动态库支持的 ABI
