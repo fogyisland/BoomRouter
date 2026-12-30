@@ -11,6 +11,7 @@
     logs: ['日志', '内存环形缓冲实时日志'],
     settings: ['设置', '系统集成与配置维护'],
     help: ['使用帮助', '连接架构图解、导入方式与全协议示例'],
+    about: ['关于', '项目介绍与支持作者'],
   };
   // Android 壳层注入的原生桥（桌面浏览器里不存在）。
   const ANDROID_BRIDGE = (typeof BoomingAndroid !== 'undefined') ? BoomingAndroid : null;
@@ -198,7 +199,10 @@
     const data = await api('/status');
     state.status = data;
     state.startedAt = Date.now() - Number(data.uptime_secs || 0) * 1000;
-    $('version').textContent = 'v' + data.version;
+    const versionText = 'v' + data.version;
+    $('version').textContent = versionText;
+    const aboutVersion = $('about-version');
+    if (aboutVersion) aboutVersion.textContent = versionText;
     $('health-dot').className = 'dot ok';
     $('side-status').textContent = '运行中';
     $('pill-strategy').textContent = data.strategy === 'auto' ? '自动选路' : '手动选路';
@@ -1597,9 +1601,10 @@
         const target = $(button.dataset.copyTarget);
         if (target) {
           const text = target.textContent || '';
+          const copiedText = target.tagName === 'CODE' ? '已复制示例到剪贴板' : '已复制到剪贴板';
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(text).then(
-              () => toast('已复制示例到剪贴板'),
+              () => toast(copiedText),
               () => toast('复制失败，请手动选中复制', true),
             );
           } else {
@@ -1695,8 +1700,8 @@
     document.addEventListener('keydown', (event) => {
       const tag = (event.target && event.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.ctrlKey || event.metaKey || event.altKey) return;
-      const views = ['overview', 'nodes', 'connections', 'logs', 'settings', 'help'];
-      if (event.key >= '1' && event.key <= '6') { switchView(views[Number(event.key) - 1]); return; }
+      const views = ['overview', 'nodes', 'connections', 'logs', 'settings', 'help', 'about'];
+      if (event.key >= '1' && event.key <= '7') { switchView(views[Number(event.key) - 1]); return; }
       if (event.key === 't' || event.key === 'T') { toggleTheme(); return; }
       if (event.key === 'r' || event.key === 'R') { tick(true); toast('已刷新'); return; }
       if (event.key === '/') {

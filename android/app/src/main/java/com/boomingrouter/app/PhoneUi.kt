@@ -2,9 +2,13 @@ package com.boomingrouter.app
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -17,10 +21,21 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.Executors
 
+/** 项目仓库地址（关于页外链与复制）。 */
+private const val ABOUT_REPO = "https://github.com/fogyisland/BoomRouter"
+
+/** 作者信息（与桌面端 / Web 面板保持一致）。 */
+private const val ABOUT_AUTHOR = "fogyisland (10853913@qq.com)"
+
+/** 日志标签（与 Activity 保持一致）。 */
+private const val TAG = "BoomingRouter"
+
 /**
- * 手机端原生界面：状态 / 节点 / 日志 / 设置 四个页面。
+ * 手机端原生界面：状态 / 节点 / 日志 / 设置 / 关于 五个页面。
  *
  * 数据全部来自内置守护进程的控制接口（与 Web 面板同一套端点），
  * 不加载任何网页；后台线程轮询、主线程刷新。
@@ -114,6 +129,16 @@ class PhoneUi(
     }
     private val rawToggle = UiKit.button(context, "展开编辑")
     private val rawPath = UiKit.text(context, "", 11f, UiKit.MUTED)
+    /** 关于页：版本号与微信赞赏收款码。 */
+    private val aboutVersion = UiKit.text(context, "-", 14f, UiKit.TEXT)
+    private val aboutQr = ImageView(context).apply {
+        adjustViewBounds = true
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        layoutParams = LinearLayout.LayoutParams(
+            UiKit.dp(context, 220),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+    }
 
     private var currentPage = "status"
     private var logSeq = 0L
@@ -189,6 +214,7 @@ class PhoneUi(
         pages["nodes"] = buildNodesPage()
         pages["logs"] = buildLogsPage()
         pages["settings"] = buildSettingsPage()
+        pages["about"] = buildAboutPage()
         for (page in pages.values) {
             pageHost.addView(page)
         }
@@ -551,6 +577,128 @@ class PhoneUi(
         return row
     }
 
+    private fun buildAboutPage(): View {
+        val column = UiKit.column(context).apply {
+            setPadding(UiKit.dp(context, 16), 0, UiKit.dp(context, 16), UiKit.dp(context, 24))
+        }
+
+        val info = UiKit.card(context)
+        info.addView(UiKit.text(context, "关于 BOOMRouter", 13f, UiKit.MUTED))
+        info.addView(
+            UiKit.spaced(
+                context,
+                UiKit.text(
+                    context,
+                    "轻量级全自研 Rust 代理客户端（Windows 桌面 / Linux 路由器 / Android）。",
+                    12f,
+                    UiKit.MUTED,
+                ),
+                top = 4,
+            ),
+        )
+        info.addView(
+            UiKit.spaced(
+                context,
+                field("项目名称", UiKit.text(context, "BOOMRouter", 14f, UiKit.TEXT, bold = true)),
+                top = 10,
+            ),
+        )
+        info.addView(UiKit.spaced(context, field("当前版本", aboutVersion), top = 10))
+        info.addView(
+            UiKit.spaced(
+                context,
+                field("作者", UiKit.text(context, ABOUT_AUTHOR, 14f, UiKit.TEXT)),
+                top = 10,
+            ),
+        )
+        info.addView(
+            UiKit.spaced(
+                context,
+                field("项目仓库", UiKit.text(context, ABOUT_REPO, 13f, UiKit.ACCENT)),
+                top = 10,
+            ),
+        )
+        info.addView(
+            UiKit.spaced(
+                context,
+                UiKit.button(context, "打开 GitHub 仓库", primary = true) { openExternal(ABOUT_REPO) },
+                top = 10,
+            ),
+        )
+        column.addView(info)
+
+        val donate = UiKit.card(context)
+        donate.addView(UiKit.text(context, "支持与赞赏", 13f, UiKit.MUTED))
+        donate.addView(
+            UiKit.spaced(
+                context,
+                UiKit.text(
+                    context,
+                    "如果 BOOMRouter 对你有帮助，欢迎到 GitHub 点亮 Star，或通过微信小额赞赏支持作者持续维护。金额随意，心意最重要。",
+                    12f,
+                    UiKit.MUTED,
+                ),
+                top = 4,
+            ),
+        )
+        donate.addView(
+            UiKit.spaced(
+                context,
+                UiKit.button(context, "★ 去 GitHub Star 项目") { openExternal(ABOUT_REPO) },
+                top = 10,
+            ),
+        )
+        donate.addView(UiKit.spaced(context, aboutQr, top = 12))
+        donate.addView(
+            UiKit.spaced(
+                context,
+                UiKit.text(context, "微信赞赏 · 小额收款（微信扫一扫上方收款码）", 12f, UiKit.MUTED),
+                top = 8,
+            ),
+        )
+        column.addView(donate)
+        loadDonateQr()
+        return column
+    }
+
+    /** 后台加载微信赞赏码：从内置守护进程的 `/ui/wechat-pay.png` 拉取，失败只记日志不阻塞界面。 */
+    private fun loadDonateQr() {
+        worker.execute {
+            val bitmap = try {
+                val connection = URL(DaemonApi.baseUrl(context) + "/ui/wechat-pay.png")
+                    .openConnection() as HttpURLConnection
+                connection.connectTimeout = 4000
+                connection.readTimeout = 8000
+                try {
+                    if (connection.responseCode == HttpURLConnection.HTTP_OK) {
+                        connection.inputStream.use { BitmapFactory.decodeStream(it) }
+                    } else {
+                        Log.w(TAG, "donate qr http ${connection.responseCode}")
+                        null
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+            } catch (error: Exception) {
+                Log.w(TAG, "failed to load donate qr", error)
+                null
+            }
+            if (bitmap != null) {
+                handler.post { aboutQr.setImageBitmap(bitmap) }
+            }
+        }
+    }
+
+    /** 用系统浏览器打开外部链接；没有可用浏览器时提示用户。 */
+    private fun openExternal(url: String) {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (error: Exception) {
+            Log.w(TAG, "failed to open external url: $url", error)
+            Toast.makeText(context, "无法打开链接：$url", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun buildNav() {
         // 底栏：顶部分隔线 + 略亮的底色，选中项用图标底色块标出（文字不用整条高亮）。
         // 注意分隔线必须放在**竖向**容器里：横向 LinearLayout 里 MATCH_PARENT 宽会把整行占满。
@@ -578,6 +726,7 @@ class PhoneUi(
             Triple("nodes", "≣", "节点"),
             Triple("logs", "≡", "日志"),
             Triple("settings", "⚙", "设置"),
+            Triple("about", "ℹ", "关于"),
         )) {
             itemsRow.addView(navItem(key, icon, label), weight(1))
         }
@@ -721,6 +870,7 @@ class PhoneUi(
             statusHint.text = "${modeLabel(status.optString("mode"))} · $strategy · " +
                 "监听 ${status.optString("listen")} · 节点 ${status.optInt("nodes")} / 规则 ${status.optInt("rules")}"
             statusNode.text = "v" + status.optString("version")
+            aboutVersion.text = "v" + status.optString("version")
             trafficMeta.text = "累计 上 ${UiKit.fmtBytes(snapshot.stats?.optLong("up") ?: 0)}" +
                 " · 下 ${UiKit.fmtBytes(snapshot.stats?.optLong("down") ?: 0)}" +
                 " · 配置代次 ${status.optInt("generation")}"

@@ -1,7 +1,13 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-30 18:20（**风险审计 P0/P1 修复轮**：系统代理备份/恢复 + 精确 PAC 判定 + JS 转义/配置校验
+> 最后更新：2026-12-30 21:55（**关于页与捐赠界面补齐轮**：Web 面板新增「关于」页（项目介绍/版本/仓库复制/微信赞赏码）
+> + 守护进程 `GET /ui/wechat-pay.png`（内嵌 PNG，ETag/304，免 token）+ Android 平板 WebView 外链交系统浏览器
+> + 手机原生界面新增「关于」页（版本/作者/仓库/赞赏码/外链））
+>
+> 上一次：2026-12-30 21:28（**平板 APK 重编与安装**：三 ABI `.so` + APK 重打 + `Up/` 同步）
+>
+> 上一次：2026-12-30 18:20（**风险审计 P0/P1 修复轮**：系统代理备份/恢复 + 精确 PAC 判定 + JS 转义/配置校验
 > + TUN 路由回滚 + 协议栈 8 项修复 + 后台任务监督 + relay 票据一次性/空 token 拒绝 + console XFF/备份路径收紧）
 >
 > 上一次：2026-12-30 15:10（**品牌 Logo 换新轮**：青→蓝→紫渐变圆角底 + 白色「多路汇聚 → 加速箭头」路由标记
@@ -135,6 +141,25 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-30 · 关于页与捐赠界面补齐轮（平板 Web 面板 + 手机原生界面）
+
+- **Web 面板（`crates/br-daemon/src/ui.html|ui.css|ui.js`）**：新增「关于」导航项（快捷键 7），
+  展示项目名称 / 当前版本 / 作者 / 项目仓库（含复制地址）与「支持与赞赏」（GitHub Star 链接 + 微信赞赏码）。
+  `ui.js` 复制按钮按目标标签区分提示文案（CODE=示例，其余=已复制到剪贴板）。
+- **赞赏码服务端（`api.rs` + `crates/br-daemon/assets/wechat-pay.png`）**：`Response` 新增 `binary` 字段，
+  新增 `GET /ui/wechat-pay.png`（`image/png`，内嵌 PNG 字节，ETag/304 复用）；加入免鉴权 `is_public`
+  白名单（`<img src>` 无法带 token）。新增单测 `donate_qr_asset_serves_png_bytes_with_etag_reuse`。
+- **Android**：`MainActivity.kt` 的 `PanelWebViewClient` 把非本机 http/https 外链交给系统浏览器（原为直接拦截）；
+  `PhoneUi.kt` 新增「关于」底栏页（项目信息、版本随 `/status` 更新、后台从 `http://<api>/ui/wechat-pay.png`
+  拉取收款码、GitHub 链接用 `Intent.ACTION_VIEW` 打开）。
+- **产物**：三架构 Linux 路由器 musl（`build-router.sh`）+ 三 ABI Android `.so`（`build-android.ps1`）+
+  APK（`dist\android\BOOMRouter.apk`，31,448,107 字节，21:43:42）+ `package.ps1 -Direct` 全门禁通过，
+  `Up/` → **2026/12/30 21:50:25，52 文件 / 168.3 MB**。
+- **安装验证**：`adb install -r Up\Android\BOOMRouter.apk` 到平板 `30481af8`（24018RPACC）成功；
+  启动后切到「关于」页确认项目信息与微信赞赏码正常显示（截图核对）。
+  注意：Windows 本机部署目录 `D:\BoomingRouter\` 本轮未覆盖（仅同步 `Up/`，未重启 daemon / 未动系统代理）。
+- **遗留**：`D:\BoomingRouter\` 三 exe 仍为上轮版本，需要时按「覆盖安装顺序」更新。
 
 ### 2026-12-30 · 风险审计 P0/P1 修复轮（安全与健壮性加固）
 

@@ -22,6 +22,7 @@
       <button type="button" data-view="logs"><i aria-hidden="true">≡</i>日志<kbd aria-hidden="true">4</kbd></button>
       <button type="button" data-view="settings"><i aria-hidden="true">⚙</i>设置<kbd aria-hidden="true">5</kbd></button>
       <button type="button" data-view="help"><i aria-hidden="true">?</i>帮助<kbd aria-hidden="true">6</kbd></button>
+      <button type="button" data-view="about"><i aria-hidden="true">ℹ</i>关于<kbd aria-hidden="true">7</kbd></button>
     </nav>
     <div class="side-foot">
       <div class="side-line"><span class="dot" id="health-dot"></span><span id="side-status">连接中…</span></div>
@@ -551,6 +552,43 @@
             <div class="help-card">
               <h3>Gemini / Antigravity 地区评估</h3>
               <p>在节点页点击<strong>Gemini 评估</strong>，内核会通过各节点实际探测出口地区与 Google 后端位置资格，并在节点行展示结果，避免仅测 TCP 延迟导致登录后提示地区不支持。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-about">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>关于 BOOMRouter</h2>
+            <span class="muted">轻量级全自研 Rust 代理客户端（Windows 桌面 / Linux 路由器 / Android）</span>
+          </div>
+          <dl class="kv about-info">
+            <div><dt>项目名称</dt><dd>BOOMRouter</dd></div>
+            <div><dt>当前版本</dt><dd id="about-version">-</dd></div>
+            <div><dt>作者</dt><dd>fogyisland (10853913@qq.com)</dd></div>
+            <div>
+              <dt>项目仓库</dt>
+              <dd>
+                <a id="about-repo" href="https://github.com/fogyisland/BoomRouter" target="_blank" rel="noopener">https://github.com/fogyisland/BoomRouter</a>
+                <button type="button" class="link" data-copy-target="about-repo">复制地址</button>
+              </dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>支持与赞赏</h2></div>
+          <p>如果 BOOMRouter 对你有帮助，欢迎到 GitHub 点亮 Star，或通过微信小额赞赏支持作者持续维护。</p>
+          <p>
+            <a class="about-star" href="https://github.com/fogyisland/BoomRouter" target="_blank" rel="noopener">★ 请帮我们去 GitHub Star 下项目</a>
+          </p>
+          <div class="about-donate">
+            <img src="/ui/wechat-pay.png" alt="微信赞赏收款码" width="220" height="220" loading="lazy">
+            <div>
+              <strong>微信赞赏 · 小额收款</strong>
+              <p class="muted">感谢支持开源维护，金额随意，心意最重要。微信扫一扫左侧收款码即可。</p>
+              <p class="muted">作者：fogyisland (10853913@qq.com)</p>
             </div>
           </div>
         </div>

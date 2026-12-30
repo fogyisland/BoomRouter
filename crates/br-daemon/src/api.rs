@@ -3,7 +3,7 @@
 //! 端点：
 //!
 //! - `GET /`：帮助文本
-//! - `GET /ui`、`/ui.css`、`/ui.js`：内嵌 Web 管理面板（带 ETag，可 304 复用缓存）
+//! - `GET /ui`、`/ui.css`、`/ui.js`、`/ui/wechat-pay.png`：内嵌 Web 管理面板与关于页赞赏码（带 ETag，可 304 复用缓存）
 //! - `GET /status`：进程、配置与策略概况
 //! - `GET /stats`：流量与连接统计
 //! - `GET /nodes`：节点列表、选中项与健康状态
@@ -57,10 +57,13 @@ const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(30);
 const UI_HTML: &str = include_str!("ui.html");
 const UI_CSS: &str = include_str!("ui.css");
 const UI_JS: &str = include_str!("ui.js");
+/// 关于页的微信赞赏收款码（与桌面端内嵌资源同一张图）。
+const UI_QR_PNG: &[u8] = include_bytes!("../assets/wechat-pay.png");
 
 static HTML_ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static CSS_ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static JS_ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static QR_ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 const HELP_TEXT: &str = "BOOMRouter control api\n\
 GET  /status\n\
@@ -69,6 +72,7 @@ GET  /nodes\n\
 GET  /connections                active tcp connections\n\
 GET  /ui                         web management panel\n\
 GET  /ui.css  /ui.js             panel assets (etag cached)\n\
+GET  /ui/wechat-pay.png          donate qr image (etag cached)\n\
 GET  /logs?since=<seq>&limit=<n>\n\
 GET  /history/logs?level=<level>&since_ms=<ms>&limit=<n>\n\
 GET  /history/traffic?since_secs=<sec>&until_secs=<sec>&limit=<n>\n\
@@ -186,6 +190,8 @@ struct Response {
     reason: &'static str,
     content_type: &'static str,
     body: String,
+    /// 二进制响应体（如 PNG 赞赏码）；为 `Some` 时忽略 `body`。
+    binary: Option<&'static [u8]>,
     etag: Option<&'static str>,
     cache_control: &'static str,
 }
@@ -197,6 +203,7 @@ impl Response {
             reason,
             content_type: "application/json; charset=utf-8",
             body,
+            binary: None,
             etag: None,
             cache_control: "no-store",
         }
@@ -208,6 +215,7 @@ impl Response {
             reason,
             content_type: "text/plain; charset=utf-8",
             body,
+            binary: None,
             etag: None,
             cache_control: "no-store",
         }
@@ -221,6 +229,7 @@ impl Response {
             reason: "OK",
             content_type: "application/x-ns-proxy-autoconfig",
             body,
+            binary: None,
             etag: None,
             cache_control: "no-store",
         }
@@ -238,6 +247,20 @@ impl Response {
             reason: "OK",
             content_type,
             body: body.to_string(),
+            binary: None,
+            etag: Some(etag),
+            cache_control: "no-cache",
+        }
+    }
+
+    /// 二进制内嵌静态资源（PNG 等）：响应体直接写字节，不做 UTF-8 转换。
+    fn binary_asset(content_type: &'static str, bytes: &'static [u8], etag: &'static str) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            content_type,
+            body: String::new(),
+            binary: Some(bytes),
             etag: Some(etag),
             cache_control: "no-cache",
         }
@@ -249,6 +272,7 @@ impl Response {
             reason: "Not Modified",
             content_type,
             body: String::new(),
+            binary: None,
             etag: Some(etag),
             cache_control: "no-cache",
         }
@@ -319,7 +343,11 @@ async fn handle_api(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> {
             return Ok(());
         }
         // /pac 是浏览器的 AutoConfigURL，无法携带 token；api 只监听回环地址，脚本仅含分流规则。
-        let is_public = matches!(request.path.as_str(), "/" | "/ui" | "/ui.css" | "/ui.js" | "/pac");
+        // /ui/wechat-pay.png 由 `<img src>` 直接加载，同样无法携带 token，且只是公开赞赏码图片。
+        let is_public = matches!(
+            request.path.as_str(),
+            "/" | "/ui" | "/ui.css" | "/ui.js" | "/ui/wechat-pay.png" | "/pac"
+        );
         let response = if !is_public && !is_authorized(&state, &request) {
             Response::error(401, "Unauthorized", "missing or invalid api token")
         } else {
@@ -655,6 +683,12 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
             UI_JS,
             &JS_ETAG,
         ),
+        ("GET", "/ui/wechat-pay.png") => binary_asset_response(
+            request,
+            "image/png",
+            UI_QR_PNG,
+            &QR_ETAG,
+        ),
         ("GET", "/status") => status_response(state, wants_text),
         ("GET", "/stats") => stats_response(state, wants_text),
         ("GET", "/pool") => pool_response(state, wants_text),
@@ -784,9 +818,19 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn asset_etag(slot: &'static std::sync::OnceLock<String>, content: &'static str) -> &'static str {
-    slot.get_or_init(|| format!("\"{:016x}\"", fnv1a64(content.as_bytes())))
+fn asset_etag(slot: &'static std::sync::OnceLock<String>, content: &[u8]) -> &'static str {
+    slot.get_or_init(|| format!("\"{:016x}\"", fnv1a64(content)))
         .as_str()
+}
+
+/// 判断请求的 `If-None-Match` 是否命中给定 ETag（兼容弱校验 `W/` 前缀与多值列表）。
+fn if_none_match_hits(request: &Request, etag: &str) -> bool {
+    request.header("if-none-match").is_some_and(|value| {
+        value.split(',').any(|part| {
+            let candidate = part.trim();
+            candidate == etag || candidate.trim_start_matches("W/") == etag
+        })
+    })
 }
 
 /// 静态资源响应：浏览器带 `If-None-Match` 且命中时返回 304，后续刷新只传几十字节头。
@@ -796,17 +840,25 @@ fn asset_response(
     body: &'static str,
     slot: &'static std::sync::OnceLock<String>,
 ) -> Response {
-    let etag = asset_etag(slot, body);
-    if let Some(value) = request.header("if-none-match") {
-        let matched = value.split(',').any(|part| {
-            let candidate = part.trim();
-            candidate == etag || candidate.trim_start_matches("W/") == etag
-        });
-        if matched {
-            return Response::not_modified(content_type, etag);
-        }
+    let etag = asset_etag(slot, body.as_bytes());
+    if if_none_match_hits(request, etag) {
+        return Response::not_modified(content_type, etag);
     }
     Response::asset(content_type, body, etag)
+}
+
+/// 二进制静态资源响应（带 ETag / 304 复用）。
+fn binary_asset_response(
+    request: &Request,
+    content_type: &'static str,
+    bytes: &'static [u8],
+    slot: &'static std::sync::OnceLock<String>,
+) -> Response {
+    let etag = asset_etag(slot, bytes);
+    if if_none_match_hits(request, etag) {
+        return Response::not_modified(content_type, etag);
+    }
+    Response::binary_asset(content_type, bytes, etag)
 }
 
 /// 把内部错误映射成 HTTP 响应。
@@ -3172,14 +3224,20 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+/// 响应实际写出的字节：二进制资源优先，否则取文本正文。
+fn response_payload(response: &Response) -> &[u8] {
+    response.binary.unwrap_or(response.body.as_bytes())
+}
+
 async fn write_response(stream: &mut TcpStream, response: Response, keep_alive: bool) -> Result<()> {
     let connection = if keep_alive { "keep-alive" } else { "close" };
+    let payload: &[u8] = response_payload(&response);
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nCache-Control: {}\r\n",
         response.status,
         response.reason,
         response.content_type,
-        response.body.len(),
+        payload.len(),
         connection,
         response.cache_control
     );
@@ -3188,9 +3246,9 @@ async fn write_response(stream: &mut TcpStream, response: Response, keep_alive: 
     }
     head.push_str("\r\n");
     // 头和体合并成一次写出，避免两次系统调用与小包。
-    let mut out = Vec::with_capacity(head.len() + response.body.len());
+    let mut out = Vec::with_capacity(head.len() + payload.len());
     out.extend_from_slice(head.as_bytes());
-    out.extend_from_slice(response.body.as_bytes());
+    out.extend_from_slice(payload);
     stream
         .write_all(&out)
         .await
@@ -3450,5 +3508,32 @@ mod tests {
         assert_eq!(text.content_type, "text/plain; charset=utf-8");
         assert!(text.body.contains("agent_id: br-abc"));
         assert!(text.body.contains("blocked_ports: 25,110"));
+    }
+
+    #[test]
+    fn donate_qr_asset_serves_png_bytes_with_etag_reuse() {
+        // 内嵌资源必须是合法 PNG（魔数 89 50 4E 47）。
+        assert!(UI_QR_PNG.len() > 1024);
+        assert_eq!(&UI_QR_PNG[..4], b"\x89PNG");
+
+        let request = parse_request("GET /ui/wechat-pay.png HTTP/1.1").unwrap();
+        let response = binary_asset_response(&request, "image/png", UI_QR_PNG, &QR_ETAG);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "image/png");
+        assert_eq!(response_payload(&response), UI_QR_PNG);
+        let etag = response.etag.expect("etag should be set");
+
+        // 带 If-None-Match 再请求：返回 304 且不带响应体。
+        let mut cached = parse_request("GET /ui/wechat-pay.png HTTP/1.1").unwrap();
+        cached
+            .headers
+            .push(("if-none-match".to_string(), etag.to_string()));
+        let not_modified = binary_asset_response(&cached, "image/png", UI_QR_PNG, &QR_ETAG);
+        assert_eq!(not_modified.status, 304);
+        assert!(response_payload(&not_modified).is_empty());
+
+        // 文本响应（含二进制字段为 None）仍走原文本正文。
+        let text = Response::text(200, "OK", "hello".to_string());
+        assert_eq!(response_payload(&text), b"hello");
     }
 }

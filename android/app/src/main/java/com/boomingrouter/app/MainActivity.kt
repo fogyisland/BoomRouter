@@ -297,11 +297,24 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 面板的 WebView 客户端：只允许访问本机控制接口，外链一律拦截。 */
+    /** 面板的 WebView 客户端：本机控制接口内部跳转，外链（如关于页 GitHub 仓库）交给系统浏览器。 */
     private inner class PanelWebViewClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-            val host = request.url.host ?: return true
-            return !(host == "127.0.0.1" || host == "localhost" || host == "::1")
+            val uri = request.url
+            val host = uri.host
+            if (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+                return false
+            }
+            val scheme = uri.scheme?.lowercase()
+            if (scheme == "http" || scheme == "https") {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, uri))
+                } catch (error: Exception) {
+                    Log.w(TAG, "failed to open external url: $uri", error)
+                    Toast.makeText(this@MainActivity, "无法打开链接：$uri", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return true
         }
 
         override fun onPageFinished(view: WebView, url: String) {
