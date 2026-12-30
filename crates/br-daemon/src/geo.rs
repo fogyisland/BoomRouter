@@ -34,7 +34,10 @@ pub fn generate_geo(proxy: &str, bypass: &[String]) -> String {
     let mut script = String::with_capacity(160 * 1024);
     script.push_str("// BOOMRouter GEO PAC script (auto-generated, do not edit)\n");
     script.push_str("// China domains and China IPs go DIRECT; everything else goes through the proxy. User bypass entries always go DIRECT.\n");
-    script.push_str(&format!("var PROXY = \"PROXY {proxy}\";\n"));
+    script.push_str(&format!(
+        "var PROXY = \"PROXY {}\";\n",
+        crate::pac::escape_js_string(proxy)
+    ));
     script.push_str("var DIRECT = \"DIRECT\";\n");
     push_bypass_tables(&mut script, bypass);
     push_domain_table(&mut script);
@@ -67,7 +70,7 @@ fn push_bypass_tables(script: &mut String, bypass: &[String]) {
         if index > 0 {
             script.push(',');
         }
-        script.push_str(&format!("\".{suffix}\""));
+        script.push_str(&format!("\".{}\"", crate::pac::escape_js_string(suffix)));
     }
     script.push_str("];\n");
     // 扁平数组：[net0, mask0, net1, mask1, ...]。
@@ -295,7 +298,9 @@ function inChina(ip) {
 function isBypassDomain(host) {
   for (var i = 0; i < BYPASS_SUFFIXES.length; i++) {
     var suffix = BYPASS_SUFFIXES[i];
-    if (host.length >= suffix.length && host.indexOf(suffix, host.length - suffix.length) !== -1) return true;
+    // Suffix has a leading dot (".example.com"): match both apex and subdomains.
+    if (host === suffix.slice(1)) return true;
+    if (host.length > suffix.length && host.indexOf(suffix, host.length - suffix.length) === host.length - suffix.length) return true;
   }
   return false;
 }

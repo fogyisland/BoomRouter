@@ -252,10 +252,31 @@ fn deregister(state: &Arc<ControlState>, headers: &[(String, String)], body: &[u
     }
 }
 
-/// 节点列表（面向普通客户端）。
+/// 客户端接口（/relay/nodes、/relay/tickets）的鉴权前置检查。
+///
+/// `api_token` 为空时直接拒绝：空令牌意味着任何人都能签发隧道票据，
+/// 必须在 relay 配置里显式配置 `api_token` 后才允许对外提供客户端接口。
+fn reject_unauthenticated_client(
+    state: &ControlState,
+    headers: &[(String, String)],
+) -> Option<Response> {
+    if state.api_token.is_empty() {
+        return Some(Response::error(
+            401,
+            "Unauthorized",
+            "api_token is not configured on the relay; client endpoints are disabled",
+        ));
+    }
+    if !authorized(headers, &state.api_token) {
+        return Some(Response::error(401, "Unauthorized", "invalid api token"));
+    }
+    None
+}
+
+/// 节点列表（面向普通客户端）：未配置 api_token 时关闭该端点（不能裸奔）。
 fn nodes(state: &Arc<ControlState>, headers: &[(String, String)]) -> Response {
-    if !state.api_token.is_empty() && !authorized(headers, &state.api_token) {
-        return Response::error(401, "Unauthorized", "invalid api token");
+    if let Some(response) = reject_unauthenticated_client(state, headers) {
+        return response;
     }
     let entries = state.registry.list();
     let items: Vec<String> = entries
@@ -279,10 +300,10 @@ fn nodes(state: &Arc<ControlState>, headers: &[(String, String)]) -> Response {
     )
 }
 
-/// 签发隧道票据。
+/// 签发隧道票据：未配置 api_token 时关闭该端点（不能裸奔）。
 fn issue_ticket(state: &Arc<ControlState>, headers: &[(String, String)], body: &[u8]) -> Response {
-    if !state.api_token.is_empty() && !authorized(headers, &state.api_token) {
-        return Response::error(401, "Unauthorized", "invalid api token");
+    if let Some(response) = reject_unauthenticated_client(state, headers) {
+        return response;
     }
     let value = match parse_json(body) {
         Ok(value) => value,
@@ -818,13 +839,33 @@ mod tests {
     }
 
     #[test]
+    fn client_endpoints_are_disabled_without_api_token() {
+        let registry = Arc::new(Registry::new(None, 120, 8).unwrap());
+        let state = Arc::new(ControlState {
+            registry,
+            tickets: Arc::new(TicketIssuer::new("0123456789abcdef")),
+            agent_token: "agent-secret".to_string(),
+            api_token: String::new(),
+            tunnel_address: "0.0.0.0:9443".to_string(),
+            tunnel_tls_sha256: String::new(),
+        });
+        let headers = vec![("Authorization".to_string(), "Bearer anything".to_string())];
+        let body = br#"{"target":"example.com:80"}"#.to_vec();
+        // 未配置 api_token：即使带了任意令牌也拒绝，避免匿名签发票据。
+        assert_eq!(nodes(&state, &[]).status, 401);
+        assert_eq!(nodes(&state, &headers).status, 401);
+        assert_eq!(issue_ticket(&state, &[], &body).status, 401);
+        assert_eq!(issue_ticket(&state, &headers, &body).status, 401);
+    }
+
+    #[test]
     fn issue_ticket_embeds_client_tag_and_admin_clients_reports_usage() {
         let registry = Arc::new(Registry::new(None, 120, 8).unwrap());
         let state = Arc::new(ControlState {
             registry: registry.clone(),
             tickets: Arc::new(TicketIssuer::new("0123456789abcdef")),
             agent_token: "agent-secret".to_string(),
-            api_token: String::new(),
+            api_token: "agent-secret".to_string(),
             tunnel_address: "0.0.0.0:9443".to_string(),
             tunnel_tls_sha256: String::new(),
         });

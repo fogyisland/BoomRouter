@@ -349,6 +349,8 @@ impl DnsResolver {
                 if let Ok(mut addresses) = dv6 {
                     fallback.append(&mut addresses);
                 }
+                // 直连回落的答案同样要过滤废地址，避免把 0.0.0.0 / 127.0.0.1 写进缓存。
+                fallback.retain(|address| !is_unusable_address(address));
                 if !fallback.is_empty() {
                     self.store_cache(&domain, &fallback).await;
                     return Ok(fallback);
@@ -455,7 +457,11 @@ impl DnsResolver {
             };
             match parse_response(&buffer[..read], id, qtype) {
                 Some(records) if !records.is_empty() => return Ok(records),
-                Some(_) => return Err(Error::NotFound(format!("dns: no records for {domain}"))),
+                // NOERROR 但无答案（如 NXDOMAIN 以外的空响应 / 上游被劫持答空）：
+                // 继续试下一个上游，而不是直接把失败抛给上层。
+                Some(_) => {
+                    last_error = Error::NotFound(format!("dns: no records for {domain}"));
+                }
                 None => {
                     last_error = Error::Protocol(format!("dns: malformed response from {target}"));
                 }
@@ -517,7 +523,9 @@ impl DnsResolver {
             };
             match parse_response(&reply, id, qtype) {
                 Some(records) if !records.is_empty() => return Ok(records),
-                Some(_) => return Err(Error::NotFound(format!("dns: no records for {domain}"))),
+                Some(_) => {
+                    last_error = Error::NotFound(format!("dns: no records for {domain}"));
+                }
                 None => {
                     last_error = Error::Protocol("dns: malformed response from proxy".to_string());
                 }

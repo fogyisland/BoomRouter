@@ -88,7 +88,54 @@ impl Guard {
             .copied()
             .collect();
 
-        // 1) 删除已失效的路由，保留仍然需要的。
+        // 1) 先补装缺失的路由：任一失败就回滚本次新增的条目并返回错误，
+        //    原有路由（包括下一次刷新需要的旧条目）保持原样。
+        let mut added: Vec<BypassTarget> = Vec::new();
+        for target in &wanted {
+            if self
+                .bypass_routes
+                .iter()
+                .any(|(installed, _)| installed == target)
+            {
+                continue;
+            }
+            let outcome = match target.address {
+                IpAddr::V4(_) => self.add_bypass(*target),
+                IpAddr::V6(_) => self.add_bypass_v6(*target),
+            };
+            match outcome {
+                Ok(()) => added.push(*target),
+                Err(error) => {
+                    for rollback in added.drain(..) {
+                        if let Some(position) = self
+                            .bypass_routes
+                            .iter()
+                            .position(|(installed, _)| installed == &rollback)
+                        {
+                            let (_, route) = self.bypass_routes.remove(position);
+                            let code = unsafe { DeleteIpForwardEntry2(&route) };
+                            if code != WIN32_ERROR(0) {
+                                br_core::warn!(
+                                    "failed to roll back a bypass route: {}",
+                                    code.0
+                                );
+                            }
+                        }
+                        match rollback.address {
+                            IpAddr::V4(address) => {
+                                self.upstream_cache.remove(&address);
+                            }
+                            IpAddr::V6(address) => {
+                                self.ipv6_upstream_cache.remove(&address);
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        // 2) 再删除已失效的路由，保留仍然需要的。
         let installed = std::mem::take(&mut self.bypass_routes);
         let mut kept: Vec<(BypassTarget, MIB_IPFORWARD_ROW2)> = Vec::new();
         for (target, route) in installed {
@@ -99,31 +146,11 @@ impl Guard {
             let code = unsafe { DeleteIpForwardEntry2(&route) };
             if code != WIN32_ERROR(0) {
                 br_core::warn!("failed to remove a bypass route: {}", code.0);
+                // 删除失败：继续保留跟踪，下次刷新或退出时还能再删。
+                kept.push((target, route));
             }
         }
         self.bypass_routes = kept;
-
-        // 2) 补装缺失的路由。
-        for target in wanted {
-            if self
-                .bypass_routes
-                .iter()
-                .any(|(installed, _)| installed == &target)
-            {
-                continue;
-            }
-            let outcome = match target.address {
-                IpAddr::V4(_) => self.add_bypass(target),
-                IpAddr::V6(_) => self.add_bypass_v6(target),
-            };
-            if let Err(error) = outcome {
-                br_core::warn!(
-                    "failed to add a bypass route for {}/{}: {error}",
-                    target.address,
-                    target.prefix_len
-                );
-            }
-        }
 
         // 3) 出口缓存只保留仍在使用的地址。
         let v4_addresses: Vec<Ipv4Addr> = self
@@ -320,8 +347,11 @@ pub fn apply(
             Some((route.InterfaceIndex, next_hop))
         }
         Err(error) => {
-            br_core::warn!("failed to detect the physical default route: {error}");
-            None
+            // 捕获不到物理出口时如果继续安装 TUN 默认路由，所有流量（包括代理自身回连）
+            // 都会陷入 TUN 回环。宁可启动失败，也不要把设备变成断网状态。
+            return Err(Error::internal(format!(
+                "failed to detect the physical default route: {error}; refusing to install the tun default route"
+            )));
         }
     };
     let ipv6_upstream = if config.ipv6 {
@@ -499,9 +529,14 @@ pub fn apply(
     };
 
     // 6) 添加绕过 TUN 的路由（代理服务器主机路由 + 用户自定义网段）。
+    //    绕过路由不完整意味着代理自身的连接会被 TUN 二次捕获（回环）：
+    //    失败必须回滚整个 Guard，而不是带着残缺路由继续运行。
     let targets: Vec<BypassTarget> = bypass.to_vec();
     if let Err(error) = guard.update_bypass(&targets) {
-        br_core::warn!("failed to update the bypass routes: {error}");
+        drop(guard);
+        return Err(Error::internal(format!(
+            "failed to install the tun bypass routes: {error}"
+        )));
     }
     Ok(guard)
 }
@@ -622,10 +657,11 @@ fn restore_interface_metric(interface_index: u32, metric: u32, family: windows::
     }
 }
 
-/// 把 IPv4 地址转换成 `SOCKADDR_INET`。
+/// 把 IPv4 地址转换成 `SOCKADDR_INET`（IPv6 地址委托给 [`sockaddr_in6`]，不 panic）。
 fn sockaddr_in(address: IpAddr) -> SOCKADDR_INET {
-    let IpAddr::V4(address) = address else {
-        unreachable!("sockaddr_in called with an ipv6 address")
+    let address = match address {
+        IpAddr::V4(address) => address,
+        IpAddr::V6(address) => return sockaddr_in6(address),
     };
     let mut sin_addr = IN_ADDR::default();
     sin_addr.S_un.S_addr = u32::from_be_bytes(address.octets());

@@ -34,14 +34,21 @@ pub struct SystemProxyState {
 }
 
 /// 开启 PAC 模式系统代理（`pac_url` 指向控制接口的 `/pac` 端点）。
-pub fn enable_pac_system_proxy(pac_url: &str) -> Result<SystemProxyState> {
+///
+/// `listen` / `api` 是本实例的代理与控制地址：保存用户原有设置时，
+/// 若当前系统代理已经指向本实例（旧版本遗留），不能把它当作用户原设置备份。
+pub fn enable_pac_system_proxy(
+    pac_url: &str,
+    listen: &str,
+    api: &str,
+) -> Result<SystemProxyState> {
     #[cfg(windows)]
     {
-        sysproxy::enable_pac(pac_url)
+        sysproxy::enable_pac(pac_url, listen, api)
     }
     #[cfg(not(windows))]
     {
-        let _ = pac_url;
+        let _ = (pac_url, listen, api);
         Err(Error::unsupported(
             "system proxy is only available on Windows",
         ))
@@ -149,6 +156,19 @@ pub struct AutostartState {
     pub command: Option<String>,
 }
 
+/// 判断 PAC 地址是否指向本实例控制接口的 `/pac` 端点（主机、端口、路径精确匹配）。
+pub fn pac_url_points_to_instance(pac_url: &str, api: &str) -> bool {
+    #[cfg(windows)]
+    {
+        sysproxy::pac_url_matches(pac_url, api)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pac_url, api);
+        false
+    }
+}
+
 /// 查询系统代理状态。
 pub fn system_proxy_state() -> Result<SystemProxyState> {
     #[cfg(windows)]
@@ -166,14 +186,19 @@ pub fn system_proxy_state() -> Result<SystemProxyState> {
 /// 开启系统代理（全局模式；`host:port` 为本地监听地址）。
 ///
 /// `bypass_extra` 是用户配置的代理例外（`;` 分隔），追加进 `ProxyOverride`。
-pub fn enable_system_proxy(server: &str, bypass_extra: &str) -> Result<SystemProxyState> {
+/// `api` 是本实例控制地址，用于识别“系统里已有的代理其实是本实例上次留下的”。
+pub fn enable_system_proxy(
+    server: &str,
+    bypass_extra: &str,
+    api: &str,
+) -> Result<SystemProxyState> {
     #[cfg(windows)]
     {
-        sysproxy::enable(server, bypass_extra)
+        sysproxy::enable(server, bypass_extra, api)
     }
     #[cfg(not(windows))]
     {
-        let _ = (server, bypass_extra);
+        let _ = (server, bypass_extra, api);
         Err(Error::unsupported(
             "system proxy is only available on Windows",
         ))

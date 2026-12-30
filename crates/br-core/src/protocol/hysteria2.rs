@@ -800,8 +800,16 @@ async fn receive_loop(
                 received: 0,
                 fragments: vec![None; fragment_count as usize],
             });
-        let fragment_slot = &mut entry.fragments[message.fragment_id as usize];
-        if entry.fragment_count != fragment_count || fragment_slot.is_some() {
+        // 先校验分片总数一致再索引：否则不同 fragment_count 的报文会让
+        // fragment_id 越界 panic（整个 UDP 会话任务崩溃）。
+        if entry.fragment_count != fragment_count {
+            continue;
+        }
+        let fragment_id = message.fragment_id as usize;
+        let Some(fragment_slot) = entry.fragments.get_mut(fragment_id) else {
+            continue;
+        };
+        if fragment_slot.is_some() {
             continue;
         }
         *fragment_slot = Some(message.payload.to_vec());

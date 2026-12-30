@@ -184,14 +184,21 @@ pub fn to_uri(node: &NodeConfig) -> String {
         return String::new();
     };
     let mut uri = String::from("wireguard://");
-    uri.push_str(&base64::engine::general_purpose::STANDARD.encode(config.private_key));
+    // base64 含 `+` `/` `=`：userinfo 与查询参数都必须做百分号编码，否则链接不可解析。
+    uri.push_str(&percent_encode(
+        &base64::engine::general_purpose::STANDARD.encode(config.private_key),
+    ));
     uri.push('@');
     super::vless::push_host_port(&mut uri, &node.server, node.port);
     uri.push_str("?public_key=");
-    uri.push_str(&base64::engine::general_purpose::STANDARD.encode(config.peer_public_key));
+    uri.push_str(&percent_encode(
+        &base64::engine::general_purpose::STANDARD.encode(config.peer_public_key),
+    ));
     if let Some(psk) = &config.preshared_key {
         uri.push_str("&preshared_key=");
-        uri.push_str(&base64::engine::general_purpose::STANDARD.encode(psk));
+        uri.push_str(&percent_encode(
+            &base64::engine::general_purpose::STANDARD.encode(psk),
+        ));
     }
     uri.push_str("&address=");
     uri.push_str(&percent_encode(&config.address));
@@ -344,5 +351,41 @@ mod tests {
         let awg = wg.amnezia.as_ref().expect("expected amneziawg");
         assert_eq!((awg.jc, awg.jmin, awg.jmax, awg.s1, awg.s2), (4, 50, 1000, 64, 32));
         assert_eq!((awg.h1, awg.h2, awg.h3, awg.h4), (1001, 1002, 1003, 1004));
+    }
+
+    #[test]
+    fn round_trips_keys_whose_base64_contains_plus_and_slash() {
+        // 0xfb 字节的 base64 含 '+'；0xff 的 base64 含 '/'。
+        let private_key = [0xfbu8; 32];
+        let peer_public_key = [0xffu8; 32];
+        let node = NodeConfig {
+            name: "wg+key/test".to_string(),
+            server: "vpn.example.com".to_string(),
+            port: 51820,
+            protocol: ProtocolKind::WireGuard,
+            auth: ProtocolAuth::WireGuard(WireGuardConfig {
+                private_key,
+                peer_public_key,
+                preshared_key: Some([0xf7u8; 32]),
+                address: "10.0.0.2/32".to_string(),
+                allowed_ips: vec!["0.0.0.0/0".to_string()],
+                reserved: [0, 0, 0],
+                mtu: 1420,
+                listen_port: 0,
+                amnezia: None,
+            }),
+            transport: crate::node::Transport::Tcp,
+            security: Security::None,
+            mux: None,
+        };
+        let uri = to_uri(&node);
+        let reparsed = parse(&uri).expect("encoded wireguard link parses");
+        assert_eq!(reparsed.name, node.name);
+        let ProtocolAuth::WireGuard(config) = &reparsed.auth else {
+            panic!("expected wireguard");
+        };
+        assert_eq!(config.private_key, private_key);
+        assert_eq!(config.peer_public_key, peer_public_key);
+        assert_eq!(config.preshared_key, Some([0xf7u8; 32]));
     }
 }

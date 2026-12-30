@@ -145,6 +145,20 @@ pub enum Matcher {
     GeoSiteCn,
 }
 
+/// 域名 / 关键词规则会原样嵌入 PAC 脚本的 JS 字符串字面量：
+/// 引号、反斜杠与控制字符直接拒绝（PAC 生成侧另有转义兜底）。
+fn validate_js_safe(value: &str, text: &str) -> Result<()> {
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '"' | '\'' | '\\'))
+    {
+        return Err(Error::config(format!(
+            "invalid route matcher {text:?}: must not contain quotes, backslashes or control characters"
+        )));
+    }
+    Ok(())
+}
+
 impl Matcher {
     /// 解析 `domain:` / `full:` / `keyword:` / `ip:` / `port:` 形式的条件。
     pub fn parse(text: &str) -> Result<Self> {
@@ -164,9 +178,31 @@ impl Matcher {
             )));
         }
         match kind.trim().to_ascii_lowercase().as_str() {
-            "domain" => Ok(Matcher::DomainSuffix(value.to_ascii_lowercase())),
-            "full" => Ok(Matcher::DomainFull(value.to_ascii_lowercase())),
-            "keyword" => Ok(Matcher::DomainKeyword(value.to_ascii_lowercase())),
+            "domain" => {
+                let domain = value.trim_end_matches('.').to_ascii_lowercase();
+                if domain.is_empty() {
+                    return Err(Error::config(format!(
+                        "invalid route matcher {text:?}: empty domain"
+                    )));
+                }
+                validate_js_safe(&domain, text)?;
+                Ok(Matcher::DomainSuffix(domain))
+            }
+            "full" => {
+                let domain = value.trim_end_matches('.').to_ascii_lowercase();
+                if domain.is_empty() {
+                    return Err(Error::config(format!(
+                        "invalid route matcher {text:?}: empty domain"
+                    )));
+                }
+                validate_js_safe(&domain, text)?;
+                Ok(Matcher::DomainFull(domain))
+            }
+            "keyword" => {
+                let keyword = value.to_ascii_lowercase();
+                validate_js_safe(&keyword, text)?;
+                Ok(Matcher::DomainKeyword(keyword))
+            }
             "ip" => Ok(Matcher::Ip(Cidr::parse(value)?)),
             "port" => {
                 let (start, end) = match value.split_once('-') {

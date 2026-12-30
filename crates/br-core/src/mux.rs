@@ -389,6 +389,7 @@ impl MuxClient {
             pending_in: VecDeque::new(),
             pending: None,
             permit: None,
+            end_sent: false,
             finished: false,
         })
     }
@@ -563,6 +564,9 @@ pub struct MuxStream {
     pending: Option<(Vec<u8>, usize)>,
     /// 等待中的队列预留。
     permit: Option<PermitFuture>,
+    /// End 帧已发出（写方向已半关闭）。
+    end_sent: bool,
+    /// 会话映射已摘除。
     finished: bool,
 }
 
@@ -572,16 +576,25 @@ impl MuxStream {
         self.session_id
     }
 
-    /// 关闭会话：发送 End 帧并从物理连接摘除。
-    fn finish(&mut self) {
-        if self.finished {
+    /// 发送 End 帧（写方向半关闭），只发一次。
+    fn send_end(&mut self) {
+        if self.end_sent {
             return;
         }
-        self.finished = true;
+        self.end_sent = true;
         let frame = Frame::end(self.session_id, false);
         if let Ok(bytes) = frame.encode() {
             let _ = self.physical.tx.try_send(bytes);
         }
+    }
+
+    /// 完全关闭会话：发送 End 帧并摘除会话（下行发送端随之释放，读取方收到 EOF）。
+    fn finish(&mut self) {
+        self.send_end();
+        if self.finished {
+            return;
+        }
+        self.finished = true;
         self.physical.remove_session(self.session_id);
     }
 }
@@ -676,7 +689,9 @@ impl AsyncWrite for MuxStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.finish();
+        // 只半关闭写方向：发 End 通知服务端，但保留会话映射继续接收下行响应；
+        // 完整的摘除留给 Drop（两个半部都释放时），否则响应会被提前截断。
+        this.send_end();
         Poll::Ready(Ok(()))
     }
 }

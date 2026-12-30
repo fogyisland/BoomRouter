@@ -343,6 +343,8 @@ impl ShadowTlsBridge {
                 "shadowtls: hmac mismatch, possible data corruption",
             ));
         }
+        // 与服务端一致：验证通过后把头 4 字节也并入链，下一帧的 HMAC 依赖它。
+        self.hmac_ctx.update(&tag[..HMAC_LEN]);
         Self::xor_slice(&mut body[HMAC_LEN..], &self.xor_key);
         self.verified = true;
         let mut restored = Vec::with_capacity(RECORD_HEADER_LEN + body.len() - HMAC_LEN);
@@ -1041,6 +1043,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        // 上一帧已完整写出：清掉待确认计数，否则下一次 poll_write 会复用旧计数，
+        // 把新数据误报成已写出（数据丢失）。
+        this.write_pending = None;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
@@ -1057,6 +1062,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        this.write_pending = None;
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }

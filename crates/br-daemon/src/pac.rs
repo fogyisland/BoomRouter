@@ -17,6 +17,29 @@ use br_core::router::{Action, Matcher, Rule};
 /// PAC 脚本里表示「拦截」的假代理地址（discard 端口）。
 const BLOCK_PROXY: &str = "PROXY 127.0.0.1:9";
 
+/// 把字符串转义成可安全嵌入 JS 双引号字符串字面量的形式。
+///
+/// 规则值来自用户配置：未转义的 `"` / `\` / 换行会打破 PAC 脚本语法（最坏整段
+/// 脚本失效，浏览器连不上任何站点），`<` `>` 转义避免 HTML 上下文的潜在闭合。
+pub fn escape_js_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\'' => out.push_str("\\'"),
+            '<' => out.push_str("\\x3c"),
+            '>' => out.push_str("\\x3e"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if other.is_control() => out.push_str(&format!("\\u{:04x}", other as u32)),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// 生成 PAC 脚本。
 ///
 /// - `bypass`：代理例外列表（归一化条目，见 [`crate::config` 相关函数]）——
@@ -68,6 +91,7 @@ pub fn generate(rules: &[Rule], bypass: &[String], default_action: Action, proxy
                 ));
             }
         } else {
+            let entry = escape_js_string(entry);
             script.push_str(&format!(
                 "  if (host === \"{entry}\" || dnsDomainIs(host, \".{entry}\")) {{ return DIRECT; }}\n"
             ));
@@ -77,16 +101,19 @@ pub fn generate(rules: &[Rule], bypass: &[String], default_action: Action, proxy
         let outcome = action_js(rule.action, proxy);
         match &rule.matcher {
             Matcher::DomainFull(domain) => {
+                let domain = escape_js_string(domain);
                 script.push_str(&format!(
                     "  if (host === \"{domain}\") {{ return {outcome}; }}\n"
                 ));
             }
             Matcher::DomainSuffix(suffix) => {
+                let suffix = escape_js_string(suffix);
                 script.push_str(&format!(
                     "  if (host === \"{suffix}\" || dnsDomainIs(host, \".{suffix}\")) {{ return {outcome}; }}\n"
                 ));
             }
             Matcher::DomainKeyword(keyword) => {
+                let keyword = escape_js_string(keyword);
                 script.push_str(&format!(
                     "  if (host.indexOf(\"{keyword}\") !== -1) {{ return {outcome}; }}\n"
                 ));
@@ -137,9 +164,10 @@ fn bypass_cidr_parts(entry: &str) -> Option<(String, String)> {
 }
 
 /// 把动作渲染成 PAC 返回值。
-fn action_js(action: Action, proxy: &str) -> String {    match action {
+fn action_js(action: Action, proxy: &str) -> String {
+    match action {
         Action::Direct => "DIRECT".to_string(),
-        Action::Proxy => format!("\"PROXY {proxy}\""),
+        Action::Proxy => format!("\"PROXY {}\"", escape_js_string(proxy)),
         Action::Block => format!("\"{BLOCK_PROXY}\""),
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! - 旧版 AEAD（`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`）：
 //!   密钥由 `EVP_BytesToKey(MD5)` 派生，连接级 salt + `HKDF-SHA1` 得到会话子密钥，
-//!   分块格式为「长度块 + 数据块」，nonce 为 8 字节随机前缀 + 4 字节小端计数器。
+//!   分块格式为「长度块 + 数据块」；nonce 为 12 字节全零初值 + 4 字节小端计数器
+//!   （SIP004）。响应方向使用服务端新 salt 派生的独立子密钥。
 //! - AEAD 2022（`2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` /
 //!   `2022-blake3-chacha20-poly1305`）：使用预共享密钥（Base64），
 //!   子密钥由 `blake3::derive_key("shadowsocks 2022 session subkey", psk || salt)` 得到，
@@ -132,7 +133,7 @@ impl Method {
 #[derive(Clone)]
 struct Cipher {
     key: LessSafeKey,
-    /// nonce 前缀（旧版 AEAD 用 8 字节随机数，2022 版为空）。
+    /// nonce 前缀（两代 AEAD 均用全零初值 + 4 字节小端计数器，符合 SIP004 / SIP022）。
     prefix: [u8; 8],
     counter: u32,
 }
@@ -255,7 +256,9 @@ fn parse_psk(method: Method, password: &str) -> Result<Vec<u8>> {
 
 /// 读取方向的状态机。
 enum ReadPhase {
-    /// 旧版 AEAD：直接读长度块。
+    /// 旧版 AEAD：先读服务端 salt 并派生读子密钥。
+    LegacySalt,
+    /// 旧版 AEAD / 2022 后续块：直接读长度块。
     Legacy,
     /// 2022 版：先读服务端 salt。
     ModernSalt,
@@ -274,6 +277,8 @@ pub struct ShadowsocksStream<S> {
     method: Method,
     /// 2022 版的预共享密钥。
     psk: Option<Vec<u8>>,
+    /// 旧版 AEAD 的主密钥（用来由服务端 salt 派生读子密钥）。
+    legacy_master: Option<Vec<u8>>,
     /// 待发送的明文缓冲。
     pending: Vec<u8>,
     /// 待写出的密文块。
@@ -297,6 +302,46 @@ impl<S: AsyncRead + Unpin> ShadowsocksStream<S> {
     fn poll_next_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Vec<u8>>>> {
         loop {
             match self.phase {
+                ReadPhase::LegacySalt => {
+                    // 旧版 AEAD 的响应流以服务端生成的新 salt 开头，
+                    // 读子密钥必须由它派生（不能复用请求方向的密钥/nonce 状态）。
+                    let salt_len = self.method.salt_len();
+                    let mut salt = vec![0u8; salt_len];
+                    match poll_read_exact(Pin::new(&mut self.inner), &mut salt, cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                        Poll::Ready(Ok(false)) => return Poll::Ready(Ok(None)),
+                        Poll::Ready(Ok(true)) => {}
+                    }
+                    let master = match self.legacy_master.clone() {
+                        Some(master) => master,
+                        None => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "missing shadowsocks master key",
+                            )))
+                        }
+                    };
+                    let subkey = match legacy_subkey(self.method, &master, &salt) {
+                        Ok(key) => key,
+                        Err(error) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                error.to_string(),
+                            )))
+                        }
+                    };
+                    match self.method.key(&subkey) {
+                        Ok(key) => self.read = Cipher::new(key, [0u8; 8]),
+                        Err(error) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                error.to_string(),
+                            )))
+                        }
+                    }
+                    self.phase = ReadPhase::Legacy;
+                }
                 ReadPhase::Legacy => {
                     let mut length_block = vec![0u8; 2 + TAG_LEN];
                     match poll_read_exact(Pin::new(&mut self.inner), &mut length_block, cx) {
@@ -476,47 +521,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ShadowsocksStream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.out_cursor >= this.out_block.len() && !this.pending.is_empty() {
+        loop {
+            while this.out_cursor < this.out_block.len() {
+                let cursor = this.out_cursor;
+                let block = &mut this.out_block;
+                let written = match AsyncWrite::poll_write(
+                    Pin::new(&mut this.inner),
+                    cx,
+                    &block[cursor..],
+                ) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "shadowsocks stream write returned zero",
+                        )))
+                    }
+                    Poll::Ready(Ok(count)) => count,
+                };
+                this.out_cursor += written;
+            }
+            this.out_block.clear();
+            this.out_cursor = 0;
+            if this.pending.is_empty() {
+                break;
+            }
+            // 还有待发送明文：继续切块加密直至 pending 清空（或底层阻塞）。
             let take = this.pending.len().min(this.max_chunk);
             let payload: Vec<u8> = this.pending.drain(..take).collect();
-            match this.write.seal(&(payload.len() as u16).to_be_bytes()) {
-                Ok(mut block) => match this.write.seal(&payload) {
-                    Ok(encrypted) => {
-                        block.extend_from_slice(&encrypted);
-                        this.out_block = block;
-                        this.out_cursor = 0;
-                    }
-                    Err(error) => {
-                        return Poll::Ready(Err(io::Error::other(error.to_string())))
-                    }
-                },
-                Err(error) => {
-                    return Poll::Ready(Err(io::Error::other(error.to_string())))
-                }
-            }
-        }
-        while this.out_cursor < this.out_block.len() {
-            let cursor = this.out_cursor;
-            let block = &mut this.out_block;
-            let written = match AsyncWrite::poll_write(
-                Pin::new(&mut this.inner),
-                cx,
-                &block[cursor..],
-            ) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "shadowsocks stream write returned zero",
-                    )))
-                }
-                Poll::Ready(Ok(count)) => count,
+            let mut block = match this.write.seal(&(payload.len() as u16).to_be_bytes()) {
+                Ok(block) => block,
+                Err(error) => return Poll::Ready(Err(io::Error::other(error.to_string()))),
             };
-            this.out_cursor += written;
+            match this.write.seal(&payload) {
+                Ok(encrypted) => block.extend_from_slice(&encrypted),
+                Err(error) => return Poll::Ready(Err(io::Error::other(error.to_string()))),
+            }
+            this.out_block = block;
+            this.out_cursor = 0;
         }
-        this.out_block.clear();
-        this.out_cursor = 0;
         match AsyncWrite::poll_flush(Pin::new(&mut this.inner), cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(result) => Poll::Ready(result),
@@ -576,19 +620,17 @@ pub async fn connect(
     };
 
     let salt = random_bytes(method.salt_len())?;
-    let (write_cipher, read_cipher, psk) = if method.is_2022() {
+    let (write_cipher, read_cipher, psk, legacy_master) = if method.is_2022() {
         let psk = parse_psk(method, &password)?;
         let subkey = modern_subkey(method, &psk, &salt)?;
         let cipher = Cipher::new(method.key(&subkey)?, [0u8; 8]);
-        (cipher.clone(), cipher, Some(psk))
+        (cipher.clone(), cipher, Some(psk), None)
     } else {
         let master = legacy_master_key(method, &password);
         let subkey = legacy_subkey(method, &master, &salt)?;
-        let prefix_bytes = random_bytes(8)?;
-        let mut prefix = [0u8; 8];
-        prefix.copy_from_slice(&prefix_bytes);
-        let cipher = Cipher::new(method.key(&subkey)?, prefix);
-        (cipher.clone(), cipher, None)
+        // SIP004：nonce 为 12 字节全零初值 + 小端计数器（无随机前缀）。
+        let cipher = Cipher::new(method.key(&subkey)?, [0u8; 8]);
+        (cipher.clone(), cipher, None, Some(master))
     };
 
     // 首个分块：旧版 AEAD 直接把地址当作首个数据块；2022 版使用两段加密头。
@@ -602,6 +644,7 @@ pub async fn connect(
         read: read_cipher,
         method,
         psk,
+        legacy_master,
         pending: Vec::new(),
         out_block: Vec::new(),
         out_cursor: 0,
@@ -611,7 +654,7 @@ pub async fn connect(
         phase: if method.is_2022() {
             ReadPhase::ModernSalt
         } else {
-            ReadPhase::Legacy
+            ReadPhase::LegacySalt
         },
         modern_payload_len: 0,
     };

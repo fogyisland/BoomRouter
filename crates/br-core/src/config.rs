@@ -81,6 +81,15 @@ pub fn normalize_bypass(value: &str) -> Result<String> {
             "bypass entry {value:?} must not contain whitespace"
         )));
     }
+    // 引号 / 反斜杠 / 控制字符会破坏嵌入 PAC 脚本的 JS 字符串字面量，直接拒绝。
+    if entry
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '"' | '\'' | '\\'))
+    {
+        return Err(Error::config(format!(
+            "bypass entry {value:?} must not contain quotes, backslashes or control characters"
+        )));
+    }
     if let Some(cidr) = entry.strip_prefix("ip:") {
         // 网段写法（ip:10.0.0.0/8）直接用。
         if crate::router::Matcher::parse(&format!("ip:{cidr}")).is_ok() {
@@ -129,6 +138,7 @@ pub fn normalize_bypass(value: &str) -> Result<String> {
     let domain = domain
         .strip_prefix('.')
         .unwrap_or(domain)
+        .trim_end_matches('.')
         .trim_start_matches("www.");
     if domain.is_empty() || !domain.contains('.') {
         return Err(Error::config(format!(
@@ -978,12 +988,16 @@ impl Config {
         if let Some(agent_id) = &self.pool_agent_id {
             out.push_str(&format!("pool_agent_id {agent_id}\n"));
         }
-        if let Some(subscription) = &self.subscription {
-            out.push_str(&format!("subscription {subscription}\n"));
-        }
-        // 其余订阅来源逐条写出（解析时按顺序收集）。
-        for url in self.subscriptions.iter().skip(1) {
+        // 逐条写出全部订阅来源。`subscription` 只是兼容字段（旧配置 / 命令行工具
+        // 读第一条），解析时每行都会推进 `subscriptions`，因此以 `subscriptions`
+        // 为准顺序写出，避免 skip(1) 丢掉第一条。
+        for url in &self.subscriptions {
             out.push_str(&format!("subscription {url}\n"));
+        }
+        if let Some(subscription) = &self.subscription {
+            if !self.subscriptions.iter().any(|item| item == subscription) {
+                out.push_str(&format!("subscription {subscription}\n"));
+            }
         }
         if let Some(selected) = &self.selected {
             out.push_str(&format!("selected {selected}\n"));

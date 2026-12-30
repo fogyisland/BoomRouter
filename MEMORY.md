@@ -1,7 +1,10 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-30 15:10（**品牌 Logo 换新轮**：青→蓝→紫渐变圆角底 + 白色「多路汇聚 → 加速箭头」路由标记
+> 最后更新：2026-12-30 18:20（**风险审计 P0/P1 修复轮**：系统代理备份/恢复 + 精确 PAC 判定 + JS 转义/配置校验
+> + TUN 路由回滚 + 协议栈 8 项修复 + 后台任务监督 + relay 票据一次性/空 token 拒绝 + console XFF/备份路径收紧）
+>
+> 上一次：2026-12-30 15:10（**品牌 Logo 换新轮**：青→蓝→紫渐变圆角底 + 白色「多路汇聚 → 加速箭头」路由标记
 > + 琥珀四芒星，桌面 ICO / WPF / Android 自适应与单色层 / 通知小图标 / egui 侧栏 / Web 面板 favicon 与 Logo 统一）
 >
 > 上一次：2026-12-30 01:30（**TUN「下载恒为 0」根因修复**：单任务串行循环改为每连接独立任务 +
@@ -132,6 +135,45 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-30 · 风险审计 P0/P1 修复轮（安全与健壮性加固）
+
+- **范围**：上轮风险审计 P0 全修 + 低成本高价值 P1；`Up/` 更新时间 **2026/12/30 18:16:54，52 文件 / 165.9 MB**，
+  已部署 `D:\BoomingRouter\`（保留 `BOOMRouter.conf` / `.env` / `desktop.json` / db / 日志）。
+- **系统代理（`win/sysproxy.rs`、`win/mod.rs`、`api.rs`、`lib.rs`）**：
+  - 接管前把用户原设置（enable/server/bypass/auto_config/auto_detect，hex 编码）备份到
+    `%LOCALAPPDATA%\BOOMRouter\sysproxy-backup.txt`；关闭/退出优先恢复并删除备份；
+  - `strip_own_proxy` 在备份时剔除“当前设置其实指向本实例”的字段（旧版本遗留 PAC/全局代理），
+    避免关闭代理时把失效地址恢复回去；`enable` / `enable_pac` / `enable_system_proxy` 新增 `api` 参数；
+  - `pac_url_matches` 精确匹配主机/端口/路径（`/pac`），`pac_mode_from_url` 精确匹配 `mode=geo` query 值；
+  - `cleanup_on_exit` 只清理指向本实例的代理；`reapply_system_proxy_if_owned` 用 `pac_url_points_to_instance`。
+- **PAC / JS / 配置校验**：`pac.rs`/`geo.rs` 新增 `escape_js_string`（引号/反斜杠/控制字符/非 ASCII → `\uXXXX`）
+  并用于 bypass、规则、PROXY；`isBypassDomain` 同时匹配 apex 与子域（**PAC 脚本里的注释也必须纯 ASCII**，
+  曾因中文注释导致 `geo pac script must be pure ascii` 单测失败）；`normalize_bypass` 拒绝引号/反斜杠/控制字符并去尾点；
+  `router.rs` domain/full 去尾点 + `validate_js_safe` 拒绝危险字符；`config.rs` `save()` 顺序写出全部订阅（修掉丢首条）。
+- **TUN（`tun/network/platform.rs`、`tun/mod.rs`）**：`update_bypass` 先补装新增项（失败回滚新增项并返回 Err）再删失效项；
+  `apply()` 无物理默认路由时返回 Err；第 6 步失败回滚 Guard；`sockaddr_in` 支持 IPv6 不再 `unreachable!`；
+  `refresh_bypass` 目标为空或失败时保留旧路由并 warn。
+- **协议栈**：SS legacy AEAD 改全零 nonce 前缀 + `legacy_master`/`ReadPhase::LegacySalt` 消费服务端 salt 派生读密钥；
+  SS `poll_flush` 循环加密/写出直至 pending 清空，`poll_shutdown` 全量刷出；ShadowTLS HMAC 链补 `update(tag)`；
+  TLS/split/ws/shadowtls/vision 清理 `write_pending`/`pending_plain`；hysteria2 分片先校验 `fragment_count` 一致；
+  http_client chunked 全部 `checked_add`；padding 上界 ≤ 65535；mux 半关闭 `poll_shutdown` 只发一次 End 帧
+  （`end_sent`），`finish()`/Drop 才 `remove_session`。
+- **后台任务（`tasks.rs`、`lib.rs`）**：新增 `spawn_supervised` 监督日志/流量/探测/订阅任务；`persist_logs` 无 hub 时
+  不再返回 pending；relay 隧道任务键含（地址、token、TLS 指纹），任一变化即重启；任务池 token 变更重启。
+- **relay（`br-relay`）**：`tunnel.rs` 票据一次性（`used_tickets` 防重放）；`httpd.rs` 空 `api_token` 时
+  `/relay/nodes` 与 `/relay/tickets` 返回 401（`reject_unauthenticated_client`），新增拒绝用例。
+- **console**：`auth.js` 仅在 `BR_TRUST_PROXY=1/true` 时信任 `X-Forwarded-For`；`backup.js` `--snapshot` 路径限制在 `backupDir` 内。
+- **P1**：dns 空答案记录错误并继续下一上游 + 直连回落过滤不可用地址；wireguard `to_uri` base64 百分号编码、
+  quic `to_uri` query 拼接修正；`uri.rs` `percent_decode` 不再把 `+` 当空格（base64 密钥依赖）；
+  `launcher.rs` 停止时 Windows 用 `taskkill /PID <pid> /T /F` 杀进程树。
+- **暂缓（已知未做）**：fakeip 池满覆盖在途映射（现有测试依赖回收行为）、Android/白名单/WPF 单实例。
+- **门禁**：clippy `-D warnings` 0 error；全 workspace 测试通过（br-core 368 passed/2 ignored + 集成 13+9；
+  br-daemon 90；br-desktop 21+1 ignored；br-relay 25/23 + 2 e2e）；release + WPF 自动重建成功
+  （`vendor\wintun.dll` 缺失仍为已知非阻塞警告）。
+- **部署核验**：覆盖三 exe 后重启 daemon（PID 30056）+ desktop；重新 `POST /system-proxy/enable?mode=geo`；
+  `/pac?mode=geo` 707,820 字节纯 ASCII；`sysproxy-backup.txt` 仅含 `enable 0` + bypass（未把自己备份成原设置）。
+  注意：`/shutdown` 优雅退出会清理系统代理，重启后仍需重新启用 `mode=geo`。
 
 ### 2026-12-30 · GEO PAC 超 Chromium 大小上限修复轮（系统代理已启用但浏览器不走）
 

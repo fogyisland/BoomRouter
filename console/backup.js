@@ -209,6 +209,12 @@ function main() {
     const snapshotPath = args.snapshot
       ? path.resolve(args.snapshot)
       : latestSnapshot(backupDir);
+    // 只允许恢复备份目录内的快照，防止通过 --snapshot 指向任意文件。
+    const relative = path.relative(backupDir, snapshotPath);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      console.error(`[backup] snapshot must be inside ${backupDir}: ${snapshotPath}`);
+      process.exit(1);
+    }
     runRestoreDrill(snapshotPath);
     if (process.exitCode) process.exit(process.exitCode);
     return;

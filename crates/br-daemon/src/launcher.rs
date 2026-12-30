@@ -175,9 +175,7 @@ impl LauncherRegistry {
             )));
         };
         let program = child.program.clone();
-        // kill 失败多半是进程已退出，此时同样视为已停止。
-        let _ = child.child.kill();
-        let _ = child.child.wait();
+        kill_process_tree(&mut child.child);
         Ok(program)
     }
 
@@ -209,6 +207,27 @@ impl LauncherRegistry {
         };
         guard.retain(|_pid, child| matches!(child.child.try_wait(), Ok(None)));
     }
+}
+
+/// 结束被启动进程及其子进程树（Windows 用 `taskkill /T`，其余平台直接 kill）。
+///
+/// 只在子进程仍存活时调用 taskkill（避免 pid 复用误杀其它进程），
+/// 最后再对 `Child` 句柄做 kill/wait 兜底。
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        if matches!(child.try_wait(), Ok(None)) {
+            let pid = child.id().to_string();
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid, "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    // kill 失败多半是进程已退出，此时同样视为已停止。
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// 在 PATH 上解析可执行名；路径形式的输入要求真实存在。

@@ -5,7 +5,10 @@
 
 use crate::error::{Error, Result};
 
-/// 百分号解码（`%XX` 与 `+` 均按 URL 规则处理）。
+/// 百分号解码（遵循 RFC 3986：`+` 是普通字符，空白只以 `%20` 形式出现）。
+///
+/// 不要把 `+` 当成空格：base64 密钥（WireGuard / AEAD 预共享密钥等）里的 `+`
+/// 被替换成空格会导致密钥解析失败或连接到错误密码。
 pub fn percent_decode(text: &str) -> Result<String> {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -25,10 +28,6 @@ pub fn percent_decode(text: &str) -> Result<String> {
                 })?;
                 out.push(value);
                 index += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                index += 1;
             }
             other => {
                 out.push(other);
@@ -258,8 +257,10 @@ mod tests {
 
     #[test]
     fn percent_round_trip() {
-        let text = "香港 01/ok";
+        let text = "香港 01/ok+value";
         assert_eq!(percent_decode(&percent_encode(text)).unwrap(), text);
+        // `+` 是普通字符（不能当空格），base64 密钥依赖这一点。
+        assert_eq!(percent_decode("ab+cd").unwrap(), "ab+cd");
         assert!(percent_decode("%zz").is_err());
         assert!(percent_decode("%2").is_err());
     }

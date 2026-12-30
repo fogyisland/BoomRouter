@@ -174,24 +174,25 @@ pub fn to_uri(node: &NodeConfig) -> String {
             uri.push_str(&percent_encode(&config.auth));
             uri.push('@');
             super::vless::push_host_port(&mut uri, &node.server, node.port);
+            let mut query: Vec<String> = Vec::new();
             if config.allow_insecure {
-                uri.push_str("?insecure=1");
+                query.push("insecure=1".to_string());
             }
             if let Some(obfs) = &config.obfs {
-                uri.push_str("&obfs=");
-                uri.push_str(&percent_encode(obfs));
+                query.push(format!("obfs={}", percent_encode(obfs)));
             }
             if let Some(password) = &config.obfs_password {
-                uri.push_str("&obfs-password=");
-                uri.push_str(&percent_encode(password));
+                query.push(format!("obfs-password={}", percent_encode(password)));
             }
             if let Some(up) = config.up_mbps {
-                uri.push_str("&up_mbps=");
-                uri.push_str(&up.to_string());
+                query.push(format!("up_mbps={up}"));
             }
             if let Some(down) = config.down_mbps {
-                uri.push_str("&down_mbps=");
-                uri.push_str(&down.to_string());
+                query.push(format!("down_mbps={down}"));
+            }
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query.join("&"));
             }
             uri.push('#');
             uri.push_str(&percent_encode(&node.name));
@@ -202,16 +203,19 @@ pub fn to_uri(node: &NodeConfig) -> String {
             uri.push_str(&percent_encode(&config.auth));
             uri.push('@');
             super::vless::push_host_port(&mut uri, &node.server, node.port);
+            let mut query: Vec<String> = Vec::new();
             if let Some(cc) = &config.congestion_control {
-                uri.push_str("?congestion_control=");
-                uri.push_str(&percent_encode(cc));
+                query.push(format!("congestion_control={}", percent_encode(cc)));
             }
             if !config.alpn.is_empty() {
-                uri.push_str("&alpn=");
-                uri.push_str(&percent_encode(&config.alpn.join(",")));
+                query.push(format!("alpn={}", percent_encode(&config.alpn.join(","))));
             }
             if config.allow_insecure {
-                uri.push_str("&insecure=1");
+                query.push("insecure=1".to_string());
+            }
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query.join("&"));
             }
             uri.push('#');
             uri.push_str(&percent_encode(&node.name));

@@ -159,10 +159,15 @@ async fn run_inner(
     let inbound_task = tokio::spawn(inbound::serve(state.clone()));
     let api_task = tokio::spawn(api::serve(state.clone()));
     let watch_task = tokio::spawn(state::watch_config(state.clone()));
-    let log_task = tokio::spawn(tasks::persist_logs(state.clone()));
-    let traffic_task = tokio::spawn(tasks::sample_traffic(state.clone()));
-    let probe_task = tokio::spawn(tasks::probe_loop(state.clone()));
-    let sub_task = tokio::spawn(tasks::subscription_loop(state.clone()));
+    let _log_task = tasks::spawn_supervised("log persistence", state.clone(), tasks::persist_logs);
+    let _traffic_task =
+        tasks::spawn_supervised("traffic sampler", state.clone(), tasks::sample_traffic);
+    let _probe_task = tasks::spawn_supervised("probe loop", state.clone(), tasks::probe_loop);
+    let _sub_task = tasks::spawn_supervised(
+        "subscription loop",
+        state.clone(),
+        tasks::subscription_loop,
+    );
     let mut pool_task = tokio::spawn(tasks::pool_loop(state.clone()));
     let _tray_task = start_tray(state.clone());
     // 进程内宿主可以稍后再挂载 TUN（Android：界面先可用，隧道后挂）。
@@ -198,10 +203,6 @@ async fn run_inner(
         result = inbound_task => finish("inbound", result),
         result = api_task => finish("control api", result),
         result = watch_task => finish_named("config watcher", result),
-        result = log_task => finish_named("log persistence", result),
-        result = traffic_task => finish_named("traffic sampler", result),
-        result = probe_task => finish_named("probe loop", result),
-        result = sub_task => finish_named("subscription loop", result),
         result = &mut pool_task => finish_named("pool loop", result),
     };
 
@@ -224,8 +225,10 @@ async fn run_inner(
     // PAC 脚本地址随进程失效后，WinINET 会回落到 WPAD（Internet 选项里「自动代理」被勾上），
     // 而不是把「代理」那一行取消勾选——这里显式清干净。
     {
-        let listen = state.runtime().config.listen.clone();
-        let api = state.runtime().config.api.clone();
+        let runtime = state.runtime();
+        let listen = crate::local_proxy_addr(&runtime.config.listen);
+        let api = crate::local_proxy_addr(&runtime.config.api);
+        drop(runtime);
         win::cleanup_system_proxy_on_exit(&listen, &api);
     }
 
@@ -284,8 +287,9 @@ fn start_tray(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
                     let result = if enable {
                         let config = &state.runtime().config;
                         let server = local_proxy_addr(&config.listen);
+                        let api_addr = local_proxy_addr(&config.api);
                         let bypass = config.bypass.join(";");
-                        win::enable_system_proxy(&server, &bypass)
+                        win::enable_system_proxy(&server, &bypass, &api_addr)
                     } else {
                         win::disable_system_proxy()
                     };

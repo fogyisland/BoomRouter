@@ -313,6 +313,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ShadowTlsStream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        // 帧已完整写出：清掉待确认计数，避免下一次 poll_write 误报旧帧长度。
+        this.write_pending = None;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
@@ -324,6 +326,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ShadowTlsStream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        // 帧已完整写出：清掉待确认计数，避免下一次 poll_write 误报旧帧长度。
+        this.write_pending = None;
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }
@@ -399,6 +403,8 @@ mod tests {
             .collect();
         ctx.update(&xored);
         let tag = ctx.tag();
+        // 与 sing-box 一致：取出摘要后把头部 4 字节也并入链（链跨帧延续）。
+        ctx.update(&tag[..HMAC_LEN]);
         let mut record = Vec::with_capacity(TLS_HEADER_LEN + HMAC_LEN + xored.len());
         record.push(CT_APPLICATION_DATA);
         record.push(0x03);

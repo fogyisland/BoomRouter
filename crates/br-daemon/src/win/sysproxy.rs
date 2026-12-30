@@ -162,6 +162,64 @@ fn broadcast_change() {
     }
 }
 
+/// 把 `0.0.0.0:<port>` / `[::]:<port>` 映射成回环地址，便于把本机配置的监听地址
+/// 与浏览器实际访问的 `127.0.0.1` / `[::1]` 做同一性比较。
+fn map_wildcard_host(address: &str) -> String {
+    let address = address.trim().to_ascii_lowercase();
+    if let Some(port) = address.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else if let Some(port) = address.strip_prefix("[::]:") {
+        format!("[::1]:{port}")
+    } else {
+        address
+    }
+}
+
+/// 判断 PAC 地址（`AutoConfigURL`）是否指向本实例的 `/pac` 端点。
+///
+/// 只认 `http(s)://<api>/pac`（可带查询串）：要求主机与端口和本实例的控制
+/// 接口完全一致（`0.0.0.0` / `[::]` 与回环地址视为等价），且路径恰好是 `/pac`
+/// （或 `/pac?...`），避免把别的 PAC 服务（如 `http://127.0.0.1:49090/other` 或
+/// 其他端口）误判成自己的。
+pub fn pac_url_matches(pac_url: &str, api: &str) -> bool {
+    let Some(rest) = pac_url
+        .strip_prefix("http://")
+        .or_else(|| pac_url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    if !path.starts_with("pac") {
+        return false;
+    }
+    let tail = &path[3..];
+    if !(tail.is_empty() || tail.starts_with('?')) {
+        return false;
+    }
+    let authority = authority.to_ascii_lowercase();
+    let api = api.trim().to_ascii_lowercase();
+    if authority == api {
+        return true;
+    }
+    let mapped_api = map_wildcard_host(&api);
+    authority == mapped_api || map_wildcard_host(&authority) == mapped_api
+}
+
+/// 读取 PAC 地址里的模式参数：只认查询串中精确的 `mode=geo`，其余一律按 `pac`。
+fn pac_mode_from_url(url: &str) -> &'static str {
+    let query = url.split_once('?').map(|(_, query)| query).unwrap_or("");
+    for part in query.split('&') {
+        if let Some(value) = part.strip_prefix("mode=") {
+            if value.eq_ignore_ascii_case("geo") {
+                return "geo";
+            }
+        }
+    }
+    "pac"
+}
+
 /// 查询系统代理状态。
 pub fn state() -> Result<SystemProxyState> {
     let handle = open_key(KEY_QUERY_VALUE)?;
@@ -172,13 +230,13 @@ pub fn state() -> Result<SystemProxyState> {
     unsafe {
         let _ = RegCloseKey(handle);
     }
-    // 模式判定：ProxyEnable=1 且有 ProxyServer → 全局；否则 AutoConfigURL 含
-    // mode=geo → GEO；其余 AutoConfigURL → PAC；都不满足 → off。
+    // 模式判定：ProxyEnable=1 且有 ProxyServer → 全局；否则 AutoConfigURL 的
+    // 查询参数恰好是 mode=geo → GEO；其余 AutoConfigURL → PAC；都不满足 → off。
     let mode = if enabled && server.is_some() {
         "global"
     } else if pac_url
         .as_deref()
-        .is_some_and(|url| url.contains("mode=geo"))
+        .is_some_and(|url| pac_mode_from_url(url) == "geo")
     {
         "geo"
     } else if pac_url.is_some() {
@@ -269,11 +327,188 @@ pub fn system_bypass_entries() -> Vec<String> {
     entries
 }
 
+/// 接管系统代理前用户原有设置的快照，关闭代理时按原样恢复。
+#[derive(Debug, Default)]
+struct ProxyBackup {
+    enable: Option<u32>,
+    server: Option<String>,
+    bypass: Option<String>,
+    auto_config: Option<String>,
+    auto_detect: Option<u32>,
+}
+
+fn backup_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("BOOMRouter").join("sysproxy-backup.txt")
+}
+
+fn hex_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for byte in text.as_bytes() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<String> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    let raw = text.as_bytes();
+    let mut index = 0usize;
+    while index < raw.len() {
+        let pair = std::str::from_utf8(&raw[index..index + 2]).ok()?;
+        bytes.push(u8::from_str_radix(pair, 16).ok()?);
+        index += 2;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn write_backup(backup: &ProxyBackup) -> bool {
+    let path = backup_path();
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            br_core::warn!("failed to create system proxy backup directory: {error}");
+            return false;
+        }
+    }
+    let mut text = String::new();
+    if let Some(value) = backup.enable {
+        text.push_str(&format!("enable {value}\n"));
+    }
+    if let Some(value) = &backup.server {
+        text.push_str(&format!("server {}\n", hex_encode(value)));
+    }
+    if let Some(value) = &backup.bypass {
+        text.push_str(&format!("bypass {}\n", hex_encode(value)));
+    }
+    if let Some(value) = &backup.auto_config {
+        text.push_str(&format!("auto_config {}\n", hex_encode(value)));
+    }
+    if let Some(value) = backup.auto_detect {
+        text.push_str(&format!("auto_detect {value}\n"));
+    }
+    if let Err(error) = std::fs::write(&path, text) {
+        br_core::warn!("failed to write system proxy backup {}: {error}", path.display());
+        return false;
+    }
+    true
+}
+
+fn load_backup() -> Option<ProxyBackup> {
+    let text = std::fs::read_to_string(backup_path()).ok()?;
+    let mut backup = ProxyBackup::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        match key {
+            "enable" => backup.enable = value.trim().parse().ok(),
+            "server" => backup.server = hex_decode(value.trim()),
+            "bypass" => backup.bypass = hex_decode(value.trim()),
+            "auto_config" => backup.auto_config = hex_decode(value.trim()),
+            "auto_detect" => backup.auto_detect = value.trim().parse().ok(),
+            _ => {}
+        }
+    }
+    Some(backup)
+}
+
+/// 剔除“当前设置其实指向本实例”的字段。
+///
+/// 旧版本没有备份机制：新版本第一次接管时，注册表里残留的是旧版本自己写的
+/// 代理/PAC。若原样备份，关闭系统代理时会把这些失效地址“恢复”回去。
+fn strip_own_proxy(mut backup: ProxyBackup, listen: &str, api: &str) -> ProxyBackup {
+    let listen = listen.trim();
+    let api = api.trim();
+    if backup
+        .server
+        .as_deref()
+        .is_some_and(|server| server.eq_ignore_ascii_case(listen))
+    {
+        backup.server = None;
+        if backup.enable == Some(1) {
+            backup.enable = Some(0);
+        }
+    }
+    if backup
+        .auto_config
+        .as_deref()
+        .is_some_and(|url| pac_url_matches(url, api))
+    {
+        backup.auto_config = None;
+    }
+    backup
+}
+
+/// 首次接管系统代理前保存用户原有设置；已有备份（上次接管遗留）时保持不动。
+fn save_backup_once(handle: HKEY, listen: &str, api: &str) {
+    let path = backup_path();
+    if path.exists() {
+        return;
+    }
+    let backup = strip_own_proxy(
+        ProxyBackup {
+            enable: read_dword(handle, VALUE_ENABLE),
+            server: read_string(handle, VALUE_SERVER),
+            bypass: read_string(handle, VALUE_OVERRIDE),
+            auto_config: read_string(handle, VALUE_AUTO_CONFIG),
+            auto_detect: read_dword(handle, VALUE_AUTO_DETECT),
+        },
+        listen,
+        api,
+    );
+    if write_backup(&backup) {
+        br_core::info!(
+            "saved original system proxy settings before takeover (backup: {})",
+            path.display()
+        );
+    }
+}
+
+/// 按备份恢复用户原有代理设置；没有备份返回 `Ok(false)`。
+fn restore_backup(handle: HKEY) -> Result<bool> {
+    let Some(backup) = load_backup() else {
+        return Ok(false);
+    };
+    match backup.enable {
+        Some(value) => write_dword(handle, VALUE_ENABLE, value)?,
+        None => delete_value(handle, VALUE_ENABLE)?,
+    }
+    match backup.auto_detect {
+        Some(value) => write_dword(handle, VALUE_AUTO_DETECT, value)?,
+        None => write_dword(handle, VALUE_AUTO_DETECT, 0)?,
+    }
+    match &backup.server {
+        Some(value) => write_string(handle, VALUE_SERVER, value)?,
+        None => delete_value(handle, VALUE_SERVER)?,
+    }
+    match &backup.bypass {
+        Some(value) => write_string(handle, VALUE_OVERRIDE, value)?,
+        None => delete_value(handle, VALUE_OVERRIDE)?,
+    }
+    match &backup.auto_config {
+        Some(value) => write_string(handle, VALUE_AUTO_CONFIG, value)?,
+        None => delete_value(handle, VALUE_AUTO_CONFIG)?,
+    }
+    let path = backup_path();
+    if let Err(error) = std::fs::remove_file(&path) {
+        br_core::warn!(
+            "failed to remove system proxy backup {} after restore: {error}",
+            path.display()
+        );
+    }
+    Ok(true)
+}
+
 /// 开启系统代理（全局模式）。
 ///
 /// `bypass_extra` 是用户配置的代理例外列表（`;` 分隔，来自 BOOMRouter.conf 的
 /// `bypass` 指令），追加到内置旁路列表之后写入 `ProxyOverride`。
-pub fn enable(server: &str, bypass_extra: &str) -> Result<SystemProxyState> {
+pub fn enable(server: &str, bypass_extra: &str, api: &str) -> Result<SystemProxyState> {
     if server.trim().is_empty() {
         return Err(Error::config("system proxy server address must not be empty"));
     }
@@ -281,6 +516,7 @@ pub fn enable(server: &str, bypass_extra: &str) -> Result<SystemProxyState> {
     // 保留系统里已有的例外（用户在 Internet 选项里手加的目标），别覆盖掉。
     let existing = read_string(handle, VALUE_OVERRIDE);
     let override_value = combine_bypass(bypass_extra, existing.as_deref());
+    save_backup_once(handle, server, api);
     let result = (|| -> Result<()> {
         write_dword(handle, VALUE_ENABLE, 1)?;
         // 接管代理时关掉「自动检测设置」，保证手动代理确定生效。
@@ -386,11 +622,12 @@ fn push_unique(entries: &mut Vec<String>, entry: &str) {
 }
 
 /// 开启 PAC 模式系统代理（`pac_url` 指向控制接口的 `/pac` 端点）。
-pub fn enable_pac(pac_url: &str) -> Result<SystemProxyState> {
+pub fn enable_pac(pac_url: &str, listen: &str, api: &str) -> Result<SystemProxyState> {
     if pac_url.trim().is_empty() {
         return Err(Error::config("PAC url must not be empty"));
     }
     let handle = open_key(KEY_SET_VALUE | KEY_QUERY_VALUE)?;
+    save_backup_once(handle, listen, api);
     let result = (|| -> Result<()> {
         // PAC 模式下 ProxyEnable 必须为 0，浏览器只看 AutoConfigURL。
         write_dword(handle, VALUE_ENABLE, 0)?;
@@ -409,10 +646,14 @@ pub fn enable_pac(pac_url: &str) -> Result<SystemProxyState> {
     state()
 }
 
-/// 关闭系统代理。
+/// 关闭系统代理（恢复接管前的用户设置；首次接管时没有备份则按默认清空）。
 pub fn disable() -> Result<SystemProxyState> {
     let handle = open_key(KEY_SET_VALUE | KEY_QUERY_VALUE)?;
     let result = (|| -> Result<()> {
+        if restore_backup(handle)? {
+            br_core::info!("restored the system proxy settings saved before takeover");
+            return Ok(());
+        }
         // 取消「为 LAN 使用代理」勾选（Internet 选项里的「代理」那一行）。
         write_dword(handle, VALUE_ENABLE, 0)?;
         // 显式取消「自动检测设置 / 自动代理」，不要让它被顶上来。
@@ -451,7 +692,7 @@ pub fn cleanup_on_exit(listen: &str, api: &str) {
         || state
             .pac_url
             .as_deref()
-            .is_some_and(|url| url.contains(api) && url.contains("/pac"));
+            .is_some_and(|url| pac_url_matches(url, api));
     if !ours {
         return;
     }
@@ -565,5 +806,100 @@ mod tests {
         assert_eq!(translate_override_entry("<local>"), None);
         assert_eq!(translate_override_entry("  "), None);
         assert_eq!(translate_override_entry("not a host"), None);
+    }
+
+    #[test]
+    fn pac_url_matches_only_our_own_pac_endpoint() {
+        assert!(pac_url_matches(
+            "http://127.0.0.1:49090/pac?mode=geo&v=1",
+            "0.0.0.0:49090"
+        ));
+        assert!(pac_url_matches("http://127.0.0.1:49090/pac", "127.0.0.1:49090"));
+        assert!(pac_url_matches(
+            "http://[::1]:49090/pac?v=2",
+            "[::]:49090"
+        ));
+        // 其它端口、其它路径、前缀相似的路径都不算本实例。
+        assert!(!pac_url_matches("http://127.0.0.1:49091/pac", "127.0.0.1:49090"));
+        assert!(!pac_url_matches(
+            "http://127.0.0.1:49090/other?x=1",
+            "127.0.0.1:49090"
+        ));
+        assert!(!pac_url_matches(
+            "http://127.0.0.1:49090/pacman",
+            "127.0.0.1:49090"
+        ));
+        assert!(!pac_url_matches("not a url", "127.0.0.1:49090"));
+    }
+
+    #[test]
+    fn strip_own_proxy_drops_previous_instance_settings() {
+        let backup = strip_own_proxy(
+            ProxyBackup {
+                enable: Some(0),
+                server: None,
+                bypass: None,
+                auto_config: Some("http://127.0.0.1:49090/pac?mode=geo&v=7".to_string()),
+                auto_detect: Some(0),
+            },
+            "127.0.0.1:10808",
+            "127.0.0.1:49090",
+        );
+        assert_eq!(backup.auto_config, None);
+        assert_eq!(backup.enable, Some(0));
+
+        let global = strip_own_proxy(
+            ProxyBackup {
+                enable: Some(1),
+                server: Some("127.0.0.1:10808".to_string()),
+                bypass: None,
+                auto_config: None,
+                auto_detect: Some(0),
+            },
+            "127.0.0.1:10808",
+            "127.0.0.1:49090",
+        );
+        assert_eq!(global.server, None);
+        assert_eq!(global.enable, Some(0));
+
+        // 用户的真实代理设置必须原样保留。
+        let user = strip_own_proxy(
+            ProxyBackup {
+                enable: Some(1),
+                server: Some("127.0.0.1:7890".to_string()),
+                bypass: None,
+                auto_config: Some("http://127.0.0.1:7890/pac".to_string()),
+                auto_detect: Some(0),
+            },
+            "127.0.0.1:10808",
+            "127.0.0.1:49090",
+        );
+        assert_eq!(user.server.as_deref(), Some("127.0.0.1:7890"));
+        assert_eq!(
+            user.auto_config.as_deref(),
+            Some("http://127.0.0.1:7890/pac")
+        );
+        assert_eq!(user.enable, Some(1));
+    }
+
+    #[test]
+    fn pac_mode_requires_exact_geo_query_value() {
+        assert_eq!(
+            pac_mode_from_url("http://127.0.0.1:49090/pac?mode=geo&v=1"),
+            "geo"
+        );
+        assert_eq!(
+            pac_mode_from_url("http://127.0.0.1:49090/pac?v=1&mode=geo"),
+            "geo"
+        );
+        assert_eq!(
+            pac_mode_from_url("http://127.0.0.1:49090/pac?mode=geometry"),
+            "pac"
+        );
+        assert_eq!(
+            pac_mode_from_url("http://127.0.0.1:49090/pac?xmode=geo"),
+            "pac"
+        );
+        assert_eq!(pac_mode_from_url("http://127.0.0.1:49090/pac"), "pac");
     }
 }

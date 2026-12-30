@@ -62,6 +62,12 @@ impl PaddingScheme {
                     if min <= 0 || max <= 0 {
                         return Err(Error::protocol("padding range must be positive"));
                     }
+                    // 帧头 dataLen 是 u16：上界超过 65535 无法编码，也会导致巨量分配。
+                    if max > i32::from(u16::MAX) {
+                        return Err(Error::protocol(
+                            "padding range exceeds the maximum frame size (65535)",
+                        ));
+                    }
                     sizes.push(random_in_range(min, max)?);
                 }
             }
@@ -146,7 +152,7 @@ pub fn split_records(
             // waste 帧头（7 字节）装得下才填充；装不下则按剩余数据原样发出。
             // anytls 填充是可选混淆，接收端按帧解析，无填充同样合法。
             if let Some(padding_len) = (size - remaining.len()).checked_sub(HEADER_OVERHEAD) {
-                if padding_len > 0 {
+                if padding_len > 0 && padding_len <= u16::MAX as usize {
                     record.push(0); // cmdWaste
                     record.extend_from_slice(&0u32.to_be_bytes());
                     record.extend_from_slice(&(padding_len as u16).to_be_bytes());

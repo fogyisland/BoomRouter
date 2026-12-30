@@ -706,6 +706,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VisionWriter<W> {
         }
         this.out.clear();
         this.out_pos = 0;
+        // 帧已完整写出：清掉待确认计数，避免下一次 poll_write 误报旧帧长度。
+        this.pending_plain = None;
         this.io.poll_flush_io(cx)
     }
 

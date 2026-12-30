@@ -223,17 +223,23 @@ impl TunService {
     }
 
     /// 刷新绕过 TUN 的路由：代理服务器切换后，旧的绕过路由需要更新。
+    ///
+    /// 解析不到任何目标（节点地址解析失败等）时保持旧路由不动，避免在途连接断流；
+    /// `update_bypass` 失败时也会自行回滚新增项并保留旧路由，下一轮刷新重试。
     async fn refresh_bypass(&self) {
         let Some(network) = self.network.clone() else {
             return;
         };
         let targets = bypass_targets(&self.state).await;
         if targets.is_empty() {
+            br_core::warn!("tun bypass targets are empty; keeping the previous bypass routes");
             return;
         }
         let mut guard = network.lock().await;
         if let Err(error) = guard.update_bypass(&targets) {
-            br_core::warn!("failed to refresh the tun bypass routes: {error}");
+            br_core::warn!(
+                "failed to refresh the tun bypass routes (keeping the previous routes): {error}"
+            );
         }
     }
 

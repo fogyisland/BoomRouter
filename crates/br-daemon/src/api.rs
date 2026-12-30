@@ -872,7 +872,10 @@ fn script_version(script: &str) -> u64 {
 
 /// 构造 PAC 地址（带内容版本号，避免客户端用缓存的旧脚本）。
 fn pac_url(state: &AppState, mode: &str) -> String {
-    let api = &state.runtime().config.api;
+    let config = &state.runtime().config;
+    let api = &config.api;
+    // 浏览器访问的是回环地址：监听在 0.0.0.0 / [::] 时必须用映射后的地址。
+    let api = crate::local_proxy_addr(api);
     let version = script_version(&pac_script(state, mode));
     if mode == "geo" {
         format!("http://{api}/pac?mode=geo&v={version}")
@@ -909,18 +912,27 @@ fn system_proxy_response(wants_text: bool) -> Response {
     }
 }
 
+/// 本实例的代理监听地址与控制接口地址（均已映射为回环地址）。
+fn own_endpoints(state: &AppState) -> (String, String) {
+    let runtime = state.runtime();
+    (
+        crate::local_proxy_addr(&runtime.config.listen),
+        crate::local_proxy_addr(&runtime.config.api),
+    )
+}
+
 fn system_proxy_enable_response(state: &AppState, request: &Request, wants_text: bool) -> Response {
     // `?mode=pac` 走 PAC 模式（AutoConfigURL 指向 /pac），缺省仍是全局模式。
     let mode = query_param(&request.query, "mode").unwrap_or_else(|| "global".to_string());
+    let (listen, api) = own_endpoints(state);
     let result = match mode.as_str() {
-        "pac" => crate::win::enable_pac_system_proxy(&pac_url(state, "pac")),
-        "geo" => crate::win::enable_pac_system_proxy(&pac_url(state, "geo")),
+        "pac" => crate::win::enable_pac_system_proxy(&pac_url(state, "pac"), &listen, &api),
+        "geo" => crate::win::enable_pac_system_proxy(&pac_url(state, "geo"), &listen, &api),
         "global" => {
             let config = &state.runtime().config;
-            let server = crate::local_proxy_addr(&config.listen);
             // 全局模式例外走 Windows ProxyOverride（分号分隔）。
             let bypass_extra = config.bypass.join(";");
-            crate::win::enable_system_proxy(&server, &bypass_extra)
+            crate::win::enable_system_proxy(&listen, &bypass_extra, &api)
         }
         other => {
             return Response::error(
@@ -1709,10 +1721,11 @@ fn reapply_system_proxy_if_owned(state: &AppState, extra_listens: &[&str]) {
     };
     let config = &state.runtime().config;
     let local_listen = crate::local_proxy_addr(&config.listen);
+    let local_api = crate::local_proxy_addr(&config.api);
     let owns_pac = proxy
         .pac_url
         .as_deref()
-        .map(|url| url.contains(config.api.as_str()))
+        .map(|url| crate::win::pac_url_points_to_instance(url, &local_api))
         .unwrap_or(false);
     let owns_global = proxy
         .server
@@ -1726,11 +1739,16 @@ fn reapply_system_proxy_if_owned(state: &AppState, extra_listens: &[&str]) {
                 })
         })
         .unwrap_or(false);
+    let local_api = crate::local_proxy_addr(&config.api);
     let result = match proxy.mode.as_str() {
-        "pac" if owns_pac => crate::win::enable_pac_system_proxy(&pac_url(state, "pac")),
-        "geo" if owns_pac => crate::win::enable_pac_system_proxy(&pac_url(state, "geo")),
+        "pac" if owns_pac => {
+            crate::win::enable_pac_system_proxy(&pac_url(state, "pac"), &local_listen, &local_api)
+        }
+        "geo" if owns_pac => {
+            crate::win::enable_pac_system_proxy(&pac_url(state, "geo"), &local_listen, &local_api)
+        }
         "global" if owns_global => {
-            crate::win::enable_system_proxy(&local_listen, &config.bypass.join(";"))
+            crate::win::enable_system_proxy(&local_listen, &config.bypass.join(";"), &local_api)
         }
         "pac" | "geo" | "global" => {
             br_core::warn!(

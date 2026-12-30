@@ -600,6 +600,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        // 上一帧已完整写出：清掉待确认计数，避免下一次 poll_write 误报旧长度。
+        this.write_pending = None;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
@@ -616,6 +618,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        this.write_pending = None;
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }

@@ -74,6 +74,8 @@ pub struct TunnelServer {
     tunnel_client: Mutex<HashMap<u32, String>>,
     /// 隧道号 → 所属 agent。
     tunnel_owner: Mutex<HashMap<u32, String>>,
+    /// 已使用票据（票据原文 → 过期时间秒），防止同一张票据被重放。
+    used_tickets: Mutex<HashMap<String, u64>>,
     next_tunnel: Mutex<u32>,
     /// 是否允许访问私网目标（私有部署场景，默认关闭）。
     allow_private: bool,
@@ -97,6 +99,7 @@ impl TunnelServer {
             clients: Mutex::new(HashMap::new()),
             tunnel_client: Mutex::new(HashMap::new()),
             tunnel_owner: Mutex::new(HashMap::new()),
+            used_tickets: Mutex::new(HashMap::new()),
             next_tunnel: Mutex::new(1),
             allow_private,
             tls_acceptor,
@@ -306,6 +309,17 @@ impl TunnelServer {
         Ok(())
     }
 
+    /// 登记一张票据为已使用；重复使用返回错误（防重放）。
+    fn mark_ticket_used(&self, ticket: &str, now: u64, expires_at: u64) -> Result<()> {
+        let mut guard = Self::lock(&self.used_tickets);
+        guard.retain(|_, expiry| *expiry > now);
+        if guard.contains_key(ticket) {
+            return Err(Error::protocol("ticket has already been used"));
+        }
+        guard.insert(ticket.to_string(), expires_at);
+        Ok(())
+    }
+
     /// 客户端连接：校验票据、挑选 agent、建立隧道并双向转发。
     async fn handle_client<S>(self: Arc<Self>, mut stream: S, line: String) -> Result<()>
     where
@@ -315,7 +329,10 @@ impl TunnelServer {
             .strip_prefix("TICKET ")
             .ok_or_else(|| Error::protocol("client did not send a TICKET line"))?;
         let now = now_secs();
-        let (agent_id, ticket_target, _expires, client_tag) = self.tickets.verify(ticket, now)?;
+        let (agent_id, ticket_target, expires_at, client_tag) =
+            self.tickets.verify(ticket, now)?;
+        // 票据一次性：同一张有效票据第二次出现即视为重放，直接拒绝。
+        self.mark_ticket_used(ticket, now, expires_at)?;
 
         // 目标：票据里绑定（`host:port`），或由客户端在握手里指定（票据为 `*`）。
         let target = if ticket_target == "*" {

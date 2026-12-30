@@ -29,9 +29,14 @@ function verifyPassword(password, stored) {
 }
 
 function clientIp(request) {
-  const xff = request.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim();
+  // 只有当部署在可信反向代理之后（显式设置 BR_TRUST_PROXY=1/true）才采信
+  // X-Forwarded-For；否则任意客户端都能伪造该头绕过登录防爆破限流。
+  const trustProxy = process.env.BR_TRUST_PROXY === '1' || process.env.BR_TRUST_PROXY === 'true';
+  if (trustProxy) {
+    const xff = request.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      return xff.split(',')[0].trim();
+    }
   }
   return request.socket?.remoteAddress || 'unknown';
 }

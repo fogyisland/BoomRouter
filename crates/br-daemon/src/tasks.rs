@@ -15,10 +15,36 @@ use crate::pool;
 use crate::state::AppState;
 use crate::wifi;
 
+/// 拉起一个常驻后台任务并监督：正常退出或 panic 时记录错误并自动重启，
+/// 避免可选后台任务静默退出拖垮整个守护进程。
+pub fn spawn_supervised<F, Fut>(
+    name: &'static str,
+    state: Arc<AppState>,
+    run: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(Arc<AppState>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            let handle = tokio::spawn(run(state.clone()));
+            match handle.await {
+                Ok(()) => br_core::warn!("{name} exited unexpectedly; restarting"),
+                Err(error) => {
+                    br_core::warn!("{name} terminated abnormally ({error}); restarting")
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+}
+
 /// 每秒把待落库日志写入数据库。
 pub async fn persist_logs(state: Arc<AppState>) {
     let Some(hub) = log::hub() else {
         br_core::warn!("log persistence disabled: global log hub not initialized");
+        std::future::pending::<()>().await;
         return;
     };
     if state.db.is_none() {
@@ -377,7 +403,8 @@ pub async fn pool_loop(state: Arc<AppState>) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // 反向隧道任务：与中继的连接由它维持，断线后按退避重连。
-    let mut relay_task: Option<(String, tokio::task::JoinHandle<()>)> = None;
+    // 键包含（地址、token、TLS 指纹）：任一项变化都重启隧道任务，避免沿用旧令牌。
+    let mut relay_task: Option<((String, String, String), tokio::task::JoinHandle<()>)> = None;
     loop {
         ticker.tick().await;
         let runtime = state.runtime();
@@ -410,21 +437,27 @@ pub async fn pool_loop(state: Arc<AppState>) {
         };
         // 维护反向隧道：接入点变化时重启任务，未注册时停止任务。
         let endpoint = endpoint.map(|(url, token, fingerprint)| {
-            (normalize_relay_address(&url), token, fingerprint)
+            (
+                normalize_relay_address(&url),
+                token,
+                fingerprint.trim().to_string(),
+            )
         });
         match (endpoint, relay_task.as_ref()) {
-            (Some((address, _token, _tls)), Some((current, _))) if *current == address => {}
-            (Some((address, token, tls_fingerprint)), _) => {
+            (Some((address, token, tls)), Some((current, _)))
+                if current.0 == address && current.1 == token && current.2 == tls => {}
+            (Some((address, token, tls)), _) => {
                 if let Some((_, handle)) = relay_task.take() {
                     handle.abort();
                 }
                 let agent_id = config.pool_agent_id.clone().unwrap_or_default();
                 let task_address = address.clone();
                 let task_policy = Arc::clone(&policy_handle);
-                let task_tls = if tls_fingerprint.trim().is_empty() {
+                let task_key = (address, token.clone(), tls.clone());
+                let task_tls = if tls.trim().is_empty() {
                     None
                 } else {
-                    Some(tls_fingerprint.trim().to_string())
+                    Some(tls)
                 };
                 let handle = tokio::spawn(async move {
                     let mut delay = 2u64;
@@ -445,7 +478,7 @@ pub async fn pool_loop(state: Arc<AppState>) {
                         delay = (delay * 2).min(60);
                     }
                 });
-                relay_task = Some((address, handle));
+                relay_task = Some((task_key, handle));
             }
             (None, _) => {
                 if let Some((_, handle)) = relay_task.take() {

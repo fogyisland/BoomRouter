@@ -590,19 +590,39 @@ fn try_decode_chunked(data: &[u8], max_body: usize) -> Result<Option<Vec<u8>>> {
                 }
             }
         }
-        if out.len() + size > max_body {
+        let next = match pos.checked_add(size) {
+            Some(value) => value,
+            None => {
+                return Err(Error::protocol(
+                    "HTTP chunk size overflows the address space",
+                ))
+            }
+        };
+        let chunk_end = match next.checked_add(2) {
+            Some(value) => value,
+            None => {
+                return Err(Error::protocol(
+                    "HTTP chunk size overflows the address space",
+                ))
+            }
+        };
+        if out
+            .len()
+            .checked_add(size)
+            .is_none_or(|total| total > max_body)
+        {
             return Err(Error::protocol(format!(
                 "HTTP chunked body exceeds limit ({max_body} bytes)"
             )));
         }
-        if data.len() < pos + size + 2 {
+        if data.len() < chunk_end {
             return Ok(None);
         }
-        out.extend_from_slice(&data[pos..pos + size]);
-        if &data[pos + size..pos + size + 2] != b"\r\n" {
+        out.extend_from_slice(&data[pos..next]);
+        if &data[next..chunk_end] != b"\r\n" {
             return Err(Error::protocol("chunk data not followed by CRLF"));
         }
-        pos += size + 2;
+        pos = chunk_end;
     }
 }
 

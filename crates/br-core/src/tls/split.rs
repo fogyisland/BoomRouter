@@ -403,6 +403,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsWriteHalf<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        // 已完整写出：清掉待确认计数，避免下一次 poll_write 误报旧帧长度。
+        this.write_pending = None;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
@@ -419,6 +421,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsWriteHalf<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        this.write_pending = None;
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }
