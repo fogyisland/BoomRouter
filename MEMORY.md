@@ -174,6 +174,10 @@
 - **部署核验**：覆盖三 exe 后重启 daemon（PID 30056）+ desktop；重新 `POST /system-proxy/enable?mode=geo`；
   `/pac?mode=geo` 707,820 字节纯 ASCII；`sysproxy-backup.txt` 仅含 `enable 0` + bypass（未把自己备份成原设置）。
   注意：`/shutdown` 优雅退出会清理系统代理，重启后仍需重新启用 `mode=geo`。
+- **平板/Android APK 重编**（2026-12-30 21:27）：三 ABI `.so` 重编 `.\scripts\build-android.ps1`，
+  APK 重打 `dist\android\BOOMRouter.apk`（31,083,563 字节，21:27:09），`package.ps1 -Direct` 重同步
+  `Up/` → **2026/12/30 21:28:05，52 文件 / 166.0 MB**。Linux 路由器三架构 musl 二进制本轮未重建
+  （`dist/router` 仍为 12-29 版本，后续若有需要按硬规则跑 `build-router.sh`）。
 
 ### 2026-12-30 · GEO PAC 超 Chromium 大小上限修复轮（系统代理已启用但浏览器不走）
 
