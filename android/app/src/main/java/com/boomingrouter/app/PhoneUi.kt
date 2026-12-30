@@ -10,6 +10,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -150,6 +151,19 @@ class PhoneUi(
             setPadding(UiKit.dp(context, 16), UiKit.dp(context, 12), UiKit.dp(context, 16), UiKit.dp(context, 8))
         }
         val titleRow = UiKit.row(context)
+        // 头部品牌 Logo（与桌面端 / 启动图标同一套设计）。
+        val logoSize = UiKit.dp(context, 28)
+        val logo = ImageView(context).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        titleRow.addView(
+            logo,
+            LinearLayout.LayoutParams(logoSize, logoSize).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setMargins(0, 0, UiKit.dp(context, 8), 0)
+            },
+        )
         titleRow.addView(
             UiKit.text(context, "BOOMRouter", 18f, UiKit.TEXT, bold = true),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),

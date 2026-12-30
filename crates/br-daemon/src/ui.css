@@ -95,11 +95,9 @@ input::placeholder, textarea::placeholder { color: var(--muted); }
   margin-bottom: 14px;
 }
 .brand .logo {
-  width: 34px; height: 34px; border-radius: 9px;
-  display: grid; place-items: center;
-  background: linear-gradient(135deg, var(--accent), #7c5cff);
-  color: #fff; font-weight: 700; font-size: 13px; letter-spacing: .5px;
-  box-shadow: 0 2px 12px rgba(76, 141, 255, .35);
+  width: 34px; height: 34px; flex: none;
+  background: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiMwMEMyRkYiLz48c3RvcCBvZmZzZXQ9IjAuNSIgc3RvcC1jb2xvcj0iIzJGNkJGRiIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzZEMjhEOSIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHg9IjgiIHk9IjgiIHdpZHRoPSIyNDAiIGhlaWdodD0iMjQwIiByeD0iNTgiIGZpbGw9InVybCgjZykiLz48cGF0aCBkPSJNNTEuNSA4MC41IEw5My41IDEzOC41IE01MS41IDEzOC41IEw5My41IDEzOC41IE01MS41IDE5Ni41IEw5My41IDEzOC41IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iMjAiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjxwYXRoIGQ9Ik05My41IDEzOC41IEwxNDUuNSAxMzguNSIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIxIiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48ZyBmaWxsPSIjZmZmIj48Y2lyY2xlIGN4PSI1MS41IiBjeT0iODAuNSIgcj0iMTUuMCIvPjxjaXJjbGUgY3g9IjUxLjUiIGN5PSIxMzguNSIgcj0iMTUuMCIvPjxjaXJjbGUgY3g9IjUxLjUiIGN5PSIxOTYuNSIgcj0iMTUuMCIvPjxjaXJjbGUgY3g9IjkzLjUiIGN5PSIxMzguNSIgcj0iMjAuMCIvPjwvZz48cG9seWdvbiBwb2ludHM9IjE0MS41IDkwLjUgMjE5LjUgMTM4LjUgMTQxLjUgMTg2LjUiIGZpbGw9IiNmZmYiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIxNCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxwb2x5Z29uIHBvaW50cz0iMjEzLjUsNjYuNSAxOTcuMCw2OC44IDIwNy4xLDgyLjEgMTkzLjgsNzIuMCAxOTEuNSw4OC41IDE4OS4yLDcyLjAgMTc1LjksODIuMSAxODYuMCw2OC44IDE2OS41LDY2LjUgMTg2LjAsNjQuMiAxNzUuOSw1MC45IDE4OS4yLDYxLjAgMTkxLjUsNDQuNSAxOTMuOCw2MS4wIDIwNy4xLDUwLjkgMTk3LjAsNjQuMiIgZmlsbD0iI0ZGQjAyMCIvPjwvc3ZnPg==") center / contain no-repeat;
+  filter: drop-shadow(0 2px 8px rgba(47, 107, 255, .35));
 }
 .brand strong { display: block; font-size: 15px; letter-spacing: .2px; }
 .brand small { color: var(--muted); font-size: 11px; }

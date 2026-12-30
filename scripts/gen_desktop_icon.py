@@ -1,75 +1,31 @@
 # -*- coding: utf-8 -*-
 """生成 BOOMRouter 桌面端应用图标 br-icon.ico。
 
-设计：深色圆角方块底 + 青色广播信号（中心圆点 + 两道上弧），32 位 BGRA 原始帧。
-ICO 结构手工构造（不使用 PNG 帧压缩），便于 Rust 侧用极小解析器读取。
+设计：见 `scripts/logo.py`（渐变圆角底 + 白色路由箭头 + 琥珀星芒），
+与 Android 图标共用同一套绘制代码。
+输出为 32 位 BGRA 原始帧（不使用 PNG 帧压缩），便于 Rust 侧用极小解析器读取。
 
 用法：python scripts/gen_desktop_icon.py
 输出：crates/br-desktop/assets/br-icon.ico
+（WPF 桌面端用的 app.ico 由脚本同步复制一份）
 """
 
 import struct
+import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
-# 画布超采样倍数（4x 抗锯齿）。
-SS = 4
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import logo  # noqa: E402
+
 MASTER = 256
-CANVAS = MASTER * SS
-
 # 输出的帧尺寸（从大到小）。
 SIZES = [256, 128, 64, 48, 32, 24, 16]
 
-# 配色（RGB）。
-BG_TOP = (0x14, 0x24, 0x38)
-BG_BOTTOM = (0x0B, 0x1A, 0x2A)
-CYAN_BRIGHT = (0x4F, 0xC3, 0xF7)
-CYAN_MAIN = (0x29, 0xB6, 0xF6)
-
-OUTPUT = Path(__file__).resolve().parent.parent / "crates" / "br-desktop" / "assets" / "br-icon.ico"
-
-
-def build_master() -> Image.Image:
-    """绘制 256 主图标（内部以 CANVAS 尺寸绘制后缩回）。"""
-    img = Image.new("RGBA", (CANVAS, CANVAS), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    # 背景圆角方块 + 垂直渐变（逐行矩形近似）。
-    margin = 16 * SS
-    radius = 56 * SS
-    top, bottom = margin, CANVAS - margin
-    for y in range(top, bottom):
-        t = (y - top) / max(1, bottom - top)
-        color = tuple(int(a + (b - a) * t) for a, b in zip(BG_TOP, BG_BOTTOM)) + (255,)
-        draw.line([(margin, y), (CANVAS - margin, y)], fill=color)
-    # 用遮罩把渐变裁成圆角。
-    mask = Image.new("L", (CANVAS, CANVAS), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(
-        [margin, top, CANVAS - margin, bottom], radius=radius, fill=255
-    )
-    img.putalpha(mask)
-
-    # 广播信号：中心圆点 + 两道上弧（PIL 角度 0°=三点钟方向，正上方为 270°）。
-    cx, cy = CANVAS // 2, int(CANVAS * 0.62)
-    dot_r = 13 * SS
-    draw.ellipse(
-        [cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r],
-        fill=CYAN_BRIGHT + (255,),
-    )
-    for radius, width, color in (
-        (26 * SS, 12 * SS, CYAN_MAIN),
-        (43 * SS, 10 * SS, CYAN_BRIGHT),
-    ):
-        draw.arc(
-            [cx - radius, cy - radius, cx + radius, cy + radius],
-            start=220,
-            end=320,
-            fill=color + (255,),
-            width=width,
-        )
-
-    return img.resize((MASTER, MASTER), Image.LANCZOS)
+REPO = Path(__file__).resolve().parent.parent
+OUTPUT = REPO / "crates" / "br-desktop" / "assets" / "br-icon.ico"
+WPF_OUTPUT = REPO / "wpf" / "BOOMRouter.Desktop" / "app.ico"
 
 
 def bmp_frame(image: Image.Image) -> bytes:
@@ -135,7 +91,12 @@ def write_ico(master: Image.Image, path: Path) -> None:
 
 
 def main() -> None:
-    write_ico(build_master(), OUTPUT)
+    master = logo.full_icon(MASTER)
+    write_ico(master, OUTPUT)
+    # WPF 桌面端使用同一份图标（csproj 的 ApplicationIcon 指向它）。
+    WPF_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    WPF_OUTPUT.write_bytes(OUTPUT.read_bytes())
+    print(f"copied  {WPF_OUTPUT}")
 
 
 if __name__ == "__main__":

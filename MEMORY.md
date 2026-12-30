@@ -1,10 +1,16 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-29 20:40（**安卓端代理不生效根因修复轮**：TUN TCP 序号 off-by-one + 窗口/MSS 分段 +
+> 最后更新：2026-12-30 15:10（**品牌 Logo 换新轮**：青→蓝→紫渐变圆角底 + 白色「多路汇聚 → 加速箭头」路由标记
+> + 琥珀四芒星，桌面 ICO / WPF / Android 自适应与单色层 / 通知小图标 / egui 侧栏 / Web 面板 favicon 与 Logo 统一）
+>
+> 上一次：2026-12-30 01:30（**TUN「下载恒为 0」根因修复**：单任务串行循环改为每连接独立任务 +
+> 国内域名库 `china-domains.txt` + 可配置分离 DNS + 分应用代理 + 界面 1:1 不缩放）
+>
+> 再上一次：2026-12-29 20:40（**安卓端代理不生效根因修复轮**：TUN TCP 序号 off-by-one + 窗口/MSS 分段 +
 > DNS 三态 + TUN 断开取消令牌 + geoip 表扩容与 BOM 坑 + 手机端节点排序）
 >
-> 上一次：2026-12-29 01:05（**Android 分形态界面轮**：手机原生界面 / 平板 Web 面板 +
+> 更早：2026-12-29 01:05（**Android 分形态界面轮**：手机原生界面 / 平板 Web 面板 +
 > **内核与隧道解耦**（内核不带 TUN 启动，界面不必等 VPN 授权）+ **代理模式**（直连/规则/全局/非国内）
 > + 订阅地址入口补齐 + `GET/POST /config/raw` + `/status` 增加 platform/mode 字段 +
 > **APK 图标沿用桌面端样式**；顺带修复 **Android 交叉编译失败** 与 geoip 单测 flaky）
@@ -126,6 +132,34 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-30 · 品牌 Logo 换新轮（全套图标与界面统一）
+
+- **设计（`scripts/logo.py`，共享绘制模块）**：圆角方块底（外边距 8 / 圆角 58，256 设计空间）
+  + 斜向三色渐变（青 `#00C2FF` → 蓝 `#2F6BFF` → 紫 `#6D28D9`，高饱和、明暗背景都醒目）；
+  白色标记 = 左侧三条带节点的支路（y=70/128/186）汇入中心节点 (102,128) → 实心圆角粗箭头（base 150 / tip 228）；
+  右上角琥珀四芒星（中心 (200,56)，r 22 / core 6，`#FFB020`）呼应 BOOM。
+  图形外接框中心 (136.5, 117.5) 用于居中；4x 超采样 + LANCZOS 缩放。
+- **各端形态（同一套几何）**：
+  - 桌面端 ICO → `scripts/gen_desktop_icon.py` 重写：7 帧（256/128/64/48/32/24/16），仍为 32 位 BGRA 原始 BMP 帧
+    （`icon.rs` 解析器不支持 PNG 帧，必须保持）；同时复制到 `wpf/BOOMRouter.Desktop/app.ico`，
+    WPF csproj 加 `<ApplicationIcon>app.ico</ApplicationIcon>`（窗口标题栏随 exe 图标）。
+  - Android → `scripts/gen_android_icon.py` 重写：旧版 `mipmap-*/ic_launcher{,_round}.png`、
+    自适应前景 `ic_launcher_foreground.png`（`ADAPTIVE_SCALE = 0.72`，安全圆内约 75.5 < 78）、
+    新渐变 `drawable/ic_launcher_background.xml`、`mipmap-anydpi-v26/ic_launcher{,_round}.xml`
+    （含 `<monochrome>` 指向新 `mipmap-*/ic_launcher_monochrome.png`，Android 13+ 主题图标）、
+    通知栏小图标 `drawable-*/ic_stat_logo.png`（`BoomingVpnService` 的 `setSmallIcon(R.drawable.ic_stat_logo)`
+    替换 `android.R.drawable.ic_lock_lock`）。
+  - egui 桌面端侧栏（`app.rs`）：`ensure_logo_texture` 用 `icon::rgba_nearest(64)` 懒加载内嵌图标纹理，
+    替代原先自绘的蓝色 "BR" 方块（加载失败仍回退 "BR"）。
+  - 手机原生 UI 顶栏（`PhoneUi.kt`）：`ImageView` 28dp 显示 `R.mipmap.ic_launcher`，位于 "BOOMRouter" 文字左侧。
+  - Web 面板：`ui.html` 加 `<link rel="icon" ...>`（base64 SVG data URL），侧栏 `.brand .logo` 的 "BR"
+    改为 CSS background 的同一份 SVG（`scripts/logo.py` 的 `svg_icon()` 生成）；`ui.css` 的 `.brand .logo` 相应改写。
+- **测试与校验**：`crates/br-desktop/src/icon.rs` 断言更新为「不透明高饱和蓝底像素 + 透明圆角 + 白色箭头像素 + 琥珀星芒像素」；
+  `cargo check` / clippy / 全量测试全过；`package.ps1 -Direct` 完成（WPF 重建后 exe 图标经 `ExtractAssociatedIcon`
+  抽查为新 Logo）；Android 三 ABI 重建 + `package-apk.ps1` 出新包 30,923,819 字节（`dist/android/BOOMRouter.apk`
+  已拷入 `Up/Android/`）；平板 `30481af8` 安装成功；自适应图标 72dp 裁切模拟（圆角/圆形/48/36/24px）均清晰。
+- **其它**：`.gitignore` 加 `__pycache__/`、`*.pyc`；手机 `2b246389` 本轮未插线（图标未在手机实机确认）。
 
 ### 2026-12-30 · TUN「下载恒为 0」根因修复 + 分流/DNS/域名库/界面收尾轮
 

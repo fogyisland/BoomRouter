@@ -147,13 +147,25 @@ mod tests {
         assert_eq!((width, height), (32, 32));
         assert_eq!(rgba.len(), (32 * 32 * 4) as usize);
         let pixels: Vec<[u8; 4]> = rgba.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect();
-        // 圆角方块图标：应存在不透明深色背景像素与透明圆角像素。
-        assert!(pixels.iter().any(|p| p[3] == 255 && p[0] < 64 && p[1] < 64), "should contain opaque dark background");
-        assert!(pixels.iter().any(|p| p[3] < 64), "rounded corners should be transparent");
-        // 应存在青色高亮像素（信号弧）。
+        // 圆角方块图标：应存在不透明的高饱和蓝底像素与透明圆角像素。
         assert!(
-            pixels.iter().any(|p| p[3] > 0x40 && p[0] > 0x40 && p[1] > 0x80 && p[2] > 0xA0),
-            "icon should contain cyan signal pixels"
+            pixels
+                .iter()
+                .any(|p| p[3] == 255 && p[2] > 200 && p[0] < 140),
+            "should contain opaque bright blue gradient pixels"
+        );
+        assert!(pixels.iter().any(|p| p[3] < 64), "rounded corners should be transparent");
+        // 应存在白色路由箭头像素。
+        assert!(
+            pixels.iter().any(|p| p[3] > 224 && p[0] > 224 && p[1] > 224 && p[2] > 224),
+            "icon should contain white route mark pixels"
+        );
+        // 应存在琥珀色星芒像素（BOOM 焦点）。
+        assert!(
+            pixels
+                .iter()
+                .any(|p| p[3] > 200 && p[0] > 0xC0 && p[1] > 0x80 && p[1] < 0xD0 && p[2] < 0x60),
+            "icon should contain amber spark pixels"
         );
     }
 

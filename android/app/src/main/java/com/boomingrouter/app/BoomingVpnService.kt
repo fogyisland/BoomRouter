@@ -336,7 +336,7 @@ class BoomingVpnService : VpnService() {
         return builder
             .setContentTitle("BOOMRouter 正在运行")
             .setContentText("点击打开控制面板")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_stat_logo)
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .build()

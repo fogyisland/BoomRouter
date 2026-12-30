@@ -18,6 +18,7 @@ use crate::api::{
 };
 use crate::backend::{UiCommand, UiEvent};
 use crate::config_view::ConfigViewState;
+use crate::icon;
 use crate::settings_view::SettingsState;
 use crate::theme::{self, Palette, ThemeMode};
 use crate::tray::TrayEvent;
@@ -183,6 +184,8 @@ pub struct DesktopApp {
     donate_qr_texture: Option<egui::TextureHandle>,
     /// 是否已尝试加载过本地收款码图片。
     donate_qr_checked: bool,
+    /// 侧栏品牌 Logo 纹理（来自内嵌应用图标，见 `scripts/logo.py`）。
+    logo_texture: Option<egui::TextureHandle>,
 }
 
 impl DesktopApp {
@@ -257,6 +260,7 @@ impl DesktopApp {
             show_donate_modal: false,
             donate_qr_texture: None,
             donate_qr_checked: false,
+            logo_texture: None,
         }
     }
 
@@ -427,19 +431,29 @@ impl DesktopApp {
     /// 左侧导航栏：品牌 + 页面导航 + 主题切换 + 运行信息。
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let palette = theme::palette(self.theme_mode);
-        // 品牌区：自绘 "BR" 徽标（对齐 Web 控制台 logo）。
-        // 不用文本图标：egui 默认字体缺 ◈ 等字形，会渲染成缺字形方块。
+        // 品牌区：应用 Logo（与 exe 图标 / Android 图标同一套设计，见 scripts/logo.py）。
+        let ctx = ui.ctx().clone();
+        self.ensure_logo_texture(&ctx);
         ui.horizontal(|ui| {
-            let (badge, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(badge, egui::Rounding::same(7.0), palette.accent);
-            ui.painter().text(
-                badge.center(),
-                egui::Align2::CENTER_CENTER,
-                "BR",
-                egui::FontId::proportional(13.0),
-                Color32::WHITE,
-            );
+            match &self.logo_texture {
+                Some(texture) => {
+                    ui.add(egui::Image::new((texture.id(), egui::vec2(30.0, 30.0))));
+                }
+                None => {
+                    // 纹理加载失败时的兜底：自绘 "BR" 徽标。
+                    let (badge, _) =
+                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(badge, egui::Rounding::same(7.0), palette.accent);
+                    ui.painter().text(
+                        badge.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "BR",
+                        egui::FontId::proportional(13.0),
+                        Color32::WHITE,
+                    );
+                }
+            }
             ui.label(RichText::new("BOOMRouter").strong().size(15.0));
         });
         ui.add_space(4.0);
@@ -2820,6 +2834,25 @@ impl DesktopApp {
                 self.show_donate_modal = true;
             }
         });
+    }
+
+    /// 加载侧栏品牌 Logo 纹理（内嵌应用图标，64px 帧，懒加载一次）。
+    fn ensure_logo_texture(&mut self, ctx: &Context) {
+        if self.logo_texture.is_some() {
+            return;
+        }
+        let Ok((width, height, rgba)) = icon::rgba_nearest(64) else {
+            return;
+        };
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            &rgba,
+        );
+        self.logo_texture = Some(ctx.load_texture(
+            "boomrouter-logo",
+            image,
+            egui::TextureOptions::LINEAR,
+        ));
     }
 
     /// 加载微信收款码纹理：优先读取程序同目录外置 `wechat-pay.png`，否则使用内嵌图片。
