@@ -7,6 +7,7 @@
 pub mod api;
 pub mod bypassfile;
 pub mod geo;
+mod geo_codec;
 pub mod inbound;
 pub mod json;
 pub mod launcher;

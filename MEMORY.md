@@ -133,6 +133,31 @@
 
 ## 最近完成的轮次
 
+### 2026-12-30 · GEO PAC 超 Chromium 大小上限修复轮（系统代理已启用但浏览器不走）
+
+- **根因**：`/pac?mode=geo` 达 **1,523,660 字节**（`CN_SUFFIX_BLOB` 1,355,383 字符 / 107,590 条后缀 + `CN_IPS` 165 KB），
+  超过 Chromium（Chrome/Edge）约 **1 MiB** 的 PAC 脚本硬上限（实测 1,000,000 可用、1,200,000 失败），
+  浏览器拒绝整段脚本后**静默直连** → 表现为「系统代理已启用但网页仍直连」。注册表 `AutoConfigURL`、
+  `/system-proxy` 均显示 enabled/mode=geo，PAC 逻辑本身无误（Node 评估路由正确）。
+- **修复**：`crates/br-daemon/src/geo_codec.rs`（新，Rust 编码器 + `#[cfg(test)]` 解码器）+ `geo.rs`：
+  域名表压缩（排序 + 公共前缀长度编码 0..24 / 转义 63，符号集 `-.0-9a-z` 共 38 + 26 前缀 = 64；
+  一阶上下文 Huffman，码长 ≤15，超限退等长；6-bit 码流用 `B64` 字符集）。
+  输出 `CN_SUFFIX_DATA` / `CN_SUFFIX_TABLES` / `CN_SUFFIX_COUNT` / `CN_SUFFIX_MAP`，
+  JS 端 `cnSuffixBlob()` 解码并缓存到 `CN_SUFFIX_MAP`（失败返回空 map → 全走代理，fail-safe）；
+  `domain_table()` 用 `OnceLock` 缓存避免每次 `/pac` 重复编码。
+  脚本从 **1.52 MB → 707,667 字节**（数据+码表 < 560 KB 断言 + 整脚本 < 800 KB 单测）。
+- **验证**：Rust 单测 4 个（往返/长前缀转义/真实表压缩往返+抽样/确定性）；
+  Node 对实际 daemon 生成的 PAC 解码与原 `CN_SUFFIX_BLOB` **逐字符一致**（0 diff）、38 个 host 路由 0 mismatch、
+  截断数据安全返回空；Chrome headless：新 PAC 下 google/youtube/github 走代理、baidu 直连，
+  旧 PAC（1.52 MB）google 仍 `ERR_CONNECTION_RESET`；部署后 Chrome 读**系统 PAC**（无参数）访问
+  google/robots 成功（经 `chrome.exe` 命中代理日志）。
+- **注意**：`POST /shutdown` 优雅退出会 `disable_system_proxy()`（`lib.rs:290`），重启 daemon 后需重新
+  `POST /system-proxy/enable?mode=geo` 才会写回 `AutoConfigURL`（桌面端启动本身不恢复）。
+- **次要（非本 bug）**：WinHTTP（`netsh winhttp show proxy`）、`.NET WebRequest`、curl/node 等 CLI 不读 WinINET PAC，
+  需手动代理或规则/TUN 模式；GEO PAC 只判 IPv4。
+- 已部署到 `D:\BoomingRouter\`（备份 `_backup_20261230_1714\`，daemon/cli 更新、desktop 哈希不变）；
+  `Up/` 更新时间：**2026/12/30 17:12:29，52 文件 / 165.7 MB**。
+
 ### 2026-12-30 · 品牌 Logo 换新轮（全套图标与界面统一）
 
 - **设计（`scripts/logo.py`，共享绘制模块）**：圆角方块底（外边距 8 / 圆角 58，256 设计空间）

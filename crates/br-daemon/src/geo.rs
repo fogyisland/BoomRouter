@@ -7,6 +7,9 @@
 //! 脚本注释与字符串全部使用纯 ASCII，避免浏览器按错误编码解析 PAC。
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use crate::geo_codec::{self, EncodedDomainTable};
 
 /// 内嵌中国 IPv4 CIDR 表（聚合格式）。
 ///
@@ -79,19 +82,30 @@ fn push_bypass_tables(script: &mut String, bypass: &[String]) {
     script.push_str("];\n");
 }
 
-/// 生成中国域名后缀表（`|` 分隔的紧凑字符串，运行时切成哈希表）。
+/// 压缩后的中国域名后缀表（只编码一次，静态数据）。
 ///
-/// 10 万条后缀写成 JS 数组字面量约 1.5 MB 且每请求线性扫描会超时；
-/// 压成一个字符串后 `isChinaDomain` 按标签数做几次哈希查找。
+/// 背景：Chromium 对 PAC 脚本有约 1 MiB 的大小上限，超过后整个脚本被拒绝
+/// （系统代理看似启用、浏览器实际静默直连）。原来把十万条后缀直接拼成字符串
+/// 约 1.36 MB，整份 GEO 脚本 1.52 MB，正好触发上限；压缩后约 0.5 MB，
+/// 整份脚本约 0.7 MB（编解码格式见 `geo_codec` 模块注释）。
+fn domain_table() -> &'static EncodedDomainTable {
+    static TABLE: OnceLock<EncodedDomainTable> = OnceLock::new();
+    TABLE.get_or_init(|| geo_codec::encode(china_domain_suffixes()))
+}
+
+/// 生成中国域名后缀表的数据段（压缩流 + 码表 + 符号数，JS 端运行时解码）。
+///
+/// 十万条后缀写成 JS 数组字面量约 1.5 MB 且每请求线性扫描会超时；
+/// 压缩后 `cnSuffixBlob` 解码一次并缓存，`isChinaDomain` 按标签数做几次哈希查找。
 fn push_domain_table(script: &mut String) {
-    script.push_str("var CN_SUFFIX_BLOB = \"");
-    for (index, suffix) in china_domain_suffixes().iter().enumerate() {
-        if index > 0 {
-            script.push('|');
-        }
-        script.push_str(suffix);
-    }
-    script.push_str("\";\nvar CN_SUFFIX_MAP = null;\n");
+    let table = domain_table();
+    script.push_str("var CN_SUFFIX_DATA = \"");
+    script.push_str(&table.data);
+    script.push_str("\";\nvar CN_SUFFIX_TABLES = \"");
+    script.push_str(&table.tables);
+    script.push_str("\";\n");
+    script.push_str(&format!("var CN_SUFFIX_COUNT = {};\n", table.count));
+    script.push_str("var CN_SUFFIX_MAP = null;\n");
 }
 
 /// 把 CIDR 表按首段分桶后生成 JS 对象（var CN_IPS = {1:[net,mask,...],...};）。
@@ -119,10 +133,106 @@ fn push_helpers(script: &mut String, bypass: &[String]) {
     // 静态助手函数：无插值，直接原样输出（花括号无需转义）。
     script.push_str(
         r#"
+function cnSuffixBlob() {
+  var chars = "-.0123456789abcdefghijklmnopqrstuvwxyz";
+  var b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  var data = CN_SUFFIX_DATA;
+  var hex = CN_SUFFIX_TABLES;
+  var remaining = CN_SUFFIX_COUNT;
+  var pos = 0;
+  var buf = 0;
+  var nbits = 0;
+  var tables = [];
+  function table(ctx) {
+    var base = ctx * 64;
+    var count = [];
+    var first = [];
+    var offset = [];
+    var syms = [];
+    var l;
+    var sym;
+    var len;
+    for (l = 0; l <= 15; l++) { count[l] = 0; }
+    for (sym = 0; sym < 64; sym++) {
+      len = parseInt(hex.charAt(base + sym), 16);
+      if (len > 0) { count[len]++; }
+    }
+    var code = 0;
+    var total = 0;
+    for (l = 1; l <= 15; l++) {
+      first[l] = code;
+      offset[l] = total;
+      total += count[l];
+      code = (code + count[l]) << 1;
+    }
+    var cursor = offset.slice();
+    for (l = 1; l <= 15; l++) {
+      for (sym = 0; sym < 64; sym++) {
+        if (parseInt(hex.charAt(base + sym), 16) === l) {
+          syms[cursor[l]] = sym;
+          cursor[l]++;
+        }
+      }
+    }
+    return { count: count, first: first, offset: offset, syms: syms };
+  }
+  function decodeSymbol(ctx) {
+    var t = tables[ctx];
+    if (!t) { t = table(ctx); tables[ctx] = t; }
+    var code = 0;
+    for (var len = 1; len <= 15; len++) {
+      if (nbits === 0) {
+        if (pos >= data.length) { return -1; }
+        buf = b64.indexOf(data.charAt(pos));
+        pos++;
+        nbits = 6;
+      }
+      nbits--;
+      code = (code << 1) | ((buf >> nbits) & 1);
+      var idx = code - t.first[len];
+      if (idx >= 0 && idx < t.count[len]) { return t.syms[t.offset[len] + idx]; }
+    }
+    return -1;
+  }
+  var list = [];
+  var prev = "";
+  var cur = null;
+  var ctx = 64;
+  while (remaining > 0) {
+    var sym = decodeSymbol(ctx);
+    if (sym < 0) { return ""; }
+    remaining--;
+    ctx = sym;
+    if (sym < 38) {
+      if (cur === null) { return ""; }
+      cur += chars.charAt(sym);
+    } else {
+      if (cur !== null) { list.push(cur); prev = cur; }
+      var plen;
+      if (sym === 63) {
+        plen = 25;
+        while (true) {
+          if (remaining <= 0) { return ""; }
+          var extra = decodeSymbol(ctx);
+          if (extra < 0) { return ""; }
+          remaining--;
+          ctx = extra;
+          if (extra === 63) { plen += 63; }
+          else { plen += extra; break; }
+        }
+      } else {
+        plen = sym - 38;
+      }
+      cur = prev.substring(0, plen);
+    }
+  }
+  if (cur !== null) { list.push(cur); }
+  return list.join("|");
+}
 function chinaSuffixMap() {
   if (CN_SUFFIX_MAP) return CN_SUFFIX_MAP;
   var map = {};
-  var items = CN_SUFFIX_BLOB.split("|");
+  var items = cnSuffixBlob().split("|");
   for (var i = 0; i < items.length; i++) map["." + items[i]] = 1;
   CN_SUFFIX_MAP = map;
   return map;
@@ -303,15 +413,31 @@ mod tests {
         assert!(script.contains("var PROXY = \"PROXY 127.0.0.1:10810\";"));
         assert!(script.contains("function FindProxyForURL"));
         assert!(script.contains("var CN_IPS = {"));
-        // 域名库压成紧凑字符串（运行时建哈希表），且含国内域名。
-        assert!(script.contains("var CN_SUFFIX_BLOB = \""));
-        assert!(script.contains("baidu.com"));
-        assert!(script.contains("tencent-cloud.net"));
+        // 域名库压成压缩数据流 + 码表（运行时解码并建哈希表），脚本里带解码器。
+        assert!(script.contains("var CN_SUFFIX_DATA = \""));
+        assert!(script.contains("var CN_SUFFIX_TABLES = \""));
+        assert!(script.contains("var CN_SUFFIX_COUNT = "));
+        assert!(script.contains("function cnSuffixBlob()"));
+        assert!(script.contains("function chinaSuffixMap()"));
         // 分桶表中至少包含 1.x 与 223.x 两个桶（真实数据）。
         assert!(script.contains("1:["));
         assert!(script.contains("223:["));
         // 脚本不含非 ASCII 字符（浏览器编码安全）。
         assert!(script.is_ascii(), "geo pac script must be pure ascii");
+    }
+
+    #[test]
+    fn geo_pac_stays_below_browser_size_limit() {
+        // Chromium（Chrome / Edge）对 PAC 脚本有约 1 MiB 的硬上限：超过后整个脚本被
+        // 拒绝，浏览器静默改走直连（系统代理看起来已启用、实际完全不生效）。
+        // 压缩前脚本约 1.52 MB，恰好踩线（Chrome 实测 1.0 MB 可用、1.2 MB 失效）；
+        // 压缩后需留足余量（当前约 0.71 MB）。
+        let script = generate_geo("127.0.0.1:10810", &[]);
+        assert!(
+            script.len() < 800_000,
+            "GEO PAC script too large for browsers: {} bytes",
+            script.len()
+        );
     }
 
     #[test]
