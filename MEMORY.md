@@ -1,7 +1,11 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-30 21:55（**关于页与捐赠界面补齐轮**：Web 面板新增「关于」页（项目介绍/版本/仓库复制/微信赞赏码）
+> 最后更新：2026-12-30 22:30（**v1.1.0 发布轮**：全平台版本号统一升至 1.1.0（Rust workspace / Android versionCode 2 / WPF / console）
+> + 重建 Linux 三架构 musl 与 Android 三 ABI + APK，`Up/` 同步（2026/12/30 22:17:51，52 文件 / 168.3 MB）
+> + GitHub Release `v1.1.0` 发布 7 个平台资产，手机（2b246389 / 25019PNF3C）已安装并验证运行）
+>
+> 上一次：2026-12-30 21:55（**关于页与捐赠界面补齐轮**：Web 面板新增「关于」页（项目介绍/版本/仓库复制/微信赞赏码）
 > + 守护进程 `GET /ui/wechat-pay.png`（内嵌 PNG，ETag/304，免 token）+ Android 平板 WebView 外链交系统浏览器
 > + 手机原生界面新增「关于」页（版本/作者/仓库/赞赏码/外链））
 >
@@ -141,6 +145,26 @@
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
 
 ## 最近完成的轮次
+
+### 2026-12-30 · v1.1.0 发布轮（版本统一 + 全平台产物 + GitHub Release）
+
+- **版本号**：`Cargo.toml` workspace `0.1.0 → 1.1.0`（各 crate 自动继承，`Cargo.lock` 同步）；
+  Android `versionCode 1 → 2`、`versionName 1.1.0`，`MainActivity.kt` 内嵌版本 `1.1.0`；
+  WPF `BOOMRouter.Desktop.csproj` `<Version>1.0.0 → 1.1.0`；`console/package.json` `1.1.0`。
+- **产物重建**：`build-android.ps1`（三 ABI `.so`，22:07–22:13）+ APK（`dist/android/BOOMRouter.apk`，22:14:36，
+  31,448,107 字节，aapt 校验 versionCode=2 / versionName=1.1.0）+ `build-router.sh`（三架构 Linux 22:08–22:09）
+  + `package.ps1 -Direct` 全门禁通过（clippy 0 warning / 全量测试 / release / WPF），
+  `Up/` → **2026/12/30 22:17:51，52 文件 / 168.3 MB**。
+- **GitHub Release**：commit `79d1c8c` + 标签 `v1.1.0` 推送至 `origin/main`；Release 发布 7 个资产：
+  `BOOMRouter-1.1.0-windows-x64.zip`、`BOOMRouter-1.1.0-android.apk`、`BOOMRouter-1.1.0-linux-{x86_64,aarch64,armv7}.tar.gz`、
+  `BOOMRouter-1.1.0-be6500.tar.gz`、`BOOMRouter-1.1.0-relayserver.zip`。
+  URL：https://github.com/fogyisland/BoomRouter/releases/tag/v1.1.0
+- **网络坑**：本机 git 直连 github.com 常超时（配置了 `http.proxy=127.0.0.1:10808` 且 `curloptResolve=140.82.113.3`）；
+  WSL 内 git 可直连 GitHub，用 `GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c "http.extraheader=AUTHORIZATION: basic ..."`
+  配合 `gh auth token` 完成 push；`gh release create` 走 api.github.com 正常。
+- **设备安装**：手机 `2b246389`（25019PNF3C）`adb install -r` 成功，启动后确认顶栏 `v1.1.0` 与底栏「关于」项；
+  平板 `30481af8` 本轮连接断开，已装 APK 为 21:43 的 0.1.0（无版本号变化需求时可按需重装 1.1.0 APK）。
+- **注意**：`D:\BoomingRouter\` 下 exe 仍为 21:50 的 0.1.0 构建（未用 1.1.0 覆盖）。
 
 ### 2026-12-30 · 关于页与捐赠界面补齐轮（平板 Web 面板 + 手机原生界面）
 
