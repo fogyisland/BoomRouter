@@ -1,7 +1,13 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-31 17:10（**v1.1.4 发布轮**：修复「Chrome 打不开谷歌/国外站 · ERR_CERT_COMMON_NAME_INVALID」：
+> 最后更新：2026-12-31 18:16（**v1.1.5 发布轮**：新增 ChatGPT / Claude / Grok 逐节点可用性评估（Web 面板 + 桌面端芯片）：
+> 判据对齐社区开源脚本（vpscheck、clash-verge）：Cloudflare `/cdn-cgi/trace` 出口国家码 + 无认证 API
+> （`api.openai.com/v1/models`、`api.anthropic.com/v1/models`、`api.x.ai/v1/models`）+ ChatGPT 移动端状态接口
+> `ios.chat.openai.com/public-api/mobile/server_status/v1`；Web 节点表新增三列，总览卡片与桌面芯片同步展示五项服务；
+> 升版 1.1.5（Android versionCode 7），全平台重建 + `Up/` 同步（62 文件 / 178.5 MB @ 18:16:15）+ GitHub Release `v1.1.5`）
+>
+> 上一次：2026-12-31 17:10（**v1.1.4 发布轮**：修复「Chrome 打不开谷歌/国外站 · ERR_CERT_COMMON_NAME_INVALID」：
 > TUN DNS 劫持对代理域名的非 A/AAAA 查询（HTTPS/SVCB 等）不再转发国内 DNS，改回 NODATA；
 > 此前国内 DNS 把 `www.google.com.hk` 的 HTTPS 记录污染成 `ipv4hint 31.13.94.49`，Chrome 拿提示 IP 建连导致证书域名不匹配；
 > 升版 1.1.4（Android versionCode 6），全平台重建 + `Up/` 同步（62 文件 / 178.2 MB @ 17:06:57）+ GitHub Release `v1.1.4`）
@@ -168,6 +174,38 @@
   修复：`rustup default stable-x86_64-pc-windows-gnu`。
 
 ## 最近完成的轮次
+
+### 2026-12-31 · v1.1.5 · ChatGPT / Claude / Grok 节点可用性评估
+
+- 需求：在 Gemini / Antigravity 逐节点地区评估基础上，增加 ChatGPT、Claude、Grok 三个服务的可用性判定，
+  Web 面板节点表新增 3 列 ✓/✗，总览卡片与桌面端芯片同步展示各服务可用节点数。
+- 判定逻辑（`crates/br-daemon/src/region.rs`，对齐 GitHub 社区脚本 vpscheck / clash-verge）：
+  - 每节点并发 10 条请求：Google 三条（google.com 降级检测 / Gemini 页面 / Antigravity 接口）+
+    ChatGPT（trace + `api.openai.com/v1/models` + `ios.chat.openai.com/public-api/mobile/server_status/v1`）+
+    Claude（`claude.ai/cdn-cgi/trace` + GET `api.anthropic.com/v1/models`）+
+    Grok（`grok.com/cdn-cgi/trace` + `api.x.ai/v1/models`）。
+  - 新增 `ServiceProbe`（Available/Denied/Unknown）、`extract_cf_loc`、`classify_service_reply`、`evaluate_service`、`probe_cf_loc`；
+    文案标记 19 条（`unsupported_country` / `vpn_detected` / `cf_details` / `Request not allowed` 等）。
+  - 黑名单（仅作 trace 兜底）：ChatGPT `CN HK MO RU BY IR KP SY CU`；Claude `AF BY CN CU HK IR KP MO RU SY`；
+    Grok `BY CN CU IR KP RU SY`（不含港澳，对齐社区脚本）。
+  - 优先级：任一接口明确地区拒绝 → 不可用；trace/出口地区命中黑名单 → 不可用；接口可达 → 可用；
+    接口无法判定但 trace 未命中 → 可用；全部失败 → 不可用。
+  - `RegionInfo` 新增 `chatgpt/claude/grok` 字段，`summary()` 为 `SG Gemini✓ AG✓ GPT✓ Claude✗ Grok✓`；
+    `effective_region` 补充 trace 国家码来源（`region2 → ag_region → hk_redirect → gpt_loc → claude_loc → grok_loc`）；
+    移除不再使用的 `http_post` / 请求体逻辑，`http_get` 统一 GET。
+- `tasks.rs` / `api.rs`：区域探测轮统计并记录三服务可用数；`POST /probe/region` 响应与 `GET /probe/region`
+  每条节点增加 `chatgpt/claude/grok`（布尔/计数）。
+- `ui.js` / `ui.html`：总览卡片副文本补 ChatGPT/Claude/Grok 计数；节点行新增 3 个单元格；空列表 colSpan 8→11；
+  表头新增 `ChatGPT / Claude / Grok` 三列；按钮/帮助文案改为「AI 可用性评估」五服务说明；toast 同时报 5 项。
+- `crates/br-desktop/src/api.rs` / `app.rs` / `backend.rs`：`RegionNode` 解析新增三字段（旧 daemon 缺省 false）；
+  `RegionService` 扩展为五服务芯片；行尾芯片显示 `R SG G✓ A✓ GPT✓ C✗ X✓`；帮助文案与探测提示同步。
+- 验证：`node --check ui.js` OK；`cargo test -p br-daemon --lib` 93 passed、`cargo test -p br-core --lib` 371 passed；
+  `package.ps1 -Direct` 全门禁（clippy/test/release/WPF）通过；`Up/` 62 文件 / 178.5 MB @ 18:16:15；
+  be6500pro（aarch64）daemon md5 `41fc3ea7293de1b467e8d2fc5edaa230`；APK 31,579,459 字节（versionCode 7 / 1.1.5）；
+  三个 verify 脚本全部 OK；版本 1.1.4 → 1.1.5。
+- 待办：路由器实机需用户手动上传 `Up\Linux\boomingrouter-be6500pro.tar.gz` 并执行 `sh install.sh` 升级
+  （SSH 无密钥）；升级后刷新面板点击「AI 可用性评估」刷新三列结果。
+- 已发布 GitHub Release `v1.1.5`（8 资产）。
 
 ### 2026-12-31 · v1.1.4 · 修复 HTTPS 记录 DNS 污染导致 Chrome 证书域名不匹配
 

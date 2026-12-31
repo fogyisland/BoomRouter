@@ -309,6 +309,9 @@ pub async fn run_region_probe_round(state: &Arc<AppState>) -> Result<usize> {
     let mut total = 0usize;
     let mut gemini_ok = 0usize;
     let mut antigravity_ok = 0usize;
+    let mut chatgpt_ok = 0usize;
+    let mut claude_ok = 0usize;
+    let mut grok_ok = 0usize;
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok((name, info)) => {
@@ -319,6 +322,15 @@ pub async fn run_region_probe_round(state: &Arc<AppState>) -> Result<usize> {
                 if info.antigravity {
                     antigravity_ok += 1;
                 }
+                if info.chatgpt {
+                    chatgpt_ok += 1;
+                }
+                if info.claude {
+                    claude_ok += 1;
+                }
+                if info.grok {
+                    grok_ok += 1;
+                }
                 state.record_region_result(&name, &info);
             }
             Err(join_error) => {
@@ -327,8 +339,8 @@ pub async fn run_region_probe_round(state: &Arc<AppState>) -> Result<usize> {
         }
     }
     br_core::info!(
-        "region probe finished: gemini {gemini_ok}/{total}, antigravity {antigravity_ok}/{total} \
-node(s) region-usable"
+        "region probe finished: gemini {gemini_ok}/{total}, antigravity {antigravity_ok}/{total}, \
+chatgpt {chatgpt_ok}/{total}, claude {claude_ok}/{total}, grok {grok_ok}/{total} node(s) usable"
     );
     Ok(total)
 }

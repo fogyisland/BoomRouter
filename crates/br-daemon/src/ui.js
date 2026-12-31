@@ -595,8 +595,8 @@
   }
 
   // ---------- 节点 ----------
-  // Gemini 地区评估结果（GET /probe/region）：逐节点模拟连接后得到的
-  // 「出口地区 + Gemini/Antigravity 会话可用性」，只展示不再重算。
+  // AI 服务地区评估结果（GET /probe/region）：逐节点模拟连接后得到的
+  // 「出口地区 + Gemini/Antigravity/ChatGPT/Claude/Grok 可用性」，只展示不再重算。
   async function loadRegionProbe() {
     const data = await api('/probe/region');
     const list = (data && data.nodes) || [];
@@ -613,7 +613,7 @@
     renderNodes();
   }
 
-  // Gemini + Antigravity 评估汇总（总览卡片）：两者一起展示可用节点数。
+  // AI 服务评估汇总（总览卡片）：Gemini/AG 与 ChatGPT/Claude/Grok 一起展示可用节点数。
   function renderGeminiCard() {
     const el = $('card-gemini');
     const sub = $('card-gemini-sub');
@@ -627,8 +627,15 @@
     const total = list.length;
     const gemini = list.filter((info) => info.gemini).length;
     const antigravity = list.filter((info) => info.antigravity).length;
+    const chatgpt = list.filter((info) => info.chatgpt).length;
+    const claude = list.filter((info) => info.claude).length;
+    const grok = list.filter((info) => info.grok).length;
     el.textContent = 'Gemini ' + gemini + '/' + total + ' · AG ' + antigravity + '/' + total;
-    if (sub) sub.textContent = '已评估 ' + total + ' 个节点 · 逐节点模拟连接';
+    if (sub) {
+      sub.textContent =
+        '已评估 ' + total + ' 个节点 · ChatGPT ' + chatgpt + '/' + total +
+        ' · Claude ' + claude + '/' + total + ' · Grok ' + grok + '/' + total;
+    }
   }
 
   // 节点行的 Gemini / Antigravity 地区评估单元格（含悬停说明）。
@@ -636,7 +643,7 @@
   function geminiCell(node) {
     const info = state.regionProbe && state.regionProbe[node.name];
     if (!info) {
-      return { text: '-', title: '尚未评估：点击「Gemini / AG 评估」逐节点模拟连接判定' };
+      return { text: '-', title: '尚未评估：点击「AI 可用性评估」逐节点模拟连接判定' };
     }
     const region = info.region || '??';
     const detail = info.detail ? ' · ' + info.detail : '';
@@ -648,6 +655,21 @@
       ' · Antigravity ' + (info.antigravity ? '可用' : '不可用') +
       detail;
     return { text, title };
+  }
+
+  // ChatGPT / Claude / Grok 单元格：✓ 可用 / ✗ 不可用，悬停看判定依据。
+  function serviceCell(node, key, label) {
+    const info = state.regionProbe && state.regionProbe[node.name];
+    if (!info) {
+      return { text: '-', title: '尚未评估：点击「AI 可用性评估」逐节点模拟连接判定' };
+    }
+    const ok = !!info[key];
+    const region = info.region || '??';
+    const detail = info.detail ? ' · ' + info.detail : '';
+    return {
+      text: ok ? '✓' : '✗',
+      title: '出口 ' + region + ' · ' + label + ' ' + (ok ? '可用' : '不可用') + detail,
+    };
   }
 
   async function loadNodes() {
@@ -753,7 +775,7 @@
     if (!nodes.length) {
       const tr = document.createElement('tr');
       const td = cell(allNodes.length ? '没有匹配的节点' : '尚未配置节点', 'empty');
-      td.colSpan = 8;
+      td.colSpan = 11;
       tr.appendChild(td);
       body.replaceChildren(tr);
       return;
@@ -763,12 +785,18 @@
       const tr = document.createElement('tr');
       if (node.effective) tr.className = 'current';
       const gemini = geminiCell(node);
+      const chatgpt = serviceCell(node, 'chatgpt', 'ChatGPT');
+      const claude = serviceCell(node, 'claude', 'Claude');
+      const grok = serviceCell(node, 'grok', 'Grok');
       tr.append(
         cell(node.name + (node.effective ? ' ★' : ''), '', '名称'),
         cell(node.server + ':' + node.port, 'mono', '地址'),
         cell((node.protocol || '-') + ' / ' + node.transport + ' / ' + node.security + (node.flow ? ' / ' + node.flow : ''), 'mono', '协议'),
         cell(node.latency_ms != null ? Number(node.latency_ms).toFixed(1) + ' ms' : '-', 'num', '延迟'),
         cell(gemini.text, 'num', 'Gemini / AG', gemini.title),
+        cell(chatgpt.text, 'num', 'ChatGPT', chatgpt.title),
+        cell(claude.text, 'num', 'Claude', claude.title),
+        cell(grok.text, 'num', 'Grok', grok.title),
       );
       const statusTd = document.createElement('td');
       statusTd.dataset.label = '状态';
@@ -1364,12 +1392,13 @@
     async 'probe-gemini'() {
       setBusy('probe-gemini', true);
       try {
-        // 逐节点模拟连接：真实 HTTPS 访问 Gemini 页面与 Antigravity 位置检查，
-        // 识别「地区不支持」页面（200 也不代表会话可用）。
+        // 逐节点模拟连接：真实 HTTPS 访问 Gemini / Antigravity / ChatGPT / Claude / Grok，
+        // 识别「地区不支持」页面与 API 地区拦截（200 也不代表会话可用）。
         const result = await api('/probe/region', { method: 'POST', timeout: 300000 });
         toast(
-          'Gemini / Antigravity 评估完成：Gemini ' + result.gemini + ' / ' + result.nodes +
-          ' · Antigravity ' + result.antigravity + ' / ' + result.nodes + ' 个节点可用'
+          'AI 可用性评估完成：Gemini ' + result.gemini + ' · AG ' + result.antigravity +
+          ' · ChatGPT ' + result.chatgpt + ' · Claude ' + result.claude +
+          ' · Grok ' + result.grok + ' / ' + result.nodes + ' 个节点可用'
         );
         state.regionKey = '';
         await loadRegionProbe();

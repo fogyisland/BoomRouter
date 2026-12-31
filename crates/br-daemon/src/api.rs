@@ -85,7 +85,7 @@ POST /strategy?value=auto|manual\n\
 POST /probe\n\
 POST /probe/extra?target=<host:port>&label=<tag>\n\
 GET  /probe/extra                  all extra probe results\n\
-POST /probe/region                 region availability probe (Gemini / Antigravity)\n\
+POST /probe/region                 region availability probe (Gemini / Antigravity / ChatGPT / Claude / Grok)\n\
 GET  /probe/region                 region availability results\n\
 POST /subscription/update\n\
 GET  /subscriptions                  subscription sources and node counts\n\
@@ -1014,16 +1014,19 @@ fn system_proxy_disable_response(wants_text: bool) -> Response {
 
 /// 地区可用性探测（`POST /probe/region`）：逐节点模拟建连、做真实 HTTPS 判定。
 ///
-/// 响应带 gemini / antigravity 可用节点数，供前端直接提示。
+/// 响应带 gemini / antigravity / chatgpt / claude / grok 可用节点数，供前端直接提示。
 async fn region_probe_response(state: &Arc<AppState>, wants_text: bool) -> Response {
     match crate::tasks::run_region_probe_round(state).await {
         Ok(total) => {
             let results = state.region_snapshot();
             let gemini = results.values().filter(|info| info.gemini).count();
             let antigravity = results.values().filter(|info| info.antigravity).count();
+            let chatgpt = results.values().filter(|info| info.chatgpt).count();
+            let claude = results.values().filter(|info| info.claude).count();
+            let grok = results.values().filter(|info| info.grok).count();
             br_core::info!(
-                "region probe completed: gemini {gemini}/{total}, antigravity {antigravity}/{total} \
-node(s) usable"
+                "region probe completed: gemini {gemini}/{total}, antigravity {antigravity}/{total}, \
+chatgpt {chatgpt}/{total}, claude {claude}/{total}, grok {grok}/{total} node(s) usable"
             );
             if wants_text {
                 Response::text(
@@ -1031,7 +1034,8 @@ node(s) usable"
                     "OK",
                     format!(
                         "region probe finished: {total} node(s), gemini {gemini}/{total}, \
-antigravity {antigravity}/{total}\n"
+antigravity {antigravity}/{total}, chatgpt {chatgpt}/{total}, claude {claude}/{total}, \
+grok {grok}/{total}\n"
                     ),
                 )
             } else {
@@ -1039,7 +1043,8 @@ antigravity {antigravity}/{total}\n"
                     200,
                     "OK",
                     format!(
-                        "{{\"ok\":true,\"nodes\":{total},\"gemini\":{gemini},\"antigravity\":{antigravity}}}"
+                        "{{\"ok\":true,\"nodes\":{total},\"gemini\":{gemini},\"antigravity\":{antigravity},\
+\"chatgpt\":{chatgpt},\"claude\":{claude},\"grok\":{grok}}}"
                     ),
                 )
             }
@@ -1065,11 +1070,15 @@ fn region_probe_list_response(state: &AppState, wants_text: bool) -> Response {
     let mut entries: Vec<String> = Vec::new();
     for (node, info) in &results {
         entries.push(format!(
-            "{{\"node\":{},\"region\":{},\"gemini\":{},\"antigravity\":{},\"available\":{},\"detail\":{}}}",
+            "{{\"node\":{},\"region\":{},\"gemini\":{},\"antigravity\":{},\"chatgpt\":{},\"claude\":{},\
+\"grok\":{},\"available\":{},\"detail\":{}}}",
             json::string(node),
             json::opt_string(info.region.as_deref()),
             info.gemini,
             info.antigravity,
+            info.chatgpt,
+            info.claude,
+            info.grok,
             info.available,
             json::string(&info.detail)
         ));

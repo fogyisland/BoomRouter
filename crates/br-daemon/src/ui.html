@@ -60,7 +60,7 @@
           <div class="card"><span class="label">下载速率</span><strong id="card-down-rate">-</strong><small id="card-down-total">-</small></div>
           <div class="card"><span class="label">活跃连接</span><strong id="card-conns">-</strong><small id="card-conns-total">-</small></div>
           <div class="card"><span class="label">节点 / 规则</span><strong id="card-counts">-</strong><small id="card-gen">-</small></div>
-          <div class="card"><span class="label">Gemini / AG 可用</span><strong id="card-gemini">-</strong><small id="card-gemini-sub">逐节点模拟连接 · 含地区判定</small></div>
+          <div class="card"><span class="label">AI 服务可用</span><strong id="card-gemini">-</strong><small id="card-gemini-sub">逐节点模拟连接 · 含地区判定</small></div>
         </div>
 
         <div class="panel">
@@ -80,7 +80,7 @@
             <div class="panel-head"><h2>快速操作</h2></div>
             <div class="actions">
               <button type="button" class="primary" data-action="probe">立即测速</button>
-              <button type="button" data-action="probe-gemini">Gemini / AG 评估</button>
+              <button type="button" data-action="probe-gemini">AI 可用性评估</button>
               <button type="button" data-action="sub-update">更新订阅</button>
               <button type="button" data-action="reload">重载配置</button>
               <button type="button" data-action="sysproxy-toggle">切换系统代理</button>
@@ -105,7 +105,7 @@
           <span class="muted" id="node-count"></span>
           <span class="grow"></span>
           <button type="button" class="primary" data-action="probe">立即测速</button>
-          <button type="button" data-action="probe-gemini">Gemini / AG 评估</button>
+          <button type="button" data-action="probe-gemini">AI 可用性评估</button>
           <button type="button" data-action="sub-update">更新订阅</button>
         </div>
         <details class="panel add-node-panel" id="subscription-panel">
@@ -134,9 +134,9 @@
         <div class="panel table-wrap">
           <table>
             <thead>
-              <tr><th>名称</th><th>地址</th><th>协议 / 传输 / 安全</th><th>延迟</th><th>Gemini / AG</th><th>状态</th><th>最近错误</th><th></th></tr>
+              <tr><th>名称</th><th>地址</th><th>协议 / 传输 / 安全</th><th>延迟</th><th>Gemini / AG</th><th>ChatGPT</th><th>Claude</th><th>Grok</th><th>状态</th><th>最近错误</th><th></th></tr>
             </thead>
-            <tbody id="nodes-body"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+            <tbody id="nodes-body"><tr><td colspan="11" class="empty">加载中…</td></tr></tbody>
           </table>
         </div>
       </section>
@@ -554,8 +554,8 @@
               <p>在<strong>设置 → 系统集成 → 局域网共享</strong>一键开启后，监听地址会切换为 <code>0.0.0.0:10808</code>。同一 Wi-Fi 下的手机或其它电脑只需将代理设置为提示中的「本机局域网 IP:10808」（SOCKS5/HTTP 通用）。</p>
             </div>
             <div class="help-card">
-              <h3>Gemini / Antigravity 地区评估</h3>
-              <p>在节点页点击<strong>Gemini / AG 评估</strong>，内核会<strong>对每个节点分别模拟建连</strong>（由该节点解析并发起真实 HTTPS 请求，不使用当前已选中的出口），一次评估同时给出 <strong>Gemini</strong>（页面是否返回「地区不支持」、内嵌出口国家码）与 <strong>Antigravity</strong>（后端位置检查）两个结论；即使 HTTP 200，只要页面提示地区不支持也判为不可用。节点行显示 <code>G✓ A✓ 地区码</code>（G=Gemini，A=Antigravity，✓ 可用 / ✗ 不可用），悬停可看完整判定原因。</p>
+              <h3>AI 服务地区评估（Gemini / Antigravity / ChatGPT / Claude / Grok）</h3>
+              <p>在节点页点击<strong>AI 可用性评估</strong>，内核会<strong>对每个节点分别模拟建连</strong>（由该节点解析并发起真实 HTTPS 请求，不使用当前已选中的出口），一次评估给出五个结论：<strong>Gemini</strong>（页面是否返回「地区不支持」、内嵌出口国家码）、<strong>Antigravity</strong>（后端位置检查）、<strong>ChatGPT</strong> / <strong>Claude</strong> / <strong>Grok</strong>（Cloudflare trace 出口国家码 + 无认证 API 是否返回地区限制文案）；即使 HTTP 200，只要页面或 API 提示地区不支持也判为不可用。节点行分别显示 <code>G✓ A✓ 地区码</code> 与 ChatGPT / Claude / Grok 的 <code>✓</code>（可用）/ <code>✗</code>（不可用），悬停可看完整判定原因。</p>
             </div>
           </div>
         </div>

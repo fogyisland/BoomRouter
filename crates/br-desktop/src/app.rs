@@ -36,11 +36,14 @@ const PROJECT_EMAIL: &str = "10853913@qq.com";
 /// 内嵌微信收款码图片（PNG）。
 const EMBEDDED_WECHAT_PAY_PNG: &[u8] = include_bytes!("../assets/wechat-pay.png");
 
-/// 地区探测覆盖的服务（Gemini 网页版 / Google Antigravity）。
+/// 地区探测覆盖的服务（Gemini / Antigravity / ChatGPT / Claude / Grok）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RegionService {
     Gemini,
     Antigravity,
+    ChatGpt,
+    Claude,
+    Grok,
 }
 
 /// 主界面页面。
@@ -103,7 +106,7 @@ pub struct DesktopApp {
     listen: Option<ListenSnapshot>,
     bypass: Option<ProxyBypassSnapshot>,
     extra: Option<ExtraProbeSnapshot>,
-    /// 地区可用性判定结果（Gemini / Antigravity）。
+    /// 地区可用性判定结果（Gemini / Antigravity / ChatGPT / Claude / Grok）。
     region: Option<RegionSnapshot>,
     notice: Option<(String, Instant)>,
     filter: String,
@@ -775,13 +778,16 @@ impl DesktopApp {
         ui.add_space(2.0);
     }
 
-    /// Gemini / Antigravity 地区可用性芯片（可点击发起探测）。
+    /// AI 服务地区可用性芯片（可点击发起探测）。
     ///
     /// 统计优先取地区判定结果（真实 HTTP 判定，含国家码）；没有地区数据时
     /// 回退到连通性评估统计。
     fn gemini_chip_button(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         self.region_chip(ui, palette, RegionService::Gemini);
         self.region_chip(ui, palette, RegionService::Antigravity);
+        self.region_chip(ui, palette, RegionService::ChatGpt);
+        self.region_chip(ui, palette, RegionService::Claude);
+        self.region_chip(ui, palette, RegionService::Grok);
     }
 
     /// 单个服务的地区可用性芯片。
@@ -789,6 +795,9 @@ impl DesktopApp {
         let (name, hint_detail) = match service {
             RegionService::Gemini => ("Gemini", "gemini.google.com"),
             RegionService::Antigravity => ("AG", "aicode.googleapis.com（Antigravity 后端）"),
+            RegionService::ChatGpt => ("ChatGPT", "chatgpt.com trace + api.openai.com"),
+            RegionService::Claude => ("Claude", "claude.ai trace + api.anthropic.com"),
+            RegionService::Grok => ("Grok", "grok.com trace + api.x.ai"),
         };
         let region_stats = self.region.as_ref().map(|region| {
             let total = region.nodes.len();
@@ -798,6 +807,9 @@ impl DesktopApp {
                 .filter(|(_, info)| match service {
                     RegionService::Gemini => info.gemini,
                     RegionService::Antigravity => info.antigravity,
+                    RegionService::ChatGpt => info.chatgpt,
+                    RegionService::Claude => info.claude,
+                    RegionService::Grok => info.grok,
                 })
                 .count();
             (usable, total)
@@ -2278,10 +2290,10 @@ impl DesktopApp {
         theme::chip(ui, palette, &text, color, theme::soft_bg(palette, color));
     }
 
-    /// 行尾 Gemini 评估芯片（未评估的节点不显示）。
+    /// 行尾 AI 服务评估芯片（未评估的节点不显示）。
     fn row_gemini(&self, ui: &mut egui::Ui, node_name: &str) {
         let palette = theme::palette(self.theme_mode);
-        // 优先展示地区判定结果（国家码 + Gemini/Antigravity 双状态），
+        // 优先展示地区判定结果（国家码 + 五项服务状态），
         // 无结果时回退到连通性评估。
         if let Some(info) = self
             .region
@@ -2289,19 +2301,40 @@ impl DesktopApp {
             .and_then(|region| region.node_result(node_name))
         {
             let code = info.region.clone().unwrap_or_else(|| "?".to_string());
-            let (text, fg, bg) = match (info.gemini, info.antigravity) {
-                (true, true) => (code, palette.ok, palette.ok_soft),
-                (false, false) => (code, palette.bad, palette.bad_soft),
-                // 两项结论不一致：中性色，鼠标悬停看明细。
-                _ => (format!("{code} ?"), palette.text_weak, palette.chip_bg),
+            let mark = |ok: bool| if ok { "✓" } else { "✗" };
+            let results = [
+                info.gemini,
+                info.antigravity,
+                info.chatgpt,
+                info.claude,
+                info.grok,
+            ];
+            let (fg, bg) = if results.iter().all(|ok| *ok) {
+                (palette.ok, palette.ok_soft)
+            } else if results.iter().all(|ok| !*ok) {
+                (palette.bad, palette.bad_soft)
+            } else {
+                // 结论不一致：中性色，鼠标悬停看明细。
+                (palette.text_weak, palette.chip_bg)
             };
+            let text = format!(
+                "R {code} G{} A{} GPT{} C{} X{}",
+                mark(info.gemini),
+                mark(info.antigravity),
+                mark(info.chatgpt),
+                mark(info.claude),
+                mark(info.grok)
+            );
             let hint = format!(
-                "地区判定：Gemini {}，Antigravity {}（{}）",
-                if info.gemini { "✓" } else { "✗" },
-                if info.antigravity { "✓" } else { "✗" },
+                "地区判定：Gemini {}，Antigravity {}，ChatGPT {}，Claude {}，Grok {}（{}）",
+                mark(info.gemini),
+                mark(info.antigravity),
+                mark(info.chatgpt),
+                mark(info.claude),
+                mark(info.grok),
                 info.detail
             );
-            theme::chip(ui, palette, &format!("R {text}"), fg, bg).on_hover_text(hint);
+            theme::chip(ui, palette, &text, fg, bg).on_hover_text(hint);
             return;
         }
         let Some(result) = self
@@ -2525,7 +2558,7 @@ impl DesktopApp {
             .show(ui, |ui| {
                 ui.label("• 局域网共享：在「系统代理 → 局域网共享」开启后，同 Wi-Fi 的手机或其它设备将代理设为「本机局域网 IP:10808」即可共享使用。");
                 ui.label("• 按应用分流：在「程序代理」页面可指定程序启动或配置 process:chrome.exe direct 等规则（Windows TCP/UDP 均生效）。");
-                ui.label("• 地区可用性评估：点击节点页顶部的 Gemini / Antigravity 芯片，内核会并发探测真实出口地区，防止仅测 TCP 延迟导致的地区拦截。");
+                ui.label("• 地区可用性评估：点击节点页顶部的 Gemini / AG / ChatGPT / Claude / Grok 芯片，内核会并发探测真实出口地区，防止仅测 TCP 延迟导致的地区拦截。");
             });
     }
 

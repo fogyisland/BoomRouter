@@ -1068,7 +1068,10 @@ async fn handle_command(
             push_event(
                 event_tx,
                 ctx,
-                UiEvent::Notice("开始地区可用性探测（Gemini / Antigravity）…".to_string()),
+                UiEvent::Notice(
+                    "开始 AI 服务地区可用性探测（Gemini / Antigravity / ChatGPT / Claude / Grok）…"
+                        .to_string(),
+                ),
             );
             match client.probe_region().await {
                 Ok(()) => {

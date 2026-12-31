@@ -140,6 +140,12 @@ pub struct RegionNode {
     pub gemini: bool,
     /// 是否可用于 Google Antigravity。
     pub antigravity: bool,
+    /// 是否可用于 ChatGPT / OpenAI。
+    pub chatgpt: bool,
+    /// 是否可用于 Claude / Anthropic。
+    pub claude: bool,
+    /// 是否可用于 Grok / xAI。
+    pub grok: bool,
     /// 两者皆可用（兼容旧字段；UI 已改用 gemini / antigravity 两字段）。
     #[allow(dead_code)]
     pub available: bool,
@@ -210,6 +216,9 @@ impl RegionSnapshot {
                         // 兼容旧 daemon 响应：无新字段时回退到聚合结果。
                         gemini: item.bool_field("gemini").unwrap_or(available),
                         antigravity: item.bool_field("antigravity").unwrap_or(available),
+                        chatgpt: item.bool_field("chatgpt").unwrap_or(false),
+                        claude: item.bool_field("claude").unwrap_or(false),
+                        grok: item.bool_field("grok").unwrap_or(false),
                         available,
                         detail: item.str_field("detail").unwrap_or("").to_string(),
                     },

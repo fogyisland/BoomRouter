@@ -1,10 +1,10 @@
-//! Google 系服务（Gemini / Antigravity）的地区可用性探测。
+//! AI 服务（Gemini / Antigravity / ChatGPT / Claude / Grok）的地区可用性探测。
 //!
 //! 单纯 TCP 连通 / HTTP 200 ≠ 地区可用：出口 IP 被 Google 判定为不支持地区时，
 //! 页面照样 200，只是内容变成「Gemini 目前不支持你所在的地区。敬请期待！」/
 //! 「Gemini isn’t currently supported in your country. Stay tuned!」（error 1060）。
 //! 本模块经**每个节点分别**发起真实 HTTPS 请求（由节点侧解析 DNS 与建连，
-//! 不使用当前已选中的出口），用四条实证判据判定：
+//! 不使用当前已选中的出口），对 Google 系使用四条实证判据判定：
 //!
 //! 1. **`https://www.google.com/` 是否被重定向到 `google.com.hk`**——
 //!    拿到该 302 说明出口在香港/澳门（大陆出口连 google.com 都无法建连）；
@@ -18,6 +18,24 @@
 //!    （服务可达且位置未被拒）；不支持地区返回 `400 FAILED_PRECONDITION
 //!    "User location is not supported"` 或 `403 LOCATION_NOT_ELIGIBLE
 //!    "Detected location: XX"`，响应里直接回显 Google 判定的 2 位位置码。
+//!
+//! ChatGPT / Claude / Grok 三家沿用社区开源脚本（vpscheck、clash-verge）的
+//! 「trace 国家码 + 无认证接口」实证判据：
+//!
+//! 1. **Cloudflare trace（`/cdn-cgi/trace` 的 `loc=XX`）**——由 Cloudflare 边缘
+//!    按出口 IP 给出国家码，作为地区判定的权威来源；
+//! 2. **无认证 API 请求是否被地区拦截**——支持地区返回 `401`/`404` 等
+//!    「缺凭证/方法错误」响应（服务可达且未按地区拒绝）；受限地区返回 `403`/
+//!    `451` 且正文带 `unsupported_country_region_territory` /
+//!    `not available in your country` / `Request not allowed` 等地区文案
+//!    （Claude 用 GET `api.anthropic.com/v1/models`，Grok 用 GET `api.x.ai/v1/models`）；
+//! 3. **ChatGPT 额外使用移动端状态接口**——`ios.chat.openai.com/public-api/mobile/
+//!    server_status/v1` 正常返回 `{"status":"normal"}`，受地区/VPN 限制时返回
+//!    `unsupported_country` / `vpn_detected` / `cf_details`，可避开 Cloudflare
+//!    Turnstile 403 误判。
+//!
+//! API/状态接口明确地区拒绝优先判不可用；trace 国家码命中该服务不支持名单判
+//! 不可用；API 可达或 trace 未命中黑名单判可用；两者都无法判定才判不可用。
 //!
 //! Gemini 网页版不支持名单（2 位 ISO-3166）：`CN`/`RU`/`BY`/`IR`/`KP`/`SY`/`CU`
 //! 以及 `HK`/`MO`（港澳实测仍返回「不支持你所在的地区」）；
@@ -39,6 +57,28 @@ pub const GOOGLE_HOST: &str = "www.google.com";
 pub const AICODE_HOST: &str = "aicode.googleapis.com";
 /// Antigravity 后端位置检查路径（与官方客户端同一端点，无认证请求）。
 pub const AICODE_PATH: &str = "/v1alpha:fetchLicenses";
+/// ChatGPT 站点域名（Cloudflare trace 取出口国家码）。
+pub const CHATGPT_TRACE_HOST: &str = "chatgpt.com";
+/// OpenAI API 域名（无认证请求判定地区/可达性）。
+pub const CHATGPT_API_HOST: &str = "api.openai.com";
+/// OpenAI API 探测路径（无认证返回 401，受限地区返回 403）。
+pub const CHATGPT_API_PATH: &str = "/v1/models";
+/// ChatGPT 移动端状态接口（社区脚本用来识别 unsupported_country/vpn_detected）。
+pub const CHATGPT_STATUS_HOST: &str = "ios.chat.openai.com";
+/// ChatGPT 移动端状态接口路径。
+pub const CHATGPT_STATUS_PATH: &str = "/public-api/mobile/server_status/v1";
+/// Claude 站点域名（Cloudflare trace 取出口国家码）。
+pub const CLAUDE_TRACE_HOST: &str = "claude.ai";
+/// Anthropic API 域名（无认证请求判定地区/可达性）。
+pub const CLAUDE_API_HOST: &str = "api.anthropic.com";
+/// Anthropic API 探测路径（无认证返回 401，受限地区返回 403）。
+pub const CLAUDE_API_PATH: &str = "/v1/models";
+/// Grok 站点域名（Cloudflare trace 取出口国家码）。
+pub const GROK_TRACE_HOST: &str = "grok.com";
+/// xAI API 域名（无认证请求判定地区/可达性）。
+pub const GROK_API_HOST: &str = "api.x.ai";
+/// xAI API 探测路径（无认证返回 401，受限地区返回 403）。
+pub const GROK_API_PATH: &str = "/v1/models";
 /// 页面里国家码的定位标记。
 const REGION_MARKER: &str = ",2,1,200,\"";
 /// Gemini 网页版不支持的地区码（2 位 ISO-3166）。
@@ -48,6 +88,39 @@ pub const GEMINI_UNSUPPORTED_REGIONS: [&str; 9] = [
 ];
 /// Antigravity 后端位置检查不可用时的兜底黑名单（不含港澳，以其后端位置检查为准）。
 pub const ANTIGRAVITY_UNSUPPORTED_REGIONS: [&str; 7] = ["CN", "RU", "BY", "IR", "KP", "SY", "CU"];
+/// ChatGPT / OpenAI 不支持的地区（2 位 ISO-3166，官方支持列表之外的主要地区）。
+/// 仅在 API 未给出明确结论时作为兜底；API 明确返回地区拒绝时以 API 为准。
+pub const CHATGPT_UNSUPPORTED_REGIONS: [&str; 9] = [
+    "CN", "HK", "MO", "RU", "BY", "IR", "KP", "SY", "CU",
+];
+/// Claude / Anthropic 不支持的地区（对齐社区脚本：官方支持列表之外的主要地区）。
+pub const CLAUDE_UNSUPPORTED_REGIONS: [&str; 10] = [
+    "AF", "BY", "CN", "CU", "HK", "IR", "KP", "MO", "RU", "SY",
+];
+/// Grok / xAI 不支持的地区（对齐社区脚本，不含港澳）。
+pub const GROK_UNSUPPORTED_REGIONS: [&str; 7] = ["BY", "CN", "CU", "IR", "KP", "RU", "SY"];
+/// 三家 AI 服务 API 返回「地区/位置不支持」或节点受限时的文案标记（小写、直引号）。
+const SERVICE_DENIAL_MARKERS: [&str; 19] = [
+    "unsupported_country",
+    "country_not_supported",
+    "country, region, or territory not supported",
+    "country or region not supported",
+    "not available in your country",
+    "not available in your region",
+    "not available in your location",
+    "not available in this country",
+    "not available in this region",
+    "not supported in your country",
+    "not supported in your region",
+    "services are not available in your country",
+    "location is not supported",
+    "user location is not supported",
+    "unsupported region",
+    "vpn_detected",
+    "cf_details",
+    "request not allowed",
+    "request blocked before it reached",
+];
 /// Gemini 页面提示「地区不支持」的文案（已转小写、直引号；中英双语 + 繁体）。
 const BLOCKED_PAGE_MARKERS: [&str; 20] = [
     "isn't currently supported in your country",
@@ -75,6 +148,8 @@ const BLOCKED_PAGE_MARKERS: [&str; 20] = [
 const MAX_BODY: usize = 2 * 1024 * 1024;
 /// Antigravity 位置检查响应体上限（JSON 错误体很小）。
 const MAX_AICODE_BODY: usize = 64 * 1024;
+/// ChatGPT / Claude / Grok 探测响应体上限（JSON 错误体或 trace 都很小）。
+const MAX_SERVICE_BODY: usize = 64 * 1024;
 
 /// 常见 3 位国家码 → 2 位 ISO-3166 映射（黑名单判定与展示统一用 2 位）。
 ///
@@ -107,6 +182,17 @@ pub enum AgProbe {
     Unknown,
 }
 
+/// 无认证 API 探测的归类结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceProbe {
+    /// 服务可达且未被地区拒绝（支持地区返回 401/400/404 等）。
+    Available,
+    /// 服务按地区/法律拒绝访问（403/451 且带地区文案）。
+    Denied(String),
+    /// 响应形态无法判定（Cloudflare 挑战页、5xx 等）。
+    Unknown,
+}
+
 /// 单个节点的地区判定结果。
 #[derive(Debug, Clone, Default)]
 pub struct RegionInfo {
@@ -116,9 +202,15 @@ pub struct RegionInfo {
     pub gemini: bool,
     /// 是否可用于 Google Antigravity。
     pub antigravity: bool,
-    /// 两者皆可用（兼容旧字段语义）。
+    /// 是否可用于 ChatGPT / OpenAI。
+    pub chatgpt: bool,
+    /// 是否可用于 Claude / Anthropic。
+    pub claude: bool,
+    /// 是否可用于 Grok / xAI。
+    pub grok: bool,
+    /// Gemini 与 Antigravity 皆可用（兼容旧字段语义）。
     pub available: bool,
-    /// 中文说明（失败原因）。
+    /// 中文说明（失败原因与各项判定依据）。
     pub detail: String,
 }
 
@@ -128,14 +220,18 @@ impl RegionInfo {
         let region = self.region.clone().unwrap_or_else(|| "??".to_string());
         let mark = |ok: bool| if ok { "✓" } else { "✗" };
         format!(
-            "{region} Gemini{} AG{}",
+            "{region} Gemini{} AG{} GPT{} Claude{} Grok{}",
             mark(self.gemini),
-            mark(self.antigravity)
+            mark(self.antigravity),
+            mark(self.chatgpt),
+            mark(self.claude),
+            mark(self.grok)
         )
     }
 }
 
-/// 探测单个节点：并发执行 google 重定向 / Gemini 页面国家码 / Antigravity 位置检查。
+/// 探测单个节点：并发执行 Google 三条请求与 ChatGPT / Claude / Grok 的
+/// trace + API 请求。
 ///
 /// 明文 HTTP 已足以完成「出口在香港/澳门」的判定；国家码与 Antigravity
 /// 检查需要 TLS，若自研 TLS 与目标不兼容则按「信号未知」处理，不误杀。
@@ -153,9 +249,73 @@ pub async fn probe_node(node: &NodeConfig, timeout: Duration) -> RegionInfo {
             MAX_AICODE_BODY
         ),
     );
-    if let (Err(g_err), Err(_), Err(_)) = (&google_res, &gemini_res, &ag_res) {
+    let (
+        gpt_trace,
+        gpt_api,
+        gpt_status,
+        claude_trace,
+        claude_api,
+        grok_trace,
+        grok_api,
+    ) = tokio::join!(
+        probe_cf_loc(node, CHATGPT_TRACE_HOST, timeout),
+        http_get(
+            node,
+            CHATGPT_API_HOST,
+            443,
+            true,
+            CHATGPT_API_PATH,
+            timeout,
+            MAX_SERVICE_BODY
+        ),
+        http_get(
+            node,
+            CHATGPT_STATUS_HOST,
+            443,
+            true,
+            CHATGPT_STATUS_PATH,
+            timeout,
+            MAX_SERVICE_BODY
+        ),
+        probe_cf_loc(node, CLAUDE_TRACE_HOST, timeout),
+        http_get(
+            node,
+            CLAUDE_API_HOST,
+            443,
+            true,
+            CLAUDE_API_PATH,
+            timeout,
+            MAX_SERVICE_BODY
+        ),
+        probe_cf_loc(node, GROK_TRACE_HOST, timeout),
+        http_get(
+            node,
+            GROK_API_HOST,
+            443,
+            true,
+            GROK_API_PATH,
+            timeout,
+            MAX_SERVICE_BODY
+        ),
+    );
+    let all_failed = google_res.is_err()
+        && gemini_res.is_err()
+        && ag_res.is_err()
+        && gpt_trace.is_err()
+        && gpt_api.is_err()
+        && gpt_status.is_err()
+        && claude_trace.is_err()
+        && claude_api.is_err()
+        && grok_trace.is_err()
+        && grok_api.is_err();
+    if all_failed {
+        let first_error = google_res
+            .as_ref()
+            .err()
+            .cloned()
+            .unwrap_or_else(|| "未知错误".to_string());
         return RegionInfo {
-            detail: format!("Google 服务均无法连通: {g_err}"),
+            detail: format!("所有探测目标均无法连通: {first_error}"),
             ..RegionInfo::default()
         };
     }
@@ -178,22 +338,171 @@ pub async fn probe_node(node: &NodeConfig, timeout: Duration) -> RegionInfo {
         AgProbe::Denied(Some(code)) => Some(code.as_str()),
         _ => None,
     };
+    let gpt_loc = gpt_trace.as_ref().ok().map(String::as_str);
+    let claude_loc = claude_trace.as_ref().ok().map(String::as_str);
+    let grok_loc = grok_trace.as_ref().ok().map(String::as_str);
     let effective_region = region2
         .or(ag_region)
-        .or(if hk_redirect { Some("HK") } else { None });
+        .or(if hk_redirect { Some("HK") } else { None })
+        .or(gpt_loc)
+        .or(claude_loc)
+        .or(grok_loc)
+        .map(str::to_string);
     let (gemini, antigravity, mut detail) =
-        evaluate(effective_region, blocked_page, hk_redirect, &ag);
+        evaluate(effective_region.as_deref(), blocked_page, hk_redirect, &ag);
     if !gemini_reachable {
         detail.push_str("（Gemini 页面请求失败）");
     } else if !blocked_page && region3.is_none() && region2.is_none() {
         detail.push_str("（Gemini 页面国家码未取到）");
     }
+    let (chatgpt, chatgpt_detail) = evaluate_service(
+        "ChatGPT",
+        &[(&gpt_api, "OpenAI API"), (&gpt_status, "ChatGPT 状态接口")],
+        gpt_loc,
+        effective_region.as_deref(),
+        &CHATGPT_UNSUPPORTED_REGIONS,
+    );
+    let (claude, claude_detail) = evaluate_service(
+        "Claude",
+        &[(&claude_api, "Anthropic API")],
+        claude_loc,
+        effective_region.as_deref(),
+        &CLAUDE_UNSUPPORTED_REGIONS,
+    );
+    let (grok, grok_detail) = evaluate_service(
+        "Grok",
+        &[(&grok_api, "xAI API")],
+        grok_loc,
+        effective_region.as_deref(),
+        &GROK_UNSUPPORTED_REGIONS,
+    );
+    for extra in [chatgpt_detail, claude_detail, grok_detail] {
+        if !extra.is_empty() {
+            if !detail.is_empty() {
+                detail.push('；');
+            }
+            detail.push_str(&extra);
+        }
+    }
     RegionInfo {
-        region: effective_region.map(str::to_string),
+        region: effective_region,
         gemini,
         antigravity,
         available: gemini && antigravity,
+        chatgpt,
+        claude,
+        grok,
         detail,
+    }
+}
+
+/// 经节点请求 Cloudflare trace，解析 `loc=` 给出的出口国家码。
+async fn probe_cf_loc(node: &NodeConfig, host: &str, timeout: Duration) -> Result<String, String> {
+    let reply = http_get(node, host, 443, true, "/cdn-cgi/trace", timeout, 4096).await?;
+    extract_cf_loc(&reply.body).ok_or_else(|| format!("{host} trace 缺少 loc"))
+}
+
+/// 从 Cloudflare trace 文本解析 `loc=XX`（2 位国家码；`XX` 视为未知）。
+pub fn extract_cf_loc(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("loc=") {
+            let code = value.trim();
+            if code.len() == 2
+                && code != "XX"
+                && code.bytes().all(|byte| byte.is_ascii_uppercase())
+            {
+                return Some(code.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 对 ChatGPT / Claude / Grok 的 API 响应归类。
+///
+/// - 正文含地区拒绝文案或状态码 451 → 地区/法律拒绝；
+/// - 200/2xx、400、401、404、405、429 → 服务可达且未按地区拒绝；
+/// - 403 的 Cloudflare 挑战页（`Just a moment` / `challenge-platform`）→ 未知（不误杀）；
+/// - 403 且带 `permission_error` / `Request not allowed` → 拒绝（Anthropic 地区拦截形态）；
+/// - 其余 5xx 等 → 未知。
+pub fn classify_service_reply(status: u16, body: &[u8]) -> ServiceProbe {
+    let text = String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .replace('\u{2019}', "'");
+    if status == 451 || SERVICE_DENIAL_MARKERS.iter().any(|marker| text.contains(marker)) {
+        return ServiceProbe::Denied(format!("API 返回地区限制（HTTP {status}）"));
+    }
+    match status {
+        200..=299 | 400 | 401 | 404 | 405 | 429 => ServiceProbe::Available,
+        403 => {
+            if text.contains("just a moment")
+                || text.contains("challenge-platform")
+                || text.contains("cf-chl")
+                || text.contains("cf_clearance")
+            {
+                ServiceProbe::Unknown
+            } else if text.contains("permission_error") || text.contains("request not allowed") {
+                ServiceProbe::Denied("API 拒绝访问（HTTP 403，可能受地区限制）".to_string())
+            } else {
+                ServiceProbe::Unknown
+            }
+        }
+        _ => ServiceProbe::Unknown,
+    }
+}
+
+/// 综合 API/状态接口判定与 trace 国家码给出某个服务的可用结论与说明。
+///
+/// 优先级：任一接口明确地区拒绝 → 不可用；trace/出口地区命中该服务黑名单 →
+/// 不可用；任一接口可达（401/404 或状态 `normal`）→ 可用；接口无法判定但
+/// trace 可达且未命中黑名单 → 可用（不误杀）；trace 与接口都无法判定 →
+/// 不可用（无法连通）。
+fn evaluate_service(
+    name: &str,
+    probes: &[(&Result<HttpReply, String>, &str)],
+    trace_loc: Option<&str>,
+    fallback_region: Option<&str>,
+    unsupported: &[&str],
+) -> (bool, String) {
+    let mut denial: Option<String> = None;
+    let mut is_available = false;
+    let mut last_error: Option<String> = None;
+    for (api_result, label) in probes {
+        match api_result {
+            Ok(reply) => match classify_service_reply(reply.status, &reply.body) {
+                ServiceProbe::Denied(reason) => {
+                    if denial.is_none() {
+                        denial = Some(format!("{label} {reason}"));
+                    }
+                }
+                ServiceProbe::Available => is_available = true,
+                ServiceProbe::Unknown => {}
+            },
+            Err(error) => {
+                if last_error.is_none() {
+                    last_error = Some(error.clone());
+                }
+            }
+        }
+    }
+    if let Some(reason) = denial {
+        return (false, format!("{name} {reason}"));
+    }
+    if let Some(code) = trace_loc.or(fallback_region) {
+        if unsupported.contains(&code) {
+            return (false, format!("{name} 出口地区 {code} 不支持"));
+        }
+    }
+    if is_available {
+        return (true, format!("{name} API 可达"));
+    }
+    if trace_loc.is_some() {
+        (true, format!("{name} 地区未命中黑名单"))
+    } else {
+        let error = last_error.unwrap_or_else(|| "响应无法判定".to_string());
+        (false, format!("{name} 无法连通（{error}）"))
     }
 }
 
@@ -376,13 +685,13 @@ async fn http_get(
 ) -> Result<HttpReply, String> {
     tokio::time::timeout(
         timeout,
-        http_get_inner(node, host, port, use_tls, path, timeout, max_body),
+        http_request_inner(node, host, port, use_tls, path, timeout, max_body),
     )
     .await
     .map_err(|_| format!("请求超时（>{}s）", timeout.as_secs()))?
 }
 
-async fn http_get_inner(
+async fn http_request_inner(
     node: &NodeConfig,
     host: &str,
     port: u16,
@@ -676,5 +985,199 @@ mod tests {
         assert_eq!(reply.status, 200);
         assert_eq!(reply.body, b"hello".to_vec());
         assert!(!is_hk_redirect(&reply));
+    }
+
+    #[test]
+    fn cf_trace_loc_is_extracted() {
+        let trace = b"fl=998f29\nh=chatgpt.com\nip=1.2.3.4\nloc=SG\ntls=TLSv1.3\n";
+        assert_eq!(extract_cf_loc(trace), Some("SG".to_string()));
+        let unknown = b"fl=1\nloc=XX\n";
+        assert_eq!(extract_cf_loc(unknown), None);
+        assert_eq!(extract_cf_loc(b"no loc here"), None);
+    }
+
+    #[test]
+    fn service_api_reply_is_classified() {
+        // 支持地区：无认证 401 / 400 / 不存在 404 都算可达。
+        assert_eq!(
+            classify_service_reply(401, br#"{"error":{"message":"missing api key"}}"#),
+            ServiceProbe::Available
+        );
+        assert_eq!(
+            classify_service_reply(
+                403,
+                br#"{"error":{"message":"Country, region, or territory not supported","code":"unsupported_country_region_territory"}}"#
+            ),
+            ServiceProbe::Denied("API 返回地区限制（HTTP 403）".to_string())
+        );
+        assert_eq!(
+            classify_service_reply(451, b"Unavailable For Legal Reasons"),
+            ServiceProbe::Denied("API 返回地区限制（HTTP 451）".to_string())
+        );
+        // Anthropic 地区拦截：403 permission_error / Request not allowed。
+        assert_eq!(
+            classify_service_reply(
+                403,
+                br#"{"type":"error","error":{"type":"permission_error","message":"Request not allowed"}}"#
+            ),
+            ServiceProbe::Denied("API 返回地区限制（HTTP 403）".to_string())
+        );
+        assert_eq!(
+            classify_service_reply(
+                403,
+                br#"{"type":"error","error":{"type":"permission_error","message":"forbidden"}}"#
+            ),
+            ServiceProbe::Denied("API 拒绝访问（HTTP 403，可能受地区限制）".to_string())
+        );
+        // Cloudflare 挑战页：可达但无法判定地区，不误杀。
+        assert_eq!(
+            classify_service_reply(403, b"<html><title>Just a moment...</title></html>"),
+            ServiceProbe::Unknown
+        );
+        assert_eq!(classify_service_reply(500, b"internal error"), ServiceProbe::Unknown);
+    }
+
+    #[test]
+    fn service_availability_combines_api_and_trace_region() {
+        let api_ok: Result<HttpReply, String> = Ok(HttpReply {
+            status: 401,
+            location: None,
+            body: br#"{"error":{"type":"authentication_error"}}"#.to_vec(),
+        });
+        let (ok, detail) = evaluate_service(
+            "Claude",
+            &[(&api_ok, "Anthropic API")],
+            Some("US"),
+            Some("US"),
+            &CLAUDE_UNSUPPORTED_REGIONS,
+        );
+        assert!(ok);
+        assert!(detail.contains("API 可达"));
+
+        // API 被地区拒绝（即使 trace 显示支持地区）也判不可用。
+        let api_denied: Result<HttpReply, String> = Ok(HttpReply {
+            status: 403,
+            location: None,
+            body: b"Country, region, or territory not supported".to_vec(),
+        });
+        let (ok, detail) = evaluate_service(
+            "ChatGPT",
+            &[(&api_denied, "OpenAI API")],
+            Some("US"),
+            Some("US"),
+            &CHATGPT_UNSUPPORTED_REGIONS,
+        );
+        assert!(!ok);
+        assert!(detail.contains("地区限制"));
+
+        // API 无法判定时按 trace 国家码对照黑名单（大陆不支持 Grok）。
+        let api_unknown: Result<HttpReply, String> = Ok(HttpReply {
+            status: 403,
+            location: None,
+            body: b"<html>Just a moment...</html>".to_vec(),
+        });
+        let (ok, detail) = evaluate_service(
+            "Grok",
+            &[(&api_unknown, "xAI API")],
+            Some("CN"),
+            Some("CN"),
+            &GROK_UNSUPPORTED_REGIONS,
+        );
+        assert!(!ok);
+        assert!(detail.contains("CN"));
+
+        // Grok 黑名单不含港澳：trace 为 HK 且 API 无法判定时按未命中放行。
+        let (ok, detail) = evaluate_service(
+            "Grok",
+            &[(&api_unknown, "xAI API")],
+            Some("HK"),
+            Some("HK"),
+            &GROK_UNSUPPORTED_REGIONS,
+        );
+        assert!(ok);
+        assert!(detail.contains("未命中黑名单"));
+
+        // 两者都不可用（网络失败）时判不可用并给出错误。
+        let api_error: Result<HttpReply, String> = Err("connection refused".to_string());
+        let (ok, detail) = evaluate_service(
+            "Claude",
+            &[(&api_error, "Anthropic API")],
+            None,
+            None,
+            &CLAUDE_UNSUPPORTED_REGIONS,
+        );
+        assert!(!ok);
+        assert!(detail.contains("无法连通"));
+    }
+
+    #[test]
+    fn chatgpt_status_probe_adds_second_signal() {
+        // /v1/models 返回 Cloudflare 挑战（未知），但移动端状态接口正常 → 可用。
+        let api_unknown: Result<HttpReply, String> = Ok(HttpReply {
+            status: 403,
+            location: None,
+            body: b"<html>Just a moment...</html>".to_vec(),
+        });
+        let status_ok: Result<HttpReply, String> = Ok(HttpReply {
+            status: 200,
+            location: None,
+            body: br#"{"status":"normal","message":null}"#.to_vec(),
+        });
+        let (ok, _) = evaluate_service(
+            "ChatGPT",
+            &[(&api_unknown, "OpenAI API"), (&status_ok, "ChatGPT 状态接口")],
+            Some("SG"),
+            Some("SG"),
+            &CHATGPT_UNSUPPORTED_REGIONS,
+        );
+        assert!(ok);
+
+        // 状态接口返回 unsupported_country / vpn_detected → 明确地区拒绝。
+        let status_denied: Result<HttpReply, String> = Ok(HttpReply {
+            status: 200,
+            location: None,
+            body: br#"{"status":"unsupported_country","message":"not available in your country"}"#
+                .to_vec(),
+        });
+        let (ok, detail) = evaluate_service(
+            "ChatGPT",
+            &[(&api_unknown, "OpenAI API"), (&status_denied, "ChatGPT 状态接口")],
+            Some("HK"),
+            Some("HK"),
+            &CHATGPT_UNSUPPORTED_REGIONS,
+        );
+        assert!(!ok);
+        assert!(detail.contains("ChatGPT 状态接口"));
+
+        // trace 国家码命中黑名单时即使 API 可达也判不可用（对齐 vpscheck）。
+        let api_ok: Result<HttpReply, String> = Ok(HttpReply {
+            status: 401,
+            location: None,
+            body: br#"{"error":{"message":"missing api key"}}"#.to_vec(),
+        });
+        let (ok, detail) = evaluate_service(
+            "ChatGPT",
+            &[(&api_ok, "OpenAI API")],
+            Some("HK"),
+            Some("HK"),
+            &CHATGPT_UNSUPPORTED_REGIONS,
+        );
+        assert!(!ok);
+        assert!(detail.contains("出口地区 HK"));
+    }
+
+    #[test]
+    fn region_summary_lists_all_services() {
+        let info = RegionInfo {
+            region: Some("SG".to_string()),
+            gemini: true,
+            antigravity: true,
+            chatgpt: true,
+            claude: false,
+            grok: true,
+            available: true,
+            detail: String::new(),
+        };
+        assert_eq!(info.summary(), "SG Gemini✓ AG✓ GPT✓ Claude✗ Grok✓");
     }
 }
