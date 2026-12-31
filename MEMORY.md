@@ -1,7 +1,11 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-31 16:25（**v1.1.2 发布轮**：Gemini「地区评估」改为逐节点模拟建连 + 会话级判定
+> 最后更新：2026-12-31 16:45（**v1.1.3 发布轮**：Gemini 与 Antigravity 合并为一次「Gemini / AG 评估」并在同一入口展示
+> （卡片 `Gemini X/N · AG Y/N`、节点行 `G✓ A✓ 地区码`、toast 同时报两项）；升版 1.1.3（Android versionCode 5），
+> 全平台重建 + `Up/` 同步（62 文件 / 178.2 MB @ 16:39:33）+ GitHub Release `v1.1.3`）
+>
+> 上一次：2026-12-31 16:25（**v1.1.2 发布轮**：Gemini「地区评估」改为逐节点模拟建连 + 会话级判定
 > （识别 200 页面里的「Gemini 目前不支持你所在的地区」/ error 1060），港澳列入 Gemini 不支持名单；
 > Web 面板「Gemini 评估」改调 `POST /probe/region` 并展示 `✓/✗ 地区码`；升版 1.1.2（Android versionCode 4），
 > 重建全平台 + `Up/` 同步（62 文件 / 178.2 MB @ 16:20:36）+ GitHub Release `v1.1.2`）
@@ -159,6 +163,21 @@
   修复：`rustup default stable-x86_64-pc-windows-gnu`。
 
 ## 最近完成的轮次
+
+### 2026-12-31 · v1.1.3 · Gemini / Antigravity 合并展示
+
+- 用户诉求：Gemini 与 Antigravity 两个要放在一起评估。
+- `ui.html`：按钮文案 `Gemini / AG 评估`（总览 + 节点页）；总览卡片 `Gemini / AG 可用`
+  + `<small id="card-gemini-sub">` 动态说明；节点表头 `Gemini / AG`；帮助文案改为一次评估同时给出两个结论，
+  节点行格式 `G✓ A✓ 地区码`（G=Gemini，A=Antigravity）。
+- `ui.js`：`renderGeminiCard` 展示 `Gemini g/total · AG a/total`，副文案「已评估 N 个节点 · 逐节点模拟连接」；
+  `geminiCell` 文本 `G{✓|✗} A{✓|✗} 地区码`，悬停说明「出口 · Gemini 可用/不可用 · Antigravity 可用/不可用 · detail」；
+  `probe-gemini` toast 同时报 Gemini 与 Antigravity 的可用数；单元格 data-label 改 `Gemini / AG`。
+- 后端无需改动（`run_region_probe_round` 本就并发探测 Gemini 页面与 Antigravity `fetchLicenses`，
+  `POST /probe/region` 已返回两个计数）。
+- 版本 1.1.2 → 1.1.3（Android versionCode 5）；重建 router → android → APK → `package.ps1 -Direct`，
+  `Up/` 62 文件 / 178.2 MB @ 16:39:33，三个 verify 脚本 OK；be6500pro daemon md5
+  `a2cc5b4ce4735a800ddba09b06c62f7b`（内嵌 `Gemini / AG` 已确认）；已发布 GitHub Release `v1.1.3`。
 
 ### 2026-12-31 · v1.1.2 · Gemini 评估改为逐节点会话级判定
 

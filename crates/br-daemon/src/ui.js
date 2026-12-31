@@ -613,31 +613,41 @@
     renderNodes();
   }
 
-  // Gemini 评估汇总（总览卡片）：可用节点数 / 已评估节点数。
+  // Gemini + Antigravity 评估汇总（总览卡片）：两者一起展示可用节点数。
   function renderGeminiCard() {
     const el = $('card-gemini');
+    const sub = $('card-gemini-sub');
     if (!el) return;
     const list = Object.values(state.regionProbe || {});
     if (!list.length) {
       el.textContent = '未评估';
+      if (sub) sub.textContent = '逐节点模拟连接 · 含地区判定';
       return;
     }
-    const ok = list.filter((info) => info.gemini).length;
-    el.textContent = ok + ' / ' + list.length;
+    const total = list.length;
+    const gemini = list.filter((info) => info.gemini).length;
+    const antigravity = list.filter((info) => info.antigravity).length;
+    el.textContent = 'Gemini ' + gemini + '/' + total + ' · AG ' + antigravity + '/' + total;
+    if (sub) sub.textContent = '已评估 ' + total + ' 个节点 · 逐节点模拟连接';
   }
 
-  // 节点行的 Gemini 地区评估单元格（含悬停说明：出口地区与判定原因）。
+  // 节点行的 Gemini / Antigravity 地区评估单元格（含悬停说明）。
+  // 单元格文本：G✓ A✓ 地区码（G=Gemini，A=Antigravity，✓ 可用 / ✗ 不可用）。
   function geminiCell(node) {
     const info = state.regionProbe && state.regionProbe[node.name];
     if (!info) {
-      return { text: '-', title: '尚未评估：点击「Gemini 评估」逐节点模拟连接判定' };
+      return { text: '-', title: '尚未评估：点击「Gemini / AG 评估」逐节点模拟连接判定' };
     }
     const region = info.region || '??';
     const detail = info.detail ? ' · ' + info.detail : '';
-    if (info.gemini) {
-      return { text: '✓ ' + region, title: 'Gemini 可用 · 出口 ' + region + detail };
-    }
-    return { text: '✗ ' + region, title: 'Gemini 不可用 · 出口 ' + region + detail };
+    const mark = (ok) => (ok ? '✓' : '✗');
+    const text = 'G' + mark(info.gemini) + ' A' + mark(info.antigravity) + ' ' + region;
+    const title =
+      '出口 ' + region +
+      ' · Gemini ' + (info.gemini ? '可用' : '不可用') +
+      ' · Antigravity ' + (info.antigravity ? '可用' : '不可用') +
+      detail;
+    return { text, title };
   }
 
   async function loadNodes() {
@@ -758,7 +768,7 @@
         cell(node.server + ':' + node.port, 'mono', '地址'),
         cell((node.protocol || '-') + ' / ' + node.transport + ' / ' + node.security + (node.flow ? ' / ' + node.flow : ''), 'mono', '协议'),
         cell(node.latency_ms != null ? Number(node.latency_ms).toFixed(1) + ' ms' : '-', 'num', '延迟'),
-        cell(gemini.text, 'num', 'Gemini', gemini.title),
+        cell(gemini.text, 'num', 'Gemini / AG', gemini.title),
       );
       const statusTd = document.createElement('td');
       statusTd.dataset.label = '状态';
@@ -1358,8 +1368,8 @@
         // 识别「地区不支持」页面（200 也不代表会话可用）。
         const result = await api('/probe/region', { method: 'POST', timeout: 300000 });
         toast(
-          'Gemini 地区评估完成：' + result.gemini + ' / ' + result.nodes +
-          ' 个节点可用（Antigravity ' + result.antigravity + ' / ' + result.nodes + '）'
+          'Gemini / Antigravity 评估完成：Gemini ' + result.gemini + ' / ' + result.nodes +
+          ' · Antigravity ' + result.antigravity + ' / ' + result.nodes + ' 个节点可用'
         );
         state.regionKey = '';
         await loadRegionProbe();
