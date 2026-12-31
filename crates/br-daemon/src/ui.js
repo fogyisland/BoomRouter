@@ -1367,6 +1367,36 @@
       await api('/shutdown', { method: 'POST' });
       toast('守护进程正在退出');
     },
+    async restart() {
+      if (!window.confirm('确定重启核心？重启期间网络会中断数秒，完成后页面会自动恢复。')) return;
+      try {
+        await api('/restart', { method: 'POST' });
+      } catch (error) {
+        toast(error.message || String(error), true);
+        return;
+      }
+      toast('正在重启核心，等待重新连接…');
+      const deadline = Date.now() + 45000;
+      let recovered = false;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        try {
+          await api('/status', { timeout: 2500 });
+          recovered = true;
+          break;
+        } catch (error) {
+          console.debug('restart probe pending:', error && error.message ? error.message : error);
+        }
+      }
+      if (!recovered) {
+        toast('等待核心重启超时，请检查日志或运行 start.sh status', true);
+        return;
+      }
+      toast('核心已重启并重新连接');
+      state.nodesKey = '';
+      state.infoKey = '';
+      await Promise.all([loadNodes(), loadStatus()]);
+    },
     async 'pool-enable'() {
       await enablePool();
     },

@@ -149,6 +149,18 @@
 
 ## 最近完成的轮次
 
+### 2026-12-31 · Web 面板「重启核心」按钮（POST /restart）
+
+- `crates/br-daemon/src/api.rs`：新增 `POST /restart`（`restart_response` / `restart_script_path` /
+  `spawn_restart_script`），查找与配置文件同目录的 `start.sh`，用独立会话（`setsid`）延时 1 秒执行
+  `/bin/sh start.sh restart`，先返回 `{"ok":true,"restarting":true}`；找不到脚本返回 400；
+  更新 HELP_TEXT 与 405 路由表。
+- `ui.html` / `ui.js`：设置 → 配置与维护新增「重启核心」按钮与 `restart` 动作（确认 → POST /restart →
+  每 1.5s 轮询 `/status` 最长 45s → 恢复后重新加载节点与状态）。
+- 验证：WSL 用 x86_64 musl 二进制 + mock `start.sh` 实测 `/restart` 返回 ok 且脚本收到 `restart`、
+  无脚本时返回 400 提示；`node --check ui.js` 通过；重建 build-router / build-android / APK /
+  `package.ps1 -Direct` 全门禁通过，`Up/` 同步 + 三个校验脚本 OK。
+
 ### 2026-12-31 · BE6500 Pro 专属部署包 + ShellCrash 式持久化 + 全屋智能/本地流量防走偏
 
 - **新部署目录** `deploy/router/be6500pro/`（aarch64 + musl，区别于 BE6500 RN02 的 armv7l）：

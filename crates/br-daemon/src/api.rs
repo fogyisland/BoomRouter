@@ -25,6 +25,7 @@
 //! - `GET /autostart`、`POST /autostart/enable|disable`：开机自启
 //! - `POST /shortcut`：创建桌面快捷方式
 //! - `POST /shutdown`：优雅退出守护进程
+//! - `POST /restart`：调用同目录的 `start.sh restart` 重启守护进程（路由器部署）
 //!
 //! 配置了 `api_token` 时，除 `/`、`/ui` 与 `/pac` 外的端点都需要携带令牌：
 //! `Authorization: Bearer <token>`、`X-Api-Token: <token>` 或 `?token=<token>`。
@@ -32,6 +33,7 @@
 //! 该端点只输出分流规则编译结果，且 api 监听回环地址。
 //! 所有端点默认返回 JSON；加 `format=text` 返回便于终端阅读的纯文本。
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,6 +120,7 @@ POST /autostart/enable\n\
 POST /autostart/disable\n\
 POST /shortcut\n\
 POST /shutdown\n\
+POST /restart                     restart the daemon via start.sh restart\n\
 add ?format=text for human readable output\n\
 when api_token is configured send Authorization: Bearer <token>\n";
 
@@ -750,6 +753,7 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
         ("POST", "/autostart/disable") => autostart_disable_response(wants_text),
         ("POST", "/shortcut") => shortcut_response(state, wants_text),
         ("POST", "/shutdown") => shutdown_response(state, wants_text),
+        ("POST", "/restart") => restart_response(state, wants_text),
         (
             _,
             "/status"
@@ -802,7 +806,8 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
             | "/autostart/enable"
             | "/autostart/disable"
             | "/shortcut"
-            | "/shutdown",
+            | "/shutdown"
+            | "/restart",
         ) => Response::error(405, "Method Not Allowed", "method not allowed for this endpoint"),
         _ => Response::error(404, "Not Found", "unknown endpoint"),
     }
@@ -3198,6 +3203,76 @@ fn shutdown_response(state: &Arc<AppState>, wants_text: bool) -> Response {
         Response::text(200, "OK", "shutting down\n".to_string())
     } else {
         Response::json(200, "OK", "{\"ok\":true,\"shutting_down\":true}".to_string())
+    }
+}
+
+/// 查找与配置文件同目录的 `start.sh`（仅路由器部署存在）。
+fn restart_script_path(state: &AppState) -> Option<PathBuf> {
+    let directory = match state.config_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let script = directory.join("start.sh");
+    if script.is_file() {
+        Some(script)
+    } else {
+        None
+    }
+}
+
+/// 在独立会话里延时执行 `start.sh restart`：先让 HTTP 响应返回，
+/// 再由脚本优雅停止当前进程并拉起新实例。
+#[cfg(unix)]
+fn spawn_restart_script(script: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("sleep 1; exec /bin/sh \"$0\" restart")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+        .spawn()
+        .map_err(|error| Error::Io(error).context("spawn start.sh restart"))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn spawn_restart_script(_script: &Path) -> Result<()> {
+    Err(Error::internal(
+        "restart via start.sh is only supported on unix router deployments",
+    ))
+}
+
+fn restart_response(state: &Arc<AppState>, wants_text: bool) -> Response {
+    let Some(script) = restart_script_path(state) else {
+        return Response::error(
+            400,
+            "Bad Request",
+            "restart script start.sh not found next to the config file; this deployment is not managed by start.sh",
+        );
+    };
+    if let Err(error) = spawn_restart_script(&script) {
+        br_core::warn!("restart requested via api failed: {error}");
+        return Response::error(500, "Internal Server Error", &error.to_string());
+    }
+    br_core::info!("restart requested via api: {}", script.display());
+    if wants_text {
+        Response::text(200, "OK", "restarting\n".to_string())
+    } else {
+        Response::json(200, "OK", "{\"ok\":true,\"restarting\":true}".to_string())
     }
 }
 

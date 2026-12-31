@@ -381,6 +381,10 @@
         <div class="panel">
           <div class="panel-head"><h2>配置与维护</h2></div>
           <div class="setting">
+            <div><strong>重启核心</strong><small>执行 start.sh restart 重启守护进程并重新应用 TUN / 路由规则（仅路由器部署可用，重启期间网络短暂中断）</small></div>
+            <div class="actions"><button type="button" data-action="restart">重启核心</button></div>
+          </div>
+          <div class="setting">
             <div><strong>重载配置</strong><small>重新读取配置文件并热替换运行期快照</small></div>
             <div class="actions"><button type="button" data-action="reload">重载</button></div>
           </div>
