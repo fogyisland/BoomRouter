@@ -36,7 +36,7 @@ const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
 const RTA_TABLE: u16 = 15;
-const FRA_DST: u16 = 2;
+const FRA_DST: u16 = 1;
 const FRA_IIFNAME: u16 = 3;
 const FRA_PRIORITY: u16 = 6;
 const FRA_TABLE: u16 = 15;
@@ -281,4 +281,67 @@ pub fn read_i32(bytes: &[u8]) -> i32 {
     let mut raw = [0u8; 4];
     raw.copy_from_slice(bytes);
     i32::from_ne_bytes(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_attrs(body: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut attrs = Vec::new();
+        let mut offset = RTMSG_LEN;
+        while offset + RTA_HDR_LEN <= body.len() {
+            let length = read_u16(&body[offset..offset + 2]) as usize;
+            if length < RTA_HDR_LEN || offset + length > body.len() {
+                break;
+            }
+            let kind = read_u16(&body[offset + 2..offset + 4]) & RTA_TYPE_MASK;
+            attrs.push((kind, body[offset + RTA_HDR_LEN..offset + length].to_vec()));
+            offset += (length + 3) & !3;
+        }
+        attrs
+    }
+
+    #[test]
+    fn rule_body_to_encodes_ipv4_destination_prefix() {
+        let body = rule_body_to(
+            2020,
+            254,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)),
+            16,
+            libc::AF_INET as u8,
+        );
+        assert_eq!(body[0], libc::AF_INET as u8);
+        assert_eq!(body[1], 16);
+        assert_eq!(body[2], 0);
+        assert_eq!(body[7], FR_ACT_TO_TBL);
+        let attrs = parse_attrs(&body);
+        assert_eq!(attrs.len(), 3);
+        assert_eq!(attrs[0].0, FRA_PRIORITY);
+        assert_eq!(read_u32(&attrs[0].1), 2020);
+        assert_eq!(attrs[1].0, FRA_TABLE);
+        assert_eq!(read_u32(&attrs[1].1), 254);
+        assert_eq!(attrs[2].0, FRA_DST);
+        assert_eq!(attrs[2].0, 1);
+        assert_eq!(attrs[2].1, vec![192, 168, 0, 0]);
+    }
+
+    #[test]
+    fn rule_body_to_encodes_ipv6_destination_prefix() {
+        let body = rule_body_to(
+            2020,
+            254,
+            IpAddr::V6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0)),
+            8,
+            libc::AF_INET6 as u8,
+        );
+        assert_eq!(body[0], libc::AF_INET6 as u8);
+        assert_eq!(body[1], 8);
+        let attrs = parse_attrs(&body);
+        assert_eq!(attrs.len(), 3);
+        assert_eq!(attrs[2].0, FRA_DST);
+        assert_eq!(attrs[2].1.len(), 16);
+        assert_eq!(attrs[2].1[0], 0xff);
+        assert_eq!(attrs[2].1[1], 0x00);
+    }
 }

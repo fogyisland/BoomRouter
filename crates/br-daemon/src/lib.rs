@@ -381,6 +381,9 @@ async fn start_tun(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> 
         Ok(guard) => Some(Arc::new(tokio::sync::Mutex::new(guard))),
         Err(error) => {
             br_core::warn!("failed to configure the tun interface: {error}");
+            br_core::warn!(
+                "tun routing rules were not installed; transparent proxying is inactive until this is fixed"
+            );
             None
         }
     };

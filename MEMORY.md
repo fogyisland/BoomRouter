@@ -177,6 +177,13 @@
   三个校验脚本（同步/router+android/WPF）全部 OK。
 - **环境坑**：再次遇到 rustup 默认 toolchain 被切到 msvc（`build-android.ps1` 报 can't find crates `core`），
   执行 `rustup default stable-x86_64-pc-windows-gnu` 后恢复。
+- **实机修复（FRA_DST 常量写错）**：20:30 实机日志报
+  `install LAN bypass rule (ipv4): netlink add rule to failed: Invalid argument (errno 22)`。
+  原因：`netlink_msg.rs` 里把 `FRA_DST` 写成 2（实际是 `FRA_SRC=2`，`FRA_DST=1`），
+  内核收到 `FRA_SRC` 但 `src_len=0` 判 EINVAL，导致整个 TUN 网络配置失败、流量统计为 0。
+  修复：`FRA_DST: u16 = 1`，补两条单测（`rule_body_to` IPv4/IPv6 属性解析，WSL 下 cargo test 通过），
+  `lib.rs` 在 apply 失败时追加警告「tun routing rules were not installed」；
+  重建 build-router/build-android/APK/`package.ps1 -Direct` 全套，`Up/` 62 文件 / 178 MB 同步完成。
 
 ### 2026-12-31 · 全端 Apple 风格注入轮（手机端 App 质感增强）
 
