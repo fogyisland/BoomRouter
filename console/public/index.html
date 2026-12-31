@@ -2,27 +2,30 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
 <title>BOOMRouter Cloud · 分布式宽带共享与安全中继商业平台</title>
 <style>
   :root {
-    --bg: #050811;
-    --bg-2: #0a1020;
-    --grid: rgba(56, 189, 248, 0.045);
-    --surface: rgba(15, 23, 42, 0.78);
-    --surface-2: rgba(11, 17, 32, 0.96);
-    --line: rgba(148, 163, 184, 0.14);
-    --line-strong: rgba(56, 189, 248, 0.42);
-    --text: #e2e8f0;
-    --weak: #94a3b8;
-    --acc: #38bdf8;
-    --acc-2: #6366f1;
-    --ok: #10b981;
-    --ok-soft: rgba(16, 185, 129, 0.14);
-    --warn: #f59e0b;
-    --warn-soft: rgba(245, 158, 11, 0.14);
-    --bad: #f43f5e;
-    --bad-soft: rgba(244, 63, 94, 0.14);
+    /* Apple 深色系统色板：纯黑底 + 抬升分组表面 + 系统蓝强调 */
+    --bg: #000000;
+    --bg-2: #1c1c1e;
+    --grid: transparent;
+    --surface: #1c1c1e;
+    --surface-2: #2c2c2e;
+    --line: rgba(255, 255, 255, 0.10);
+    --line-strong: rgba(10, 132, 255, 0.55);
+    --text: #ffffff;
+    --weak: #8e8e93;
+    --acc: #0a84ff;
+    --acc-2: #5e5ce6;
+    --ok: #30d158;
+    --ok-soft: rgba(48, 209, 88, 0.16);
+    --warn: #ff9f0a;
+    --warn-soft: rgba(255, 159, 10, 0.16);
+    --bad: #ff453a;
+    --bad-soft: rgba(255, 69, 58, 0.16);
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
   * { box-sizing: border-box; }
@@ -329,6 +332,373 @@
     .nav-links { display: none; }
     .hero h1 { font-size: 26px; }
   }
+
+  /* ==========================================================================
+     Apple（iOS / macOS）深色设计语言覆盖层
+     纯黑底 + 抬升分组卡片 + 系统蓝强调 + 磨砂材质 + 发丝分隔线 + 触感按压反馈
+     ========================================================================== */
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+      "Helvetica Neue", "PingFang SC", "Segoe UI Variable", "Microsoft YaHei", sans-serif;
+    --radius-card: 18px;
+    --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 12px 34px rgba(0, 0, 0, 0.5);
+    --shadow-float: 0 24px 64px rgba(0, 0, 0, 0.62);
+  }
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+  body {
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.6;
+    letter-spacing: -0.01em;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    background-color: #000;
+    background-image:
+      radial-gradient(900px 420px at 15% -10%, rgba(10, 132, 255, 0.12), transparent 65%),
+      radial-gradient(760px 380px at 88% -4%, rgba(94, 92, 230, 0.10), transparent 65%);
+    background-attachment: fixed;
+  }
+
+  /* 顶部磨砂导航 */
+  .navbar {
+    padding-top: env(safe-area-inset-top, 0px);
+    background: rgba(0, 0, 0, 0.72);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+  }
+  .nav-inner { padding: 12px 22px; gap: 14px; }
+  .logo {
+    width: 40px; height: 40px; border-radius: 12px;
+    background: linear-gradient(145deg, #0a84ff, #5e5ce6);
+    box-shadow: 0 4px 14px rgba(10, 132, 255, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    font: 700 15px/1 var(--font-sans);
+    letter-spacing: -0.02em;
+  }
+  .brand-title { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; color: #fff; }
+  .brand-sub { font-size: 11.5px; color: var(--weak); letter-spacing: 0; }
+  .nav-links { gap: 22px; font-size: 14px; font-weight: 500; color: rgba(255, 255, 255, 0.66); }
+  .nav-links a { padding: 4px 0; transition: color 0.18s ease; }
+  .nav-links a:hover { color: #fff; }
+
+  /* 分组卡片：抬升表面 + 发丝描边 + 柔和阴影 */
+  .card, .feature-card, .plan-card, .calc-box, .step-card, details, .stat-card {
+    background: var(--surface);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: var(--radius-card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: var(--shadow-card);
+  }
+  .card { padding: 20px; margin-bottom: 18px; }
+  .card h2 { font-size: 17px; font-weight: 600; letter-spacing: -0.02em; color: #fff; }
+
+  /* Hero 首屏 */
+  .hero {
+    border-radius: 26px;
+    padding: 36px;
+    gap: 32px;
+    background:
+      radial-gradient(680px 300px at 0% 0%, rgba(10, 132, 255, 0.16), transparent 62%),
+      linear-gradient(180deg, #1c1c1e, #131315);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  .hero h1 {
+    font-size: clamp(28px, 4.2vw, 42px);
+    line-height: 1.14;
+    letter-spacing: -0.035em;
+    font-weight: 700;
+    margin: 12px 0 16px;
+    background: linear-gradient(180deg, #ffffff 20%, #a1a1a6);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .hero-lead {
+    color: rgba(255, 255, 255, 0.72);
+    font-size: 16px;
+    line-height: 1.72;
+    max-width: 560px;
+  }
+  .section-kicker {
+    color: #64d2ff;
+    background: rgba(10, 132, 255, 0.14);
+    border: 1px solid rgba(10, 132, 255, 0.28);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    padding: 4px 12px;
+  }
+  .section-title { font-size: 30px; font-weight: 700; letter-spacing: -0.03em; color: #fff; }
+  .section-desc { color: var(--weak); font-size: 15px; line-height: 1.7; }
+  .hero-metrics { border-top: 1px solid rgba(255, 255, 255, 0.10); padding-top: 18px; gap: 14px; }
+  .hm-val { font-size: 19px; letter-spacing: -0.02em; color: #fff; }
+  .hm-lbl { font-size: 12px; color: var(--weak); }
+  .topo-box { background: rgba(0, 0, 0, 0.42); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 16px; }
+
+  /* 功能卡片 */
+  .feature-card {
+    padding: 22px;
+    transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1), border-color 0.25s ease, background 0.25s ease;
+  }
+  .feature-card:hover { transform: translateY(-3px); border-color: rgba(10, 132, 255, 0.4); background: #232325; }
+  .f-icon {
+    width: 40px; height: 40px; border-radius: 12px;
+    background: linear-gradient(180deg, rgba(10, 132, 255, 0.22), rgba(10, 132, 255, 0.10));
+    border: 1px solid rgba(10, 132, 255, 0.30);
+    color: #64d2ff;
+    font-size: 15px;
+  }
+  .feature-card h3 { font-size: 16px; font-weight: 600; letter-spacing: -0.02em; color: #fff; }
+  .feature-card p { font-size: 13.5px; color: var(--weak); line-height: 1.68; }
+
+  /* 套餐卡片 */
+  .plan-card {
+    padding: 26px 22px;
+    transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1), border-color 0.25s ease;
+  }
+  .plan-card:hover { transform: translateY(-3px); border-color: rgba(10, 132, 255, 0.45); }
+  .plan-card.popular {
+    border-color: rgba(10, 132, 255, 0.65);
+    background: linear-gradient(180deg, rgba(10, 132, 255, 0.18), #1c1c1e 62%);
+    box-shadow: 0 22px 54px rgba(10, 132, 255, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  .popular-tag {
+    background: linear-gradient(135deg, #0a84ff, #5e5ce6);
+    font-size: 11px;
+    letter-spacing: 0.02em;
+    padding: 3px 11px;
+  }
+  .plan-price { font-size: 34px; letter-spacing: -0.03em; color: #fff; }
+  .plan-list { font-size: 13.5px; color: rgba(255, 255, 255, 0.78); line-height: 2.05; }
+
+  /* 收益计算器 */
+  .calc-box { padding: 26px; }
+  .calc-result {
+    background: #111113;
+    border: 1px solid rgba(10, 132, 255, 0.35);
+    border-radius: 16px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  }
+  .calc-num { font-size: 36px; letter-spacing: -0.03em; color: #30d158; }
+  input[type="range"] { accent-color: var(--acc); height: 28px; }
+
+  /* 分段控件（登录 / 注册切换、标签页） */
+  .tabs {
+    display: flex;
+    gap: 0;
+    padding: 2px;
+    margin-bottom: 16px;
+    background: #2c2c2e;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .tab {
+    flex: 1;
+    text-align: center;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: var(--weak);
+    font-size: 13.5px;
+    font-weight: 600;
+    transition: background 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+  }
+  .tab.active {
+    background: #636366;
+    color: #fff;
+    border: none;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  }
+
+  /* 登录卡片 */
+  .auth-card {
+    background: linear-gradient(180deg, #1f1f21, #161618);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 22px;
+    padding: 26px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  }
+
+  /* 表单与输入框 */
+  .field label { font-size: 12px; font-weight: 600; color: var(--weak); letter-spacing: 0.01em; }
+  input:not([type="range"]), select, textarea {
+    background: #2c2c2e;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 12px;
+    color: #fff;
+    padding: 11px 14px;
+    font: inherit;
+    font-size: 15px;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+  }
+  input:not([type="range"])::placeholder, textarea::placeholder { color: #6e6e73; }
+  input:not([type="range"]):focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--acc);
+    background: #2f2f31;
+    box-shadow: 0 0 0 3.5px rgba(10, 132, 255, 0.28);
+  }
+
+  /* 按钮：系统蓝实心 + 按压缩放 */
+  button, .btn {
+    border-radius: 12px;
+    padding: 10px 18px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    background: var(--acc);
+    color: #fff;
+    border: none;
+    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset, 0 6px 16px rgba(10, 132, 255, 0.28);
+    transition: transform 0.12s ease, filter 0.18s ease, opacity 0.18s ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+  button:hover, .btn:hover { filter: brightness(1.08); }
+  button:active, .btn:active { transform: scale(0.97); filter: brightness(0.94); }
+  button.sm { padding: 5px 12px; font-size: 12.5px; border-radius: 9px; box-shadow: none; }
+  button.ghost, .btn.ghost {
+    background: #2c2c2e;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: #fff;
+    box-shadow: none;
+  }
+  button.ok { background: #30d158; color: #03210a; box-shadow: 0 6px 16px rgba(48, 209, 88, 0.24); }
+  button.bad { background: #ff453a; box-shadow: 0 6px 16px rgba(255, 69, 58, 0.24); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .pill {
+    border-radius: 999px;
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    background: #2c2c2e;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #fff;
+    box-shadow: none;
+    transition: background 0.18s ease, border-color 0.18s ease, transform 0.12s ease;
+  }
+  .pill:hover { background: #3a3a3c; filter: none; }
+  .pill:active { transform: scale(0.96); }
+  .pill.active {
+    background: rgba(10, 132, 255, 0.22);
+    border-color: rgba(10, 132, 255, 0.55);
+    color: #64d2ff;
+    font-weight: 600;
+  }
+  #notif-btn { display: inline-flex; align-items: center; justify-content: center; gap: 0; }
+
+  /* 表格与徽章 */
+  th, td { padding: 10px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+  th { color: var(--weak); font-size: 11px; letter-spacing: 0.06em; font-weight: 600; }
+  tbody tr:hover { background: rgba(255, 255, 255, 0.04); }
+  .badge { padding: 3px 10px; font-size: 11.5px; }
+  .b-ok { background: var(--ok-soft); color: #30d158; border: 1px solid rgba(48, 209, 88, 0.3); }
+  .b-warn { background: var(--warn-soft); color: #ff9f0a; border: 1px solid rgba(255, 159, 10, 0.3); }
+  .b-bad { background: var(--bad-soft); color: #ff453a; border: 1px solid rgba(255, 69, 58, 0.3); }
+  code {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #64d2ff;
+    border-radius: 6px;
+  }
+  .msg.ok { color: #30d158; }
+  .msg.err { color: #ff453a; }
+  .footer { border-top: 1px solid rgba(255, 255, 255, 0.08); color: var(--weak); }
+
+  /* 后台布局：磨砂侧栏 + 大标题 */
+  .admin-sidebar {
+    top: 84px;
+    background: rgba(28, 28, 30, 0.72);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 18px;
+    padding: 12px 10px;
+    box-shadow: var(--shadow-card);
+  }
+  .sb-group { color: #6e6e73; font-size: 11px; letter-spacing: 0.08em; }
+  .sb-item {
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 13.5px;
+    color: rgba(255, 255, 255, 0.82);
+    transition: background 0.18s ease, color 0.18s ease;
+  }
+  .sb-item:hover { background: rgba(255, 255, 255, 0.07); }
+  .sb-item.active {
+    background: rgba(10, 132, 255, 0.20);
+    border-color: rgba(10, 132, 255, 0.32);
+    color: #64d2ff;
+  }
+  .sb-badge { background: rgba(255, 159, 10, 0.18); color: #ff9f0a; }
+  .page-header h2 { font-size: 26px; font-weight: 700; letter-spacing: -0.03em; color: #fff; }
+  .page-desc { font-size: 13.5px; color: var(--weak); }
+
+  /* 浮层：毛玻璃 Toast / 通知面板 */
+  .toast-wrap { top: calc(76px + env(safe-area-inset-top, 0px)); right: 18px; }
+  .toast {
+    border-radius: 14px;
+    padding: 12px 16px;
+    font-size: 13.5px;
+    background: rgba(44, 44, 46, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: #fff;
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
+    box-shadow: var(--shadow-float);
+  }
+  .toast.ok { border-color: rgba(48, 209, 88, 0.45); color: #30d158; }
+  .toast.err { border-color: rgba(255, 69, 58, 0.45); color: #ff453a; }
+  .notif-panel {
+    background: rgba(28, 28, 30, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 18px;
+    -webkit-backdrop-filter: saturate(180%) blur(24px);
+    backdrop-filter: saturate(180%) blur(24px);
+    box-shadow: var(--shadow-float);
+    overflow: hidden;
+  }
+  .notif-head { border-bottom: 1px solid rgba(255, 255, 255, 0.08); padding: 12px 16px; }
+  .notif-item { padding: 12px 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+  .notif-item.unread { background: rgba(10, 132, 255, 0.10); }
+  .notif-badge { background: #ff453a; }
+  .n-info { background: #0a84ff; }
+  .n-success { background: #30d158; }
+  .n-warning { background: #ff9f0a; }
+  .n-danger { background: #ff453a; }
+
+  /* 移动端：安全区 + 单列收拢 */
+  .wrap { padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
+  @media (max-width: 960px) {
+    .nav-inner { padding: 10px 16px; }
+    .wrap { padding-left: 16px; padding-right: 16px; }
+    .hero { padding: 26px 20px; border-radius: 22px; }
+    .section-title { font-size: 24px; }
+    .auth-card { border-radius: 20px; padding: 20px 18px; }
+    .plan-card { border-radius: 18px; }
+    .admin-sidebar { border-radius: 16px; }
+    .page-header h2 { font-size: 22px; }
+  }
+  @media (max-width: 560px) {
+    .hero h1 { font-size: 25px; }
+    .hero-metrics { grid-template-columns: 1fr; }
+    .field { flex-basis: 100%; }
+    .notif-panel {
+      position: fixed;
+      left: 12px;
+      right: 12px;
+      top: calc(64px + env(safe-area-inset-top, 0px));
+      width: auto;
+      max-width: none;
+    }
+    .toast-wrap { left: 12px; right: 12px; align-items: stretch; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition-duration: 0.001ms !important;
+      animation-duration: 0.001ms !important;
+    }
+  }
 </style>
 </head>
 <body>
@@ -351,14 +721,20 @@
     </div>
     <div class="nav-actions">
       <div class="notif-wrap">
-        <button type="button" class="pill hidden" id="notif-btn" title="站内通知">🔔<span class="notif-badge hidden" id="notif-badge">0</span></button>
+        <button type="button" class="pill hidden" id="notif-btn" title="站内通知" aria-label="站内通知">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+          </svg>
+          <span class="notif-badge hidden" id="notif-badge">0</span>
+        </button>
         <div class="notif-panel hidden" id="notif-panel">
           <div class="notif-head">
             <b style="font-size:13px">站内通知</b>
             <button type="button" class="sm ghost" id="notif-readall">全部已读</button>
           </div>
           <div class="notif-list" id="notif-list"></div>
-          <button type="button" class="sm ghost hidden" id="notif-more" style="width:100%;border-top:1px solid rgba(148,163,184,0.12)">加载更早的通知</button>
+          <button type="button" class="sm ghost hidden" id="notif-more" style="width:100%;border-top:1px solid rgba(255,255,255,0.08)">加载更早的通知</button>
         </div>
       </div>
       <span class="sub" id="user-badge">访客模式</span>
@@ -390,17 +766,17 @@
         </div>
         <div class="topo-box">
           <svg viewBox="0 0 640 76" width="100%" height="76" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="架构链路图">
-            <rect x="6" y="14" width="132" height="48" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-opacity=".5"/>
-            <text x="72" y="36" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="middle">使用方客户端</text>
-            <text x="72" y="52" fill="#94a3b8" font-size="10" text-anchor="middle">按月套餐 · 申请票据</text>
-            <line x1="138" y1="38" x2="210" y2="38" stroke="#38bdf8" stroke-width="2" stroke-dasharray="4 3"/>
-            <rect x="210" y="10" width="210" height="56" rx="10" fill="#0f172a" stroke="#6366f1" stroke-opacity=".7"/>
-            <text x="315" y="34" fill="#38bdf8" font-size="12.5" font-weight="700" text-anchor="middle">BOOMRouter 云端中继</text>
-            <text x="315" y="52" fill="#94a3b8" font-size="10" text-anchor="middle">鉴权 · 限速 · 月度计量账本</text>
-            <line x1="420" y1="38" x2="492" y2="38" stroke="#10b981" stroke-width="2" stroke-dasharray="4 3"/>
-            <rect x="492" y="14" width="142" height="48" rx="8" fill="#0f172a" stroke="#10b981" stroke-opacity=".6"/>
-            <text x="563" y="36" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="middle">贡献者边缘节点</text>
-            <text x="563" y="52" fill="#34d399" font-size="10" text-anchor="middle">独立 Token · 按月分成</text>
+            <rect x="6" y="14" width="132" height="48" rx="12" fill="#1c1c1e" stroke="#0a84ff" stroke-opacity=".55"/>
+            <text x="72" y="36" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">使用方客户端</text>
+            <text x="72" y="52" fill="#8e8e93" font-size="10" text-anchor="middle">按月套餐 · 申请票据</text>
+            <line x1="138" y1="38" x2="210" y2="38" stroke="#0a84ff" stroke-width="2" stroke-dasharray="4 3" stroke-opacity=".7"/>
+            <rect x="210" y="10" width="210" height="56" rx="14" fill="#1c1c1e" stroke="#5e5ce6" stroke-opacity=".7"/>
+            <text x="315" y="34" fill="#64d2ff" font-size="12.5" font-weight="700" text-anchor="middle">BOOMRouter 云端中继</text>
+            <text x="315" y="52" fill="#8e8e93" font-size="10" text-anchor="middle">鉴权 · 限速 · 月度计量账本</text>
+            <line x1="420" y1="38" x2="492" y2="38" stroke="#30d158" stroke-width="2" stroke-dasharray="4 3" stroke-opacity=".75"/>
+            <rect x="492" y="14" width="142" height="48" rx="12" fill="#1c1c1e" stroke="#30d158" stroke-opacity=".6"/>
+            <text x="563" y="36" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">贡献者边缘节点</text>
+            <text x="563" y="52" fill="#30d158" font-size="10" text-anchor="middle">独立 Token · 按月分成</text>
           </svg>
         </div>
       </div>

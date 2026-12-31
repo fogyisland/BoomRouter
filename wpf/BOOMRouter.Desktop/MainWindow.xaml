@@ -24,8 +24,8 @@
                 <StackPanel>
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
-                            <TextBlock Text="BOOMRouter" FontSize="20" FontWeight="SemiBold" />
-                            <TextBlock Text="自研 Rust 代理内核" Style="{StaticResource MutedText}" Margin="0,2,0,14" />
+                            <TextBlock Text="BOOMRouter" FontSize="22" FontWeight="Bold" />
+                            <TextBlock Text="自研 Rust 代理内核" Style="{StaticResource MutedText}" Margin="0,2,0,16" />
                             <StackPanel Orientation="Horizontal">
                                 <Ellipse x:Name="StatusDot" Width="10" Height="10"
                                          Fill="{StaticResource MutedBrush}"
@@ -89,6 +89,8 @@
                             <TextBlock Text="节点" Style="{StaticResource SectionTitle}" />
                             <ListBox x:Name="NodeList" Style="{StaticResource NodeList}"
                                      Margin="0,8,0,0" MaxHeight="240"
+                                     Background="{StaticResource PanelHoverBrush}"
+                                     Padding="4"
                                      SelectionChanged="OnNodeSelectionChanged">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
@@ -183,8 +185,8 @@
         </Grid>
 
         <Border Grid.Row="1" Background="{StaticResource PanelBrush}"
-                BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0"
-                Padding="14,8">
+                BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="0,1,0,0"
+                Padding="16,9">
             <Grid>
                 <TextBlock x:Name="FooterText" Style="{StaticResource MutedText}"
                            Text="本地混合代理 · 控制接口（启动后自动读取配置中的实际地址）" />

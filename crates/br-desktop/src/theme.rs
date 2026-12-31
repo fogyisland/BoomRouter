@@ -1,6 +1,6 @@
 ﻿//! 视觉主题：明暗两套调色板与可复用小组件。
 //!
-//! 主色取自应用图标（青色 #29B6F6），状态色沿用语义绿/橙/红；
+//! 采用 Apple 系统色（深色 0A84FF / 浅色 007AFF 强调，纯黑或 F2F2F7 背景）；
 //! 深浅色切换由 UI 持久化到 desktop.json，启动时恢复。
 
 use egui::{Color32, Context, Frame, Margin, RichText, Rounding, Ui};
@@ -77,7 +77,7 @@ pub fn save_mode(path: &std::path::Path, mode: ThemeMode) -> Result<(), String> 
 /// 一套完整的界面配色。
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
-    /// 主色（与应用图标同源的青色）。
+    /// 主色（Apple systemBlue）。
     pub accent: Color32,
     /// 主色的选中态底色。
     pub accent_soft: Color32,
@@ -115,52 +115,52 @@ pub struct Palette {
     pub border: Color32,
 }
 
-/// 深色调色板。
+/// 深色调色板（Apple 深色系统色：纯黑底 / 1C1C1E 卡片 / 0A84FF 强调）。
 pub const DARK: Palette = Palette {
-    accent: Color32::from_rgb(0x29, 0xB6, 0xF6),
-    accent_soft: Color32::from_rgb(0x12, 0x35, 0x47),
-    ok: Color32::from_rgb(0x5A, 0xC8, 0x66),
-    ok_soft: Color32::from_rgb(0x15, 0x33, 0x1B),
-    warn: Color32::from_rgb(0xFB, 0x8C, 0x00),
-    warn_soft: Color32::from_rgb(0x3A, 0x27, 0x0E),
-    bad: Color32::from_rgb(0xEF, 0x53, 0x50),
-    bad_soft: Color32::from_rgb(0x3D, 0x18, 0x17),
-    row_a: Color32::from_rgb(0x1B, 0x1F, 0x26),
-    row_b: Color32::from_rgb(0x21, 0x26, 0x2E),
-    text_weak: Color32::from_rgb(0x9E, 0xA7, 0xB3),
-    text: Color32::from_rgb(0xE8, 0xEC, 0xF1),
-    chip_bg: Color32::from_rgb(0x24, 0x2A, 0x33),
-    panel_bg: Color32::from_rgb(0x17, 0x1A, 0x20),
-    sidebar_bg: Color32::from_rgb(0x10, 0x13, 0x18),
-    widget_bg: Color32::from_rgb(0x22, 0x28, 0x31),
-    widget_hover: Color32::from_rgb(0x2A, 0x32, 0x3D),
-    input_bg: Color32::from_rgb(0x1D, 0x23, 0x2B),
-    card_bg: Color32::from_rgb(0x1D, 0x22, 0x2A),
-    border: Color32::from_rgb(0x2D, 0x35, 0x42),
+    accent: Color32::from_rgb(0x0A, 0x84, 0xFF),
+    accent_soft: Color32::from_rgb(0x12, 0x32, 0x55),
+    ok: Color32::from_rgb(0x30, 0xD1, 0x58),
+    ok_soft: Color32::from_rgb(0x16, 0x33, 0x20),
+    warn: Color32::from_rgb(0xFF, 0x9F, 0x0A),
+    warn_soft: Color32::from_rgb(0x3A, 0x2A, 0x0E),
+    bad: Color32::from_rgb(0xFF, 0x45, 0x3A),
+    bad_soft: Color32::from_rgb(0x3D, 0x1A, 0x18),
+    row_a: Color32::from_rgb(0x1C, 0x1C, 0x1E),
+    row_b: Color32::from_rgb(0x23, 0x23, 0x25),
+    text_weak: Color32::from_rgb(0x8E, 0x8E, 0x93),
+    text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    chip_bg: Color32::from_rgb(0x2C, 0x2C, 0x2E),
+    panel_bg: Color32::from_rgb(0x00, 0x00, 0x00),
+    sidebar_bg: Color32::from_rgb(0x11, 0x11, 0x13),
+    widget_bg: Color32::from_rgb(0x2C, 0x2C, 0x2E),
+    widget_hover: Color32::from_rgb(0x3A, 0x3A, 0x3C),
+    input_bg: Color32::from_rgb(0x2C, 0x2C, 0x2E),
+    card_bg: Color32::from_rgb(0x1C, 0x1C, 0x1E),
+    border: Color32::from_rgb(0x38, 0x38, 0x3A),
 };
 
-/// 浅色调色板。
+/// 浅色调色板（Apple 浅色系统色：F2F2F7 分组底 / 白色卡片 / 007AFF 强调）。
 pub const LIGHT: Palette = Palette {
-    accent: Color32::from_rgb(0x02, 0x77, 0xC2),
-    accent_soft: Color32::from_rgb(0xDD, 0xEE, 0xFA),
-    ok: Color32::from_rgb(0x2E, 0x7D, 0x32),
-    ok_soft: Color32::from_rgb(0xDD, 0xF2, 0xDD),
-    warn: Color32::from_rgb(0xE6, 0x5C, 0x00),
-    warn_soft: Color32::from_rgb(0xFF, 0xF0, 0xDC),
-    bad: Color32::from_rgb(0xC6, 0x28, 0x28),
-    bad_soft: Color32::from_rgb(0xFD, 0xDE, 0xDC),
-    row_a: Color32::from_rgb(0xF4, 0xF6, 0xF8),
-    row_b: Color32::from_rgb(0xEC, 0xEF, 0xF2),
-    text_weak: Color32::from_rgb(0x64, 0x6E, 0x7A),
-    text: Color32::from_rgb(0x1C, 0x22, 0x2A),
-    chip_bg: Color32::from_rgb(0xE3, 0xE8, 0xED),
-    panel_bg: Color32::from_rgb(0xFA, 0xFB, 0xFC),
-    sidebar_bg: Color32::from_rgb(0xF0, 0xF3, 0xF6),
+    accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
+    accent_soft: Color32::from_rgb(0xDC, 0xEB, 0xFF),
+    ok: Color32::from_rgb(0x34, 0xC7, 0x59),
+    ok_soft: Color32::from_rgb(0xDD, 0xF5, 0xE3),
+    warn: Color32::from_rgb(0xFF, 0x95, 0x00),
+    warn_soft: Color32::from_rgb(0xFF, 0xEE, 0xDD),
+    bad: Color32::from_rgb(0xFF, 0x3B, 0x30),
+    bad_soft: Color32::from_rgb(0xFF, 0xE1, 0xDF),
+    row_a: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    row_b: Color32::from_rgb(0xF7, 0xF7, 0xFA),
+    text_weak: Color32::from_rgb(0x6E, 0x6E, 0x73),
+    text: Color32::from_rgb(0x00, 0x00, 0x00),
+    chip_bg: Color32::from_rgb(0xE5, 0xE5, 0xEA),
+    panel_bg: Color32::from_rgb(0xF2, 0xF2, 0xF7),
+    sidebar_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     widget_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    widget_hover: Color32::from_rgb(0xE9, 0xEE, 0xF3),
+    widget_hover: Color32::from_rgb(0xE5, 0xE5, 0xEA),
     input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     card_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    border: Color32::from_rgb(0xDF, 0xE5, 0xEC),
+    border: Color32::from_rgb(0xD1, 0xD1, 0xD6),
 };
 
 /// 把全局样式注入 egui：按主题模式设置视觉基调、圆角控件、统一间距与选中色。
@@ -192,7 +192,7 @@ pub fn apply(ctx: &Context, mode: ThemeMode) {
     style.visuals.selection.stroke = egui::Stroke::new(1.0f32, palette.accent);
     style.visuals.widgets.noninteractive.bg_fill = palette.panel_bg;
     style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0f32, palette.text);
-    style.visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
+    style.visuals.widgets.noninteractive.rounding = Rounding::same(10.0);
     style.visuals.widgets.inactive.weak_bg_fill = palette.widget_bg;
     style.visuals.widgets.inactive.bg_fill = palette.widget_bg;
     style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0f32, palette.text_weak);
@@ -207,7 +207,7 @@ pub fn apply(ctx: &Context, mode: ThemeMode) {
         &mut style.visuals.widgets.hovered,
         &mut style.visuals.widgets.active,
     ] {
-        widget.rounding = Rounding::same(6.0);
+        widget.rounding = Rounding::same(10.0);
     }
     style.spacing.item_spacing = egui::vec2(8.0f32, 6.0f32);
     style.spacing.button_padding = egui::vec2(12.0f32, 6.0f32);
@@ -250,8 +250,8 @@ pub fn card(ui: &mut Ui, palette: &Palette, add_contents: impl FnOnce(&mut Ui)) 
     Frame::none()
         .fill(palette.card_bg)
         .stroke(egui::Stroke::new(1.0_f32, palette.border))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::same(12.0))
+        .rounding(Rounding::same(16.0))
+        .inner_margin(Margin::same(14.0))
         .show(ui, add_contents);
 }
 
@@ -259,7 +259,7 @@ pub fn card(ui: &mut Ui, palette: &Palette, add_contents: impl FnOnce(&mut Ui)) 
 pub fn chip(ui: &mut Ui, _p: &Palette, text: &str, fg: Color32, bg: Color32) -> egui::Response {
     Frame::none()
         .fill(bg)
-        .rounding(Rounding::same(9.0))
+        .rounding(Rounding::same(14.0))
         .inner_margin(Margin::symmetric(8.0f32, 3.0f32))
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(fg));
@@ -276,7 +276,7 @@ pub fn status_pill(ui: &mut Ui, p: &Palette, ok: bool, text: &str) {
     };
     Frame::none()
         .fill(bg)
-        .rounding(Rounding::same(10.0))
+        .rounding(Rounding::same(14.0))
         .inner_margin(Margin::symmetric(9.0f32, 3.0f32))
         .show(ui, |ui| {
             ui.horizontal(|ui| {

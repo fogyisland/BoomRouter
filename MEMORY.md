@@ -143,8 +143,36 @@
   覆盖后直接双击新桌面端即可（旧的 API 端口 49090 / 代理端口 10808 保持不变）。
 - `vendor\wintun.dll` 缺失是已知**非阻塞**警告（打包时提示，需从 wintun.net 手动下载）。
 - 构建：`.\scripts\build.ps1`（处理非 ASCII 工具链路径，自动建 junction `.toolchain` / `.cargo-home`）。
+- **rustup 默认 toolchain 必须是 `stable-x86_64-pc-windows-gnu`**（2026-12-31 踩坑）：Android 三个 target
+  只装在 gnu toolchain 上；若被切到 msvc，`build-android.ps1` 会报缺少 `aarch64-linux-android`。
+  修复：`rustup default stable-x86_64-pc-windows-gnu`。
 
 ## 最近完成的轮次
+
+### 2026-12-31 · 全端 Apple 风格注入轮（手机端 App 质感增强）
+
+- **设计语言**：Apple 深色系统色（纯黑 `#000` 底、`#1C1C1E` 分组卡片、`#2C2C2E` 控件、
+  `#0A84FF` 系统蓝、`#30D158/#FF9F0A/#FF453A` 语义色），大标题、16~18px 圆角、发丝分隔线、
+  磨砂材质、分段控件、按压缩放 / 水波纹 / 触感反馈。
+- **Android 手机端（原生 View）**：`UiKit.kt` 重写为 Apple 设计系统（色板、RippleDrawable、
+  按压缩放、触感、卡片 16dp 圆角 + elevation、分段控件 `UiKit.Segmented`、填充式输入框）；
+  `PhoneUi.kt` 顶栏大标题 + 扩展进状态栏、连接卡片强化、底栏改为矢量图标（`res/drawable/ic_tab_*.xml`）
+  + 磨砂底 + 安全区、页面切换淡入上移、模式/策略/DNS 全部改用分段控件；`MainActivity.kt`
+  手机端系统栏 inset 交由 PhoneUi 处理（edge-to-edge 透明系统栏，面板底色改纯黑）。
+- **Web 控制台** `console/public/index.html`：`:root` 改 Apple 色板 + 末尾追加 Apple 覆盖层
+  （毛玻璃导航/通知/Toast、大标题 Hero、分段式 tabs、系统蓝按钮、安全区、移动端收拢），
+  通知铃铛 emoji 换 SVG，拓扑图配色同步。
+- **内嵌面板** `crates/br-daemon/src/ui.css`：深浅双主题变量改 Apple 色、磨砂侧栏/顶栏/手机底部标签栏、
+  分段控件 `.seg`、表格/日志/卡片圆角与阴影；随 Rust 内嵌重新编译。
+- **WPF 桌面壳** `Theme/Styles.xaml` + `MainWindow.xaml`：Apple 深色调色板、卡片圆角 16、
+  按钮圆角 12、列表选中态 Apple 蓝 tinted。
+- **egui 桌面端** `crates/br-desktop/src/theme.rs`：DARK/LIGHT 调色板改 Apple 系统色、圆角 10/14/16。
+- **产物**：`build-router.sh`（三架构）、`build-android.ps1`（三 ABI so）、APK（`dist/android/BOOMRouter.apk`，
+  11:09:35，31,493,443 字节）、`package.ps1 -Direct` 全门禁通过 + WPF 重建，`Up/` 52 文件 / 168.4 MB 同步完成
+  （`verify-up-sync.js` / `verify-up-router-android.js` / `verify-wpf-zip.js` 全部 OK）。
+- **环境坑**：本轮发现 rustup 默认 toolchain 被切到 `stable-x86_64-pc-windows-msvc`，导致
+  `build-android.ps1` 报缺少 `aarch64-linux-android` target；需 `rustup default stable-x86_64-pc-windows-gnu`
+  （Android targets 只装在 gnu toolchain 上）。
 
 ### 2026-12-30 · v1.1.0 发布轮（版本统一 + 全平台产物 + GitHub Release）
 

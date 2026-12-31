@@ -48,8 +48,8 @@ class MainActivity : Activity() {
         private const val REQUEST_VPN = 1001
         private const val REQUEST_NOTIFICATIONS = 1002
         private const val BRIDGE_NAME = "BoomingAndroid"
-        /** 面板底色，与面板 CSS 的 `--bg` 保持一致（避免启动瞬间闪白）。 */
-        private const val PANEL_BG = 0xFF0A0E13.toInt()
+        /** 面板底色（纯黑，与 Apple 深色系统 / 面板 CSS 的 `--bg` 保持一致，避免启动瞬间闪白）。 */
+        private const val PANEL_BG = 0xFF000000.toInt()
         /** 等待内核就绪的最大重试次数（约 15 秒）。 */
         private const val MAX_WAIT_ATTEMPTS = 25
     }
@@ -71,9 +71,9 @@ class MainActivity : Activity() {
         requestNotificationPermissionIfNeeded()
         if (isPhoneLayout()) {
             phoneUi = PhoneUi(this) { requestVpnStart() }
-            val phoneView = phoneUi.view()
-            applySystemBarInsets(phoneView)
-            setContentView(phoneView)
+            // 原生界面的状态栏 / 手势条内边距由 PhoneUi 自己处理（标题区与底栏延伸进系统栏），
+            // 这里不再给整屏加 padding，否则底部标签栏会在系统栏上方露出一条黑边。
+            setContentView(phoneUi.view())
             // 支持用 intent extra 直接打开某个页面（桌面快捷方式 / 调试）。
             intent?.getStringExtra("page")?.let { phoneUi.openPage(it) }
         } else {
@@ -462,12 +462,19 @@ class MainActivity : Activity() {
 
     // ---------- 系统栏与杂项 ----------
 
+    @Suppress("DEPRECATION")
     private fun applyEdgeToEdge() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        // 系统栏全透明：页面底色（纯黑）一路延伸到屏幕边缘，内容由界面自己避让。
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            @Suppress("DEPRECATION")
             window.setDecorFitsSystemWindows(false)
         } else {
-            @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility =
                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
                     View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or

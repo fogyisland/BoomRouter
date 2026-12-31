@@ -1,39 +1,41 @@
 /* BOOMRouter 控制台样式：无外部依赖，深浅主题共用一套变量。 */
 :root {
-  --bg: #0a0e13;
-  --bg-soft: #0f141b;
-  --panel: #121821;
-  --panel-2: #161d28;
-  --border: #1f2937;
-  --border-strong: #2c3a4d;
-  --text: #e6edf3;
-  --muted: #8b98a9;
-  --accent: #4c8dff;
-  --accent-soft: rgba(76, 141, 255, .16);
-  --ok: #3fb950;
-  --warn: #d29922;
-  --bad: #f85149;
-  --up: #4c8dff;
-  --down: #3fb950;
-  --radius: 10px;
+  /* Apple 深色系统色：纯黑页面底、1C1C1E 卡片、2C2C2E 控件、0A84FF 强调 */
+  --bg: #000000;
+  --bg-soft: #1c1c1e;
+  --panel: #1c1c1e;
+  --panel-2: #2c2c2e;
+  --border: rgba(255, 255, 255, .10);
+  --border-strong: rgba(255, 255, 255, .18);
+  --text: #ffffff;
+  --muted: #8e8e93;
+  --accent: #0a84ff;
+  --accent-soft: rgba(10, 132, 255, .18);
+  --ok: #30d158;
+  --warn: #ff9f0a;
+  --bad: #ff453a;
+  --up: #0a84ff;
+  --down: #30d158;
+  --radius: 18px;
   --mono: ui-monospace, SFMono-Regular, Consolas, "Cascadia Mono", monospace;
 }
 [data-theme="light"] {
-  --bg: #f2f5f9;
-  --bg-soft: #e9eef5;
+  /* Apple 浅色系统色：F2F2F7 分组底、白色卡片、007AFF 强调 */
+  --bg: #f2f2f7;
+  --bg-soft: #ffffff;
   --panel: #ffffff;
-  --panel-2: #f7f9fc;
-  --border: #dbe2ec;
-  --border-strong: #c3cedd;
-  --text: #17212e;
-  --muted: #5d6b7e;
-  --accent: #2563eb;
-  --accent-soft: rgba(37, 99, 235, .12);
-  --ok: #1a7f37;
-  --warn: #9a6700;
-  --bad: #cf222e;
-  --up: #2563eb;
-  --down: #1a7f37;
+  --panel-2: #f2f2f7;
+  --border: rgba(60, 60, 67, .14);
+  --border-strong: rgba(60, 60, 67, .26);
+  --text: #000000;
+  --muted: #6e6e73;
+  --accent: #007aff;
+  --accent-soft: rgba(0, 122, 255, .14);
+  --ok: #34c759;
+  --warn: #ff9500;
+  --bad: #ff3b30;
+  --up: #007aff;
+  --down: #34c759;
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
@@ -42,7 +44,9 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font: 15px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue",
+    "PingFang SC", "Segoe UI Variable", "Microsoft YaHei", sans-serif;
+  letter-spacing: -0.01em;
   -webkit-font-smoothing: antialiased;
   -webkit-text-size-adjust: 100%;
   overflow-x: hidden;
@@ -500,4 +504,225 @@ tr.current td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
   padding: 10px 2px;
   color: var(--muted);
   font-size: 13px;
+}
+
+/* ==========================================================================
+   Apple（iOS / macOS）设计语言覆盖层
+   分组卡片 + 分段控件 + 磨砂导航 + 发丝分隔线 + 按压反馈
+   ========================================================================== */
+:root {
+  --seg-active: #636366;
+  --seg-active-text: #ffffff;
+  --glass: rgba(28, 28, 30, .78);
+  --glass-light: rgba(255, 255, 255, .78);
+  --shadow-card: 0 1px 0 rgba(255, 255, 255, .04) inset, 0 10px 28px rgba(0, 0, 0, .42);
+  --shadow-float: 0 22px 56px rgba(0, 0, 0, .55);
+  --ring: 0 0 0 3.5px rgba(10, 132, 255, .28);
+}
+[data-theme="light"] {
+  --seg-active: #ffffff;
+  --seg-active-text: #000000;
+  --glass: rgba(242, 242, 247, .80);
+  --glass-light: rgba(255, 255, 255, .80);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, .05), 0 8px 22px rgba(0, 0, 0, .06);
+  --shadow-float: 0 18px 44px rgba(0, 0, 0, .16);
+  --ring: 0 0 0 3.5px rgba(0, 122, 255, .24);
+}
+
+/* 控件：圆角填充 + 按压缩放 */
+button {
+  border-radius: 12px;
+  padding: 7px 14px;
+  font-weight: 500;
+  transition: border-color .18s ease, background .18s ease, color .18s ease, transform .12s ease, filter .18s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+button:hover { border-color: var(--border-strong); filter: brightness(1.06); }
+button:active { transform: scale(.97); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, .18) inset, 0 6px 16px rgba(10, 132, 255, .26); }
+button.primary:hover { filter: brightness(1.08); }
+button.active { background: var(--accent-soft); border-color: rgba(10, 132, 255, .5); color: var(--accent); font-weight: 600; }
+button.danger { background: rgba(255, 69, 58, .14); border-color: rgba(255, 69, 58, .45); color: var(--bad); }
+button.link { box-shadow: none; filter: none; }
+.vpn-btn { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
+  box-shadow: 0 6px 16px rgba(10, 132, 255, .26); }
+.vpn-btn.on { background: rgba(48, 209, 88, .16); border-color: var(--ok); color: var(--ok); box-shadow: none; }
+input, select, textarea {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 9px 12px;
+  transition: border-color .18s ease, box-shadow .18s ease;
+}
+input:focus, select:focus, textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+button:focus-visible, input:focus-visible, select:focus-visible { outline: none; box-shadow: var(--ring); }
+
+/* 桌面侧栏：磨砂材质 + 圆角条目 */
+.sidebar {
+  background: var(--glass);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  border-right: 1px solid var(--border);
+}
+.brand { border-bottom-color: var(--border); }
+.brand strong { font-weight: 700; letter-spacing: -0.01em; }
+.nav-label { letter-spacing: .1em; }
+nav button { border-radius: 12px; padding: 10px 12px 10px 16px; }
+nav button:hover { background: var(--panel-2); }
+nav button.active { background: var(--accent-soft); color: var(--accent); }
+nav button.active::before { border-radius: 2px; }
+.side-foot { border-top-color: var(--border); }
+
+/* 顶栏：磨砂吸顶 + 大标题 */
+.topbar {
+  background: var(--glass);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  border-bottom: 1px solid var(--border);
+  padding: 14px 26px;
+}
+.crumbs h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.025em; }
+.crumbs span { color: var(--muted); }
+
+/* 分组卡片 */
+.card, .panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+}
+.card { padding: 14px 16px; }
+.card .label { font-weight: 500; }
+.card strong { font-size: 22px; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.panel { padding: 16px 18px; }
+.panel-head h2 { font-size: 16px; letter-spacing: -0.015em; }
+.help-card, .help-example, .diagram-box, .logs, .bypass-list li {
+  border-radius: 14px;
+  border-color: var(--border);
+}
+
+/* 分段控件（.seg）：轨道 panel-2 + 选中块滑动感 */
+.seg {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 2px;
+  background: var(--panel-2);
+  overflow: visible;
+  gap: 2px;
+}
+.seg button {
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  padding: 5px 12px;
+  font-weight: 600;
+  font-size: 13px;
+  transition: background .18s ease, color .18s ease, box-shadow .18s ease;
+}
+.seg button + button { border-left: none; }
+.seg button.active {
+  background: var(--seg-active);
+  color: var(--seg-active-text);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .28), 0 0 0 0.5px rgba(255, 255, 255, .08);
+  font-weight: 600;
+}
+
+/* 标签 / 表格 */
+.pill {
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+}
+.pill.accent { background: var(--accent-soft); border-color: rgba(10, 132, 255, .45); }
+.pill.ok { background: rgba(48, 209, 88, .14); border-color: rgba(48, 209, 88, .45); }
+.pill.bad { background: rgba(255, 69, 58, .14); border-color: rgba(255, 69, 58, .45); }
+th { background: transparent; font-weight: 600; letter-spacing: .04em; font-size: 11.5px; }
+th, td { border-bottom: 1px solid var(--border); padding: 10px 12px; }
+tbody tr:hover td { background: var(--panel-2); }
+.bypass-list li { background: var(--panel-2); }
+
+/* 日志与提示 */
+.logs { background: var(--bg-soft); border-color: var(--border); }
+.notice { border-radius: 12px; }
+.notice.warn { background: rgba(255, 159, 10, .12); border-color: rgba(255, 159, 10, .42); }
+#toast {
+  border-radius: 14px;
+  padding: 11px 16px;
+  font-weight: 600;
+  background: rgba(44, 44, 46, .94);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, .10);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  box-shadow: var(--shadow-float);
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+}
+#toast.error { background: rgba(255, 69, 58, .94); border-color: rgba(255, 69, 58, .6); }
+[data-theme="light"] #toast { background: rgba(28, 28, 30, .92); }
+
+.view.active { animation: view-in .26s cubic-bezier(.2, .8, .2, 1); }
+@keyframes view-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+/* 平板与窄屏：顶部导航条磨砂、圆角标签 */
+@media (max-width: 900px) {
+  .sidebar {
+    background: var(--glass);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 1px solid var(--border);
+    padding-top: calc(8px + env(safe-area-inset-top, 0px));
+  }
+  nav button { border-radius: 10px; padding: 8px 12px; }
+  .topbar { padding: 12px 14px; }
+  main { padding: 16px 14px calc(44px + env(safe-area-inset-bottom, 0px)); }
+  .table-wrap tbody tr { border-bottom: 1px solid var(--border); }
+}
+
+/* 手机：底部磨砂标签栏 + 安全区 + 发丝顶线 */
+@media (max-width: 640px) {
+  .sidebar {
+    background: var(--glass);
+    -webkit-backdrop-filter: saturate(180%) blur(22px);
+    backdrop-filter: saturate(180%) blur(22px);
+    border-top: 1px solid var(--border);
+    box-shadow: 0 -6px 24px rgba(0, 0, 0, .35);
+    padding: 4px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+  }
+  nav button {
+    border-radius: 12px;
+    padding: 6px 4px;
+    font-weight: 500;
+  }
+  nav button.active { background: var(--accent-soft); }
+  .topbar {
+    padding: 10px 14px;
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
+  }
+  .crumbs h1 { font-size: 19px; letter-spacing: -0.02em; }
+  main { padding: 14px 12px calc(96px + env(safe-area-inset-bottom, 0px)); }
+  .panel { padding: 14px; border-radius: 18px; }
+  .card { border-radius: 16px; }
+  .cards { gap: 10px; }
+  button { min-height: 44px; }
+  button.sm, .pill { min-height: 0; }
+}
+
+/* 触摸设备：Apple 风格蓝色触感高亮 */
+@media (pointer: coarse) {
+  a, button, input, select, textarea, nav button { -webkit-tap-highlight-color: rgba(10, 132, 255, .18); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: .001ms !important;
+    animation-duration: .001ms !important;
+  }
 }
