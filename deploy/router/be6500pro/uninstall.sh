@@ -27,8 +27,13 @@ for dir in /proc/[0-9]*; do
   fi
 done
 
-# 3) 清理防火墙放行规则
+# 3) 清理防火墙放行规则与 LAN DNS 接管规则
 if command -v iptables >/dev/null 2>&1; then
+  for lan in br-lan br0; do
+    while iptables -t nat -C PREROUTING -i "$lan" -p udp --dport 53 -j DNAT --to-destination 198.18.255.53:53 2>/dev/null; do
+      iptables -t nat -D PREROUTING -i "$lan" -p udp --dport 53 -j DNAT --to-destination 198.18.255.53:53 2>/dev/null || break
+    done
+  done
   while iptables -C FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null; do
     iptables -D FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null || break
   done

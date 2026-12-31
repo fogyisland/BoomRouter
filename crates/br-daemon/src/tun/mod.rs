@@ -656,10 +656,8 @@ async fn build_udp_upstream(
 ) -> Result<UdpUpstream> {
     let target = key.destination;
     if target.port() == br_core::dns::DNS_PORT {
-        let fallback = bind_udp_any(target).await?;
         return Ok(UdpUpstream::Dns {
             state: state.clone(),
-            fallback,
             pending: None,
             fakeip: fakeip.clone(),
             domains: Some(dns_domains.clone()),
@@ -803,12 +801,11 @@ fn build_udp_reply(key: &UdpKey, reply: &[u8]) -> Vec<u8> {
 enum UdpUpstream {
     Proxy(outbound::UdpStream),
     Direct(tokio::net::UdpSocket),
-    /// DNS 劫持：可识别的 A / AAAA 查询由内核解析应答；其余报文或解析
-    /// 失败时经 `fallback` 直连转发到客户端原本查询的服务器。
+    /// DNS 劫持：A / AAAA 查询由内置解析器按域名应答；其它类型查询原样转发到
+    /// 国内直连上游；解析失败回 SERVFAIL。
     Dns {
         /// 守护进程状态：按查询域名挑选解析器（respect-rules）。
         state: Arc<AppState>,
-        fallback: tokio::net::UdpSocket,
         /// 已构造待取走的应答报文。
         pending: Option<Vec<u8>>,
         /// Fake-IP 池（启用时存在）：A 查询直接答假 IP。
@@ -829,82 +826,103 @@ impl UdpUpstream {
                 .map_err(|error| Error::Io(error).context("tun udp direct send")),
             UdpUpstream::Dns {
                 state,
-                fallback,
                 pending,
                 fakeip,
                 domains,
             } => {
-                match br_core::dns::parse_query(payload) {
-                    Some(query) => {
-                        // fake-ip：A 查询直接答假 IP，**不做真实解析**
-                        // （省一次上游查询，也不受本地 DNS 污染影响）。
-                        if query.qtype == br_core::dns::QTYPE_A {
-                            if let Some(pool) = fakeip {
-                                let address = {
-                                    let mut guard = match pool.lock() {
-                                        Ok(guard) => guard,
-                                        Err(poisoned) => poisoned.into_inner(),
-                                    };
-                                    guard.allocate(&query.domain)
-                                };
-                                if !address.is_unspecified() {
-                                    *pending = Some(br_core::dns::build_response(
-                                        &query,
-                                        &[std::net::IpAddr::V4(address)],
-                                    ));
-                                    return Ok(());
-                                }
-                            }
+                let Some(query) = br_core::dns::parse_query(payload) else {
+                    // 非 A/AAAA 查询（HTTPS/SVCB、MX、TXT 等）：`parse_query` 不接受，
+                    // 原样转发到国内直连上游并回传原始应答。路由器部署把 LAN 的
+                    // UDP/53 全部 DNAT 进 TUN，这里必须给出应答，否则这类查询会静默超时。
+                    match relay_dns_direct(state, payload).await {
+                        Some(response) => {
+                            *pending = Some(response);
+                            return Ok(());
                         }
-                        let want_ipv6 = query.qtype == br_core::dns::QTYPE_AAAA;
-                        // 按域名选解析器：直连域名直连解析，代理域名走代理解析。
-                        let resolver = state.dns_resolver_for(&query.domain);
-                        let via = if resolver.is_direct_transport() { "direct" } else { "proxy" };
-                        match resolver.resolve(&query.domain).await {
-                            Ok(records) => {
-                                let matched: Vec<std::net::IpAddr> = records
-                                    .into_iter()
-                                    .filter(|record| record.is_ipv6() == want_ipv6)
-                                    .collect();
-                                if matched.is_empty() {
-                                    // 记录类型不匹配（如只有 AAAA 却问 A）：回退直连。
-                                    fallback_send(fallback, payload).await
-                                } else {
-                                    // 国内域名解析出来的 IP 记成「国内 IP」——
-                                    // 内置表覆盖不到的段（腾讯云海外段等）也能直连。
-                                    if br_core::geoip::is_china_domain(&query.domain) {
-                                        for address in &matched {
-                                            br_core::geoip::learn_china_ip(*address);
-                                        }
-                                    }
-                                    // 记下「IP → 域名」，建连时好还原域名（域名规则在 TUN 下生效）。
-                                    if let Some(domains) = domains {
-                                        let now = std::time::Instant::now();
-                                        let mut guard = match domains.lock() {
-                                            Ok(guard) => guard,
-                                            Err(poisoned) => poisoned.into_inner(),
-                                        };
-                                        for address in &matched {
-                                            guard.insert(*address, (query.domain.clone(), now));
-                                        }
-                                    }
-                                    br_core::info!(
-                                        "dns {} via {} -> {:?}",
-                                        query.domain,
-                                        via,
-                                        matched
-                                    );
-                                    *pending = Some(br_core::dns::build_response(&query, &matched));
-                                    Ok(())
-                                }
-                            }
-                            Err(_) => {
-                                // 解析失败：回退直连转发，保持旧版行为。
-                                fallback_send(fallback, payload).await
-                            }
+                        None => {
+                            br_core::debug!(
+                                "tun udp dns: relay failed for non-address query ({} bytes)",
+                                payload.len()
+                            );
+                            return Ok(());
                         }
                     }
-                    None => fallback_send(fallback, payload).await,
+                };
+                // fake-ip：A 查询直接答假 IP，**不做真实解析**
+                // （省一次上游查询，也不受本地 DNS 污染影响）。
+                if query.qtype == br_core::dns::QTYPE_A {
+                    if let Some(pool) = fakeip {
+                        let address = {
+                            let mut guard = match pool.lock() {
+                                Ok(guard) => guard,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            guard.allocate(&query.domain)
+                        };
+                        if !address.is_unspecified() {
+                            *pending = Some(br_core::dns::build_response(
+                                &query,
+                                &[std::net::IpAddr::V4(address)],
+                            ));
+                            return Ok(());
+                        }
+                    }
+                }
+                let want_ipv6 = query.qtype == br_core::dns::QTYPE_AAAA;
+                // 按域名选解析器：直连域名直连解析，代理域名走代理解析。
+                let resolver = state.dns_resolver_for(&query.domain);
+                let via = if resolver.is_direct_transport() { "direct" } else { "proxy" };
+                match resolver.resolve(&query.domain).await {
+                    Ok(records) => {
+                        let matched: Vec<std::net::IpAddr> = records
+                            .into_iter()
+                            .filter(|record| record.is_ipv6() == want_ipv6)
+                            .collect();
+                        if matched.is_empty() {
+                            // 该域名没有对应地址族的记录（例如只有 A 没有 AAAA）：
+                            // 回 NODATA，客户端立即知道无记录，不必再等兜底超时。
+                            br_core::debug!(
+                                "dns {} via {} has no {} record",
+                                query.domain,
+                                via,
+                                if want_ipv6 { "AAAA" } else { "A" }
+                            );
+                            *pending = Some(br_core::dns::build_response(&query, &[]));
+                            return Ok(());
+                        }
+                        // 国内域名解析出来的 IP 记成「国内 IP」——
+                        // 内置表覆盖不到的段（腾讯云海外段等）也能直连。
+                        if br_core::geoip::is_china_domain(&query.domain) {
+                            for address in &matched {
+                                br_core::geoip::learn_china_ip(*address);
+                            }
+                        }
+                        // 记下「IP → 域名」，建连时好还原域名（域名规则在 TUN 下生效）。
+                        if let Some(domains) = domains {
+                            let now = std::time::Instant::now();
+                            let mut guard = match domains.lock() {
+                                Ok(guard) => guard,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            for address in &matched {
+                                guard.insert(*address, (query.domain.clone(), now));
+                            }
+                        }
+                        br_core::info!(
+                            "dns {} via {} -> {:?}",
+                            query.domain,
+                            via,
+                            matched
+                        );
+                        *pending = Some(br_core::dns::build_response(&query, &matched));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        // 解析失败：回 SERVFAIL，让客户端立即重试其它解析路径。
+                        br_core::debug!("dns {} via {} failed: {error}", query.domain, via);
+                        *pending = Some(br_core::dns::build_error_response(&query, 2));
+                        Ok(())
+                    }
                 }
             }
         }
@@ -922,33 +940,67 @@ impl UdpUpstream {
                 buffer.truncate(read);
                 Ok(Some(buffer))
             }
-            UdpUpstream::Dns {
-                fallback,
-                pending,
-                ..
-            } => {
+            UdpUpstream::Dns { pending, .. } => {
                 if let Some(reply) = pending.take() {
                     return Ok(Some(reply));
                 }
-                let mut buffer = vec![0u8; 65_536];
-                let read = fallback
-                    .recv(&mut buffer)
-                    .await
-                    .map_err(|error| Error::Io(error).context("tun udp dns fallback recv"))?;
-                buffer.truncate(read);
-                Ok(Some(buffer))
+                // 没有待取应答（查询被静默丢弃或转发失败）：挂起即可，
+                // 由流空闲超时回收；不主动制造回包。
+                std::future::pending::<()>().await;
+                Ok(None)
             }
         }
     }
 }
 
-/// DNS 劫持的直连回退：把原始查询转发到目标服务器。
-async fn fallback_send(fallback: &tokio::net::UdpSocket, payload: &[u8]) -> Result<()> {
-    fallback
-        .send(payload)
-        .await
-        .map(|_| ())
-        .map_err(|error| Error::Io(error).context("tun udp dns fallback send"))
+/// 把非 A/AAAA 类型的 DNS 查询原样转发到国内直连上游，返回原始应答。
+///
+/// 每个上游用独立 UDP 套接字发出，最多等待 3 秒；全部失败返回 `None`。
+async fn relay_dns_direct(state: &Arc<AppState>, payload: &[u8]) -> Option<Vec<u8>> {
+    let expected_id = payload.get(..2)?;
+    for server in state.domestic_dns_upstreams() {
+        let address: IpAddr = match server.parse() {
+            Ok(address) => address,
+            Err(error) => {
+                br_core::debug!("dns relay skips invalid upstream {server}: {error}");
+                continue;
+            }
+        };
+        let target = SocketAddr::new(address, br_core::dns::DNS_PORT);
+        let bind = if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let socket = match tokio::net::UdpSocket::bind(bind).await {
+            Ok(socket) => socket,
+            Err(error) => {
+                br_core::debug!("dns relay bind {bind} failed: {error}");
+                continue;
+            }
+        };
+        if let Err(error) = socket.connect(target).await {
+            br_core::debug!("dns relay connect {target} failed: {error}");
+            continue;
+        }
+        if let Err(error) = socket.send(payload).await {
+            br_core::debug!("dns relay send to {target} failed: {error}");
+            continue;
+        }
+        let mut buffer = vec![0u8; 4096];
+        match tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut buffer)).await {
+            Ok(Ok(read)) if buffer.get(..2) == Some(expected_id) => {
+                buffer.truncate(read);
+                return Some(buffer);
+            }
+            Ok(Ok(_)) => {
+                br_core::debug!("dns relay reply id mismatch from {target}");
+            }
+            Ok(Err(error)) => {
+                br_core::debug!("dns relay recv from {target} failed: {error}");
+            }
+            Err(_) => {
+                br_core::debug!("dns relay timeout for {target}");
+            }
+        }
+    }
+    None
 }
 
 #[cfg(windows)]

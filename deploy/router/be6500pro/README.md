@@ -75,6 +75,38 @@ sh /data/other/boomingrouter/br
 Web 面板「设置 → 配置与维护 → **重启核心**」会调用 `start.sh restart`（接口 `POST /restart`），
 修改 `tun` / `ipv6` 等需要重启才能生效的字段后可直接点它，重启完成后页面自动重连。
 
+## DNS 接管（避免 LAN 设备 DNS 污染）
+
+路由器部署下，局域网设备的 DNS 默认由系统 `dnsmasq` 转发到运营商 DNS（53 端口），
+这条路径**不经过 TUN**。因此即使代理节点正常（`curl -x http://192.168.31.1:10808 -I https://www.google.com`
+返回 200），设备仍可能拿到被污染的结果（例如 `www.google.com` 解析到 `2001::1` / `174.132.167.252`），
+表现为打不开谷歌、YouTube。
+
+`start.sh` 在 TUN 策略路由生效后自动接管：
+
+- 仅在配置为 `tun on` 且 `ip rule show` 已出现表 2022 规则时写入（否则跳过，避免 LAN 查询丢包）；
+- 在 `nat PREROUTING` 插入 `-i br-lan -p udp --dport 53 -j DNAT --to-destination 198.18.255.53:53`，
+  汇地址位于保留段，按表 2022 默认路由进入 TUN，由内置 DNS 内核按分流规则解析
+  （国内域名用国内 DNS 直连解析，境外域名经当前节点在境外解析，解析结果同时记入 IP→域名表供建连使用）；
+- 每次 `start.sh start`（含 cron 看门狗）都会补齐，`stop` / 卸载 / 切到 `tun off` 会自动移除；
+- 非 A/AAAA 查询（HTTPS/SVCB、MX、TXT 等）转发到国内直连上游；解析失败回 SERVFAIL；
+- mDNS / SSDP 等组播发现不受影响；`dnsmasq` 里的本地主机名（`/etc/hosts`、DHCP 租约名）
+  不再被 LAN 查询使用，需要时按下面命令删除该 DNAT 规则即可。
+
+验证（在电脑上）：
+
+```powershell
+nslookup www.google.com 192.168.31.1
+```
+
+应返回真实的 Google 地址（`142.250.x.x` / `172.217.x.x` 等），而不是 `2001::1` / `174.132.167.252`。
+
+手动关闭 / 恢复：
+
+```sh
+iptables -t nat -D PREROUTING -i br-lan -p udp --dport 53 -j DNAT --to-destination 198.18.255.53:53
+```
+
 ## 4. 目录结构
 
 ```

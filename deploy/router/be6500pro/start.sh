@@ -26,6 +26,10 @@ LOG_OLD="$RUN_DIR/daemon.log.1"
 MAX_LOG_BYTES=1048576
 TUN_DEV=/dev/net/tun
 IFACE=BOOMRouter
+# DNS 接管用的「汇」（sink）地址：落在保留段 198.18.255.53，不在 fake-ip 池
+# （198.18.0.0–198.18.127.255）也不在保留网段直通表里，因此查表 2022 的默认
+# 路由进入 TUN，由守护进程内置 DNS 内核按分流规则应答（境外域名走节点解析防污染）。
+DNS_SINK=198.18.255.53
 
 say() {
   echo "[start] $1"
@@ -166,8 +170,71 @@ ensure_forward() {
   fi
 }
 
+# 探测 LAN 桥接口：MiWiFi 原厂固件固定为 br-lan，兼容 br0
+detect_lan_iface() {
+  for candidate in br-lan br0; do
+    if [ -d "/sys/class/net/$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# TUN 策略路由是否已由守护进程写入（表 2022 命中规则存在）
+tun_routing_active() {
+  ip rule show 2>/dev/null | grep -q 'lookup 2022'
+}
+
+# 移除 LAN DNS 接管规则（重复执行安全）
+cleanup_dns_takeover() {
+  command -v iptables >/dev/null 2>&1 || return 0
+  lan=$(detect_lan_iface) || return 0
+  while iptables -t nat -C PREROUTING -i "$lan" -p udp --dport 53 -j DNAT --to-destination "$DNS_SINK:53" 2>/dev/null; do
+    iptables -t nat -D PREROUTING -i "$lan" -p udp --dport 53 -j DNAT --to-destination "$DNS_SINK:53" 2>/dev/null || break
+  done
+  return 0
+}
+
+# DNS 接管：LAN 设备的 UDP/53 查询 DNAT 到汇地址，走表 2022 默认路由进入
+# TUN，由内置 DNS 内核按规则选解析器解析（境外域名经节点解析，避免被运营商
+# DNS 污染）。mDNS / SSDP 等组播发现不走单播 53，不受影响。
+# 只有 TUN 策略路由确实生效后才写入，否则查询会被主表默认路由带出 WAN 而丢包。
+setup_dns_takeover() {
+  cleanup_dns_takeover
+  [ -e "$TUN_DEV" ] || return 0
+  conf_enabled tun || return 0
+  command -v iptables >/dev/null 2>&1 || return 0
+  lan=$(detect_lan_iface) || {
+    say "未找到 LAN 桥接口（br-lan/br0），跳过 DNS 接管"
+    return 0
+  }
+  if ! tun_routing_active; then
+    say "TUN 策略路由尚未生效，暂不启用 DNS 接管（避免 LAN 查询丢包）"
+    return 0
+  fi
+  if iptables -t nat -I PREROUTING 1 -i "$lan" -p udp --dport 53 -j DNAT --to-destination "$DNS_SINK:53" 2>/dev/null; then
+    say "已接管 LAN DNS：$lan udp/53 → $DNS_SINK:53（经 TUN 内置 DNS 解析）"
+  else
+    say "警告：DNS 接管规则写入失败（iptables nat 表不可用？）"
+  fi
+  return 0
+}
+
+# 等待守护进程装好 TUN 策略路由（最多 8 秒）
+wait_tun_routing() {
+  tries=0
+  while [ "$tries" -lt 8 ]; do
+    tun_routing_active && return 0
+    sleep 1
+    tries=$((tries + 1))
+  done
+  return 1
+}
+
 # 卸载本程序写入的全部防火墙放行规则（重复执行安全，不存在规则时立刻返回）
 cleanup_firewall() {
+  cleanup_dns_takeover
   if command -v iptables >/dev/null 2>&1; then
     while iptables -C FORWARD -i "$IFACE" -j ACCEPT 2>/dev/null; do
       iptables -D FORWARD -i "$IFACE" -j ACCEPT 2>/dev/null || break
@@ -214,6 +281,7 @@ do_start() {
   if [ -n "${pid:-}" ]; then
     echo "$pid" > "$PID_FILE" 2>/dev/null || true
     setup_firewall
+    setup_dns_takeover
     say "守护进程已在运行（PID $pid）"
     return 0
   fi
@@ -248,6 +316,10 @@ do_start() {
     say "持久目录: $BASE"
     say "运行目录: $RUN_DIR"
     say "日志文件: $LOG"
+    if conf_enabled tun; then
+      wait_tun_routing || say "等待 TUN 策略路由超时，DNS 接管暂不启用（请查看 $LOG）"
+      setup_dns_takeover
+    fi
     return 0
   fi
   say "启动失败，最近日志（$LOG）："
@@ -265,6 +337,7 @@ do_stop() {
     return 0
   fi
   say "停止守护进程（PID $pid，先 SIGTERM 让 TUN 路由回滚）"
+  cleanup_dns_takeover
   kill "$pid" 2>/dev/null || true
   waited=0
   while [ "$waited" -lt 8 ] && [ -d "/proc/$pid" ]; do

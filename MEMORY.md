@@ -149,6 +149,29 @@
 
 ## 最近完成的轮次
 
+### 2026-12-31 · LAN DNS 接管（防运营商 DNS 污染）
+
+- 实机现象：`curl -x http://192.168.31.1:10808 https://www.google.com` 200、`probe` 147 节点通，
+  但电脑 `nslookup www.google.com 192.168.31.1` 返回 `2001::1` / `174.132.167.252`（典型污染）。
+  根因：LAN 设备 DNS 走路由器 dnsmasq（53）→ 运营商 DNS，不经过 TUN。
+- `deploy/router/be6500pro/start.sh`：新增 `DNS_SINK=198.18.255.53`、`detect_lan_iface`
+  （br-lan/br0）、`tun_routing_active`（`ip rule show | grep 'lookup 2022'`）、`cleanup_dns_takeover`、
+  `setup_dns_takeover`（nat PREROUTING 对 LAN udp/53 DNAT 到汇地址 → 表 2022 默认路由进 TUN，
+  仅 tun on 且表 2022 规则已存在时写入）、`wait_tun_routing`（启动后最多等 8s）。并入
+  `cleanup_firewall`，`do_start` 运行中/新启动两路都调用，`do_stop` 杀进程前先撤 DNS 规则；
+  `uninstall.sh` 同步清理该 nat 规则。
+- Rust DNS 劫持路径加固（`tun/mod.rs`、`state.rs`、`br-core/src/dns.rs`）：
+  - `parse_query` 只认 A/AAAA，其它类型（HTTPS/SVCB、MX、TXT）改为 `relay_dns_direct`
+    到 `state.domestic_dns_upstreams()` 原样转发（每个上游独立 socket，3s 超时）；
+  - A/AAAA 无匹配记录（如只有 A 没 AAAA）直接回空回答 NODATA；
+  - 解析失败回 `build_error_response(query, 2)`（SERVFAIL，新增于 br-core dns，带单测）；
+  - 移除 `fallback_send` 与 `UdpUpstream::Dns.fallback` 字段（connect 过的 UDP socket 收不到
+    其它源回包，不能再用于转发）。
+- 验证：WSL `sh -n`、`cargo check`、dns 11 passed / tun 8 passed、沙箱 `test-be6500pro.sh` 全过；
+  重建 build-router（14:08）→ build-android → APK（30.05 MB）→ `package.ps1 -Direct` 全门禁通过，
+  `Up/Linux/boomingrouter-be6500pro.tar.gz` 9,987,078 字节（14:15:41），aarch64 daemon md5
+  `c77c85aba604ac0967b93a09c386f85e`；三个 verify 脚本 OK。
+
 ### 2026-12-31 · Web 面板「重启核心」按钮（POST /restart）
 
 - `crates/br-daemon/src/api.rs`：新增 `POST /restart`（`restart_response` / `restart_script_path` /

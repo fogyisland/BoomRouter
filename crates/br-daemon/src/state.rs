@@ -344,6 +344,12 @@ impl AppState {
         }
     }
 
+    /// 直连解析用的国内上游列表（TUN 内置 DNS 转发非 A/AAAA 查询时使用）。
+    pub fn domestic_dns_upstreams(&self) -> Vec<String> {
+        let runtime = self.runtime();
+        domestic_dns_servers(&runtime.config.dns_servers, &runtime.config.dns_domestic)
+    }
+
     /// 为路由判定解析域名（按需）：优先 IPv4，失败退回任意地址族。
     ///
     /// 只用于**判定**（`ip:` / `geoip:cn` 规则匹配），

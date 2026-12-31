@@ -187,6 +187,26 @@ pub fn build_response(query: &DnsQuery, records: &[IpAddr]) -> Vec<u8> {
     out
 }
 
+/// 构造不带回答的错误应答（例如 `rcode = 2` 即 SERVFAIL），保留原问题段。
+///
+/// 用于劫持场景中解析失败时明确告诉客户端「服务器失败」，让客户端立刻重试
+/// 其它解析方式，而不是干等静默丢包超时。
+pub fn build_error_response(query: &DnsQuery, rcode: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&query.id.to_be_bytes());
+    // QR=1, RD=1, RA=1，低 4 位是 RCODE；QDCOUNT=1，AN/NS/ARCOUNT=0。
+    out.extend_from_slice(&[0x81, 0x80 | (rcode & 0x0f), 0x00, 0x01]);
+    out.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in query.domain.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&query.qtype.to_be_bytes());
+    out.extend_from_slice(&[0x00, 0x01]);
+    out
+}
+
 /// 跳过一个（可能带压缩指针的）域名，返回后续位置。
 fn skip_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
     // 限制跳转次数防御循环指针。
@@ -629,6 +649,23 @@ mod tests {
         pkt.extend_from_slice(&[93, 184, 216, 34]);
         let records = parse_response(&pkt, 0x2a, QTYPE_A).unwrap();
         assert_eq!(records, vec![IpAddr::V4("93.184.216.34".parse().unwrap())]);
+    }
+
+    #[test]
+    fn error_response_keeps_question_and_rcode() {
+        let query = DnsQuery {
+            id: 0x77,
+            domain: "www.google.com".to_string(),
+            qtype: QTYPE_A,
+        };
+        let pkt = build_error_response(&query, 2);
+        assert_eq!(pkt[3] & 0x0f, 2);
+        // QDCOUNT=1，ANCOUNT=0：保留问题段但不带回答。
+        assert_eq!(u16::from_be_bytes([pkt[4], pkt[5]]), 1);
+        assert_eq!(u16::from_be_bytes([pkt[6], pkt[7]]), 0);
+        // 错误应答不是查询，也不是可用的地址应答。
+        assert!(parse_query(&pkt).is_none());
+        assert!(parse_response(&pkt, 0x77, QTYPE_A).is_none());
     }
 
     #[test]
