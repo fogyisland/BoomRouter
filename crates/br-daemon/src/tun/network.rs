@@ -165,6 +165,32 @@ mod linux {
     const LOCAL_RULE_PREF: u32 = 2021;
     /// 转发流量进入 TUN 的规则优先级。
     const RULE_PREF: u32 = 2022;
+    /// 局域网 / 保留网段直通规则优先级（早于本机流量与 TUN 规则）。
+    ///
+    /// 必须存在：TUN 规则（pref 2022）查表 2022 时有一条默认路由指向 TUN，
+    /// 若没有更早的 `to <局域网网段> lookup main` 规则，跨 VLAN 的本地互访、
+    /// mDNS / SSDP 组播、DHCP 广播等会被吸进 TUN 并按 WAN 出口直连，导致
+    /// 全屋智能设备与本地设备“跑偏”断连。
+    const LAN_RULE_PREF: u32 = 2020;
+    /// 始终走主路由表（不进 TUN）的 IPv4 网段。
+    const LAN_V4_CIDRS: &[(Ipv4Addr, u8)] = &[
+        (Ipv4Addr::new(0, 0, 0, 0), 8),
+        (Ipv4Addr::new(10, 0, 0, 0), 8),
+        (Ipv4Addr::new(100, 64, 0, 0), 10),
+        (Ipv4Addr::new(127, 0, 0, 0), 8),
+        (Ipv4Addr::new(169, 254, 0, 0), 16),
+        (Ipv4Addr::new(172, 16, 0, 0), 12),
+        (Ipv4Addr::new(192, 168, 0, 0), 16),
+        (Ipv4Addr::new(224, 0, 0, 0), 4),
+        (Ipv4Addr::new(240, 0, 0, 0), 4),
+    ];
+    /// 始终走主路由表（不进 TUN）的 IPv6 网段。
+    const LAN_V6_CIDRS: &[(Ipv6Addr, u8)] = &[
+        (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1), 128),
+        (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+        (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+        (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+    ];
     /// 内核主路由表。
     const MAIN_TABLE: u32 = 254;
     /// 路由类型：单播。
@@ -220,6 +246,10 @@ mod linux {
         /// 已安装的绕过路由（代理服务器主机路由 + 自定义网段）。
         bypass: Vec<BypassTarget>,
         rules_installed: bool,
+        /// 是否已写入 IPv4 局域网直通规则（用于回滚）。
+        lan_rules_v4: bool,
+        /// 是否已写入 IPv6 局域网直通规则（用于回滚）。
+        lan_rules_v6: bool,
         /// IPv6 双栈配置（地址与前缀）；上游无 IPv6 时为 None。
         ipv6: Option<(Ipv6Addr, u8)>,
         ipv6_upstream_index: u32,
@@ -308,6 +338,8 @@ mod linux {
             gateway: upstream.gateway,
             bypass: Vec::new(),
             rules_installed: false,
+            lan_rules_v4: false,
+            lan_rules_v6: false,
             ipv6: None,
             ipv6_upstream_index: upstream.index,
             ipv6_gateway: upstream.v6_gateway,
@@ -354,6 +386,31 @@ mod linux {
                 .delete_rule(LOCAL_RULE_PREF, MAIN_TABLE, Some("lo"), FAMILY_V6),
             "delete stale local v6 rule",
         );
+        // 清掉上一次异常退出可能残留的局域网直通规则（不存在时忽略）
+        for (address, prefix) in LAN_V4_CIDRS {
+            best_effort(
+                guard.netlink.delete_rule_to(
+                    LAN_RULE_PREF,
+                    MAIN_TABLE,
+                    IpAddr::V4(*address),
+                    *prefix,
+                    FAMILY_V4,
+                ),
+                "delete stale lan v4 rule",
+            );
+        }
+        for (address, prefix) in LAN_V6_CIDRS {
+            best_effort(
+                guard.netlink.delete_rule_to(
+                    LAN_RULE_PREF,
+                    MAIN_TABLE,
+                    IpAddr::V6(*address),
+                    *prefix,
+                    FAMILY_V6,
+                ),
+                "delete stale lan v6 rule",
+            );
+        }
 
         // 默认路由写入独立路由表，不动 main 表
         guard.netlink.replace_route(
@@ -375,6 +432,20 @@ mod linux {
             )?;
         }
         guard.update_bypass(bypass)?;
+        // LAN / 保留网段直通：pref 2020 查 main，避免被表 2022 的 TUN 默认路由吞掉
+        guard.lan_rules_v4 = true;
+        for (address, prefix) in LAN_V4_CIDRS {
+            guard
+                .netlink
+                .add_rule_to(
+                    LAN_RULE_PREF,
+                    MAIN_TABLE,
+                    IpAddr::V4(*address),
+                    *prefix,
+                    FAMILY_V4,
+                )
+                .map_err(|error| error.context("install LAN bypass rule (ipv4)"))?;
+        }
         // 先让本机流量继续走 main 表，再让转发流量（LAN 客户端）进入 TUN
         guard
             .netlink
@@ -382,6 +453,19 @@ mod linux {
         guard.netlink.add_rule(RULE_PREF, ROUTE_TABLE, None, FAMILY_V4)?;
         guard.rules_installed = true;
         if guard.ipv6.is_some() {
+            guard.lan_rules_v6 = true;
+            for (address, prefix) in LAN_V6_CIDRS {
+                guard
+                    .netlink
+                    .add_rule_to(
+                        LAN_RULE_PREF,
+                        MAIN_TABLE,
+                        IpAddr::V6(*address),
+                        *prefix,
+                        FAMILY_V6,
+                    )
+                    .map_err(|error| error.context("install LAN bypass rule (ipv6)"))?;
+            }
             guard
                 .netlink
                 .add_rule(LOCAL_RULE_PREF, MAIN_TABLE, Some("lo"), FAMILY_V6)?;
@@ -514,6 +598,34 @@ mod linux {
                     ),
                     "delete local v6 rule",
                 );
+            }
+            if self.lan_rules_v4 {
+                for (address, prefix) in LAN_V4_CIDRS {
+                    best_effort(
+                        self.netlink.delete_rule_to(
+                            LAN_RULE_PREF,
+                            MAIN_TABLE,
+                            IpAddr::V4(*address),
+                            *prefix,
+                            FAMILY_V4,
+                        ),
+                        "delete LAN bypass rule (ipv4)",
+                    );
+                }
+            }
+            if self.lan_rules_v6 {
+                for (address, prefix) in LAN_V6_CIDRS {
+                    best_effort(
+                        self.netlink.delete_rule_to(
+                            LAN_RULE_PREF,
+                            MAIN_TABLE,
+                            IpAddr::V6(*address),
+                            *prefix,
+                            FAMILY_V6,
+                        ),
+                        "delete LAN bypass rule (ipv6)",
+                    );
+                }
             }
             best_effort(
                 self.netlink.delete_route(

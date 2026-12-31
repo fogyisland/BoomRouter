@@ -36,6 +36,7 @@ const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
 const RTA_TABLE: u16 = 15;
+const FRA_DST: u16 = 2;
 const FRA_IIFNAME: u16 = 3;
 const FRA_PRIORITY: u16 = 6;
 const FRA_TABLE: u16 = 15;
@@ -178,6 +179,26 @@ pub fn rule_body(preference: u32, table: u32, iif: Option<&str>, family: u8) -> 
         bytes.push(0);
         push_attr(&mut body, FRA_IIFNAME, &bytes);
     }
+    body
+}
+
+/// 构造按目的前缀匹配的 `fib_rule_hdr`（`ip rule to <cidr> lookup <table>`）。
+///
+/// 在 TUN 策略规则之前把发往局域网 / 保留网段的流量交还主路由表，
+/// 避免全屋智能设备、跨 VLAN 互访、mDNS / SSDP 组播被吸入 TUN。
+pub fn rule_body_to(
+    preference: u32,
+    table: u32,
+    destination: IpAddr,
+    prefix: u8,
+    family: u8,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(44);
+    body.extend_from_slice(&[family, prefix, 0, 0, 0, 0, 0, FR_ACT_TO_TBL]);
+    body.extend_from_slice(&0u32.to_ne_bytes());
+    push_attr(&mut body, FRA_PRIORITY, &preference.to_ne_bytes());
+    push_attr(&mut body, FRA_TABLE, &table.to_ne_bytes());
+    push_attr(&mut body, FRA_DST, &address_bytes(destination));
     body
 }
 

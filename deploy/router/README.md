@@ -18,8 +18,10 @@ router/
   BOOMRouter-daemon.init      OpenWrt procd 启动脚本
   BOOMRouter-daemon.service   systemd 服务单元
   BOOMRouter.conf.sample      路由器示例配置
-  be6500/             小米 BE6500（MiWiFi 原厂固件）专用脚本与说明
+  be6500/             小米 BE6500（MiWiFi 原厂固件，armv7）专用脚本与说明
   boomingrouter-be6500.tar.gz   脚本 + armv7 二进制的单文件部署包
+  be6500pro/          小米 BE6500 Pro（aarch64 + /data/other 持久层）专用脚本与说明
+  boomingrouter-be6500pro.tar.gz 脚本 + aarch64 二进制的单文件部署包
 ```
 
 ## 安装
@@ -99,6 +101,16 @@ Linux 上的地址、路由与策略规则全部通过 `NETLINK_ROUTE`（rtnetli
 详见 [`be6500/README.md`](be6500/README.md)：使用 `boomingrouter-be6500.tar.gz`
 一键安装到 `/data/boomingrouter`，靠 `/etc/crontabs/root` 每分钟调用 `ensure.sh`
 拉起并守护进程。
+
+### 小米 BE6500 Pro（aarch64 / `/data/other` 125.3MB 闪存）
+
+64 位 aarch64 + musl，借鉴 ShellCrash 的小闪存 / 重启重置架构：持久层 `/data/other/boomingrouter`
+（二进制 / 配置 / 脚本），运行层 `/tmp/boomingrouter`（PID / 日志 / 临时文件），统一
+`start.sh` 启停入口，`/data/auto_ssh/auto_ssh.sh` 延时自启 + cron 每 5 分钟看门狗（重启后由
+`start.sh` 自愈补写），日志 1MB 轮转；daemon 在 Linux 策略路由 TUN 规则之前写入局域网 / 保留网段
+`lookup main` 规则，`br` 在所有模式下发保留网段 + 本地/智能家居域名直连，保证全屋智能设备与
+本地设备不“跑偏”。
+详见 [`be6500pro/README.md`](be6500pro/README.md)，使用 `boomingrouter-be6500pro.tar.gz` 一键安装。
 
 ## 已知限制
 

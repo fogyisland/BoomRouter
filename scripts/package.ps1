@@ -272,6 +272,39 @@ if ((Test-Path $routerDist) -and (Test-Path $routerDeploy)) {
     else {
         Write-Warning '[package] armv7 binaries or be6500 scripts missing: skipped boomingrouter-be6500.tar.gz'
     }
+
+    # 小米 BE6500 Pro 单文件部署包：be6500pro 脚本 + aarch64 二进制（aarch64 + musl，/data/other 持久层）
+    $aarch64Dir = Join-Path $routerUp 'aarch64-unknown-linux-musl'
+    $be6500ProDir = Join-Path $routerUp 'be6500pro'
+    if ((Test-Path (Join-Path $aarch64Dir 'BOOMRouter-daemon')) -and (Test-Path (Join-Path $be6500ProDir 'install.sh'))) {
+        $bundleRootPro = Join-Path $root 'target\be6500pro-bundle'
+        $stagePro = Join-Path $bundleRootPro 'boomingrouter-be6500pro'
+        if (Test-Path $bundleRootPro) {
+            Remove-Item $bundleRootPro -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $stagePro | Out-Null
+        foreach ($name in @('install.sh', 'uninstall.sh', 'ensure.sh', 'start.sh', 'BOOMRouter.conf.sample', 'README.md', 'br', 'br-china-domains.txt', 'br-local-domains.txt')) {
+            $source = Join-Path $be6500ProDir $name
+            if (-not (Test-Path $source)) {
+                throw "[package] missing BE6500 Pro deploy file: $source"
+            }
+            Copy-Item $source -Destination (Join-Path $stagePro $name) -Force
+        }
+        Copy-Item (Join-Path $aarch64Dir 'BOOMRouter-daemon') -Destination (Join-Path $stagePro 'BOOMRouter-daemon') -Force
+        Copy-Item (Join-Path $aarch64Dir 'BOOMRouter-cli') -Destination (Join-Path $stagePro 'BOOMRouter-cli') -Force
+        $tarPathPro = Join-Path $routerUp 'boomingrouter-be6500pro.tar.gz'
+        if (Test-Path $tarPathPro) {
+            Remove-Item $tarPathPro -Force
+        }
+        & tar.exe -czf $tarPathPro -C $bundleRootPro 'boomingrouter-be6500pro'
+        if ($LASTEXITCODE -ne 0) {
+            throw '[package] tar.exe failed to create boomingrouter-be6500pro.tar.gz'
+        }
+        Write-Host '[package] bundled boomingrouter-be6500pro.tar.gz (BE6500 Pro)'
+    }
+    else {
+        Write-Warning '[package] aarch64 binaries or be6500pro scripts missing: skipped boomingrouter-be6500pro.tar.gz'
+    }
     Write-Host '[package] bundled Linux (router) binaries and install scripts'
 }
 else {

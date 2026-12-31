@@ -1,0 +1,51 @@
+# BOOMRouter 本地 & 智能家居直连域名表（小米 BE6500 Pro）
+# 每行一个域名后缀；匹配规则为 domain: 后缀（含子域名）；# 开头为注释。
+# 目的：全屋智能设备 / 本地服务的云端控制、固件升级、时间同步始终直连，
+# 即使节点故障或模式切换（全局 / 绕过大陆 / 白名单），也不会“跑偏”走海外代理。
+
+# 本地网络专用后缀（mDNS / 内网域名）
+local
+lan
+home.arpa
+localdomain
+localhost
+
+# 小米 / 米家 / 小爱同学 / 小米路由自身服务
+mi.com
+mijia.com
+miui.com
+miio.com
+xiaomi.com
+xiaomi.net
+mi-img.com
+mi-img.cn
+miot-spec.org
+
+# 智能家居生态（Aqara / Yeelight / 涂鸦 / BroadLink / 天猫精灵等）
+aqara.com
+lumiunited.com
+yeelight.com
+tuya.com
+tuya.cn
+tuya-inc.com
+tuyaus.com
+tuyaeu.com
+tuyacn.com
+smartlife.com
+broadlink.com.cn
+broadlink.com
+aligenie.com
+tmall.com
+dueros.baidu.com
+espressif.com
+itead.cc
+sonoff.tech
+shelly.cloud
+home-assistant.io
+
+# 网络与时间同步（避免节点异常时智能设备时钟漂移 / 离线）
+ntp.org
+ntp.aliyun.com
+ntp.tencent.com
+time.windows.com
+time.apple.com

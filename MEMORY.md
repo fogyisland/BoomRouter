@@ -149,6 +149,35 @@
 
 ## 最近完成的轮次
 
+### 2026-12-31 · BE6500 Pro 专属部署包 + ShellCrash 式持久化 + 全屋智能/本地流量防走偏
+
+- **新部署目录** `deploy/router/be6500pro/`（aarch64 + musl，区别于 BE6500 RN02 的 armv7l）：
+  `install.sh` / `uninstall.sh` / `start.sh`（start|stop|restart|status） / `ensure.sh` /
+  `br`（ShellCrash 风格交互菜单，模式切换按内容回收托管规则） / `BOOMRouter.conf.sample` /
+  `br-china-domains.txt` / `br-local-domains.txt` / `README.md`。
+- **持久化（ShellCrash 思路）**：持久层 `/data/other/boomingrouter`（二进制/配置/域名表/脚本），
+  运行层 `/tmp/boomingrouter`（PID/日志/tmp，tmpfs 不磨闪存）；启动时用 `cp` + 原地截断轮转 >1MB 日志
+  （避免 `mv` 后运行进程 fd 指向旧 inode）；`install.sh` 写 `/data/auto_ssh/auto_ssh.sh` 延时自启钩子 +
+  `/etc/crontabs/root` 每 5 分钟看门狗；`start.sh` 每次启动幂等自愈：`/usr/bin/br`、`br-start` 软链、
+  auto_ssh 钩子、crontab 看门狗与 crond、`/dev/net/tun` mknod、IPv4/IPv6 转发、iptables/ip6tables FORWARD。
+- **防走偏 · 内核策略路由**：`crates/br-daemon/src/tun/network/netlink_msg.rs` 新增 `FRA_DST` 与
+  `rule_body_to`；`netlink.rs` 新增 `add_rule_to` / `delete_rule_to`；`network.rs` 新增 `LAN_RULE_PREF=2020`，
+  在 TUN 规则（pref 2022）前写 IPv4 9 条 + IPv6 4 条 `to <cidr> lookup main`（保留网段/组播/链路本地），
+  启动清残留、Drop 按标志回滚。跨 VLAN、mDNS、SSDP、DHCP 等根本不进 TUN。
+- **防走偏 · 分流规则**：`br-local-domains.txt` 覆盖小米/米家/小爱、Aqara/Yeelight/涂鸦/BroadLink/天猫精灵/
+  ESP/Sonoff/Shelly/Home Assistant、`.local/.lan/.home.arpa` 与 NTP；`br` 在所有模式下都下发保留网段（含 IPv6）
+  与本地域名直连，并在切换模式时按内容回收 + 去重（本地表与国内表重叠只留一条），用户自定义规则原样保留。
+- **打包**：`scripts/package.ps1` 新增 BE6500 Pro 段，输出 `Up/Linux/boomingrouter-be6500pro.tar.gz`
+  （`boomingrouter-be6500pro/` 内含 aarch64 二进制与 9 个文件）；`deploy/router/README.md` 增补说明。
+  校验脚本 `verify-up-router-android.js` 扩展为同时解包校验 be6500pro tar。
+- **验证**：WSL `sh -n` 全通过；`D:\Temp\opencode\test-be6500pro.sh` 沙箱全过（start/status/幂等/
+  ensure.sh/日志轮转/restart/stop/br 模式切换、本地域名去重、自定义规则保留）；Rust 重建
+  `build-router.sh` → `build-android.ps1` → APK（`dist/android/BOOMRouter.apk`，12:15，31,493,443 字节）→
+  `package.ps1 -Direct` 全门禁通过（clippy / 全量测试 / release / WPF），`Up/` 62 文件 / 178 MB，
+  三个校验脚本（同步/router+android/WPF）全部 OK。
+- **环境坑**：再次遇到 rustup 默认 toolchain 被切到 msvc（`build-android.ps1` 报 can't find crates `core`），
+  执行 `rustup default stable-x86_64-pc-windows-gnu` 后恢复。
+
 ### 2026-12-31 · 全端 Apple 风格注入轮（手机端 App 质感增强）
 
 - **设计语言**：Apple 深色系统色（纯黑 `#000` 底、`#1C1C1E` 分组卡片、`#2C2C2E` 控件、

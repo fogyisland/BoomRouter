@@ -18,7 +18,8 @@ use std::os::raw::c_int;
 use br_core::error::{Error, Result};
 
 use super::netlink_msg::{
-    address_body, parse_route, read_i32, read_u16, read_u32, route_body, rule_body, RouteEntry,
+    address_body, parse_route, read_i32, read_u16, read_u32, route_body, rule_body,
+    rule_body_to, RouteEntry,
     NLMSG_DONE, NLMSG_ERROR, NLMSG_HDR_LEN, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
     NLM_F_REPLACE, NLM_F_REQUEST, RTM_DELADDR, RTM_DELROUTE, RTM_DELRULE, RTM_GETROUTE,
     RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTM_NEWRULE, RTMSG_LEN,
@@ -186,6 +187,42 @@ impl Netlink {
             NLM_F_REQUEST | NLM_F_ACK,
             &body,
             "delete rule",
+        )
+    }
+
+    /// 添加按目的前缀匹配的策略规则（`ip rule to <cidr> lookup <table>`）。
+    pub fn add_rule_to(
+        &mut self,
+        preference: u32,
+        table: u32,
+        destination: IpAddr,
+        prefix: u8,
+        family: u8,
+    ) -> Result<()> {
+        let body = rule_body_to(preference, table, destination, prefix, family);
+        self.request(
+            RTM_NEWRULE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+            &body,
+            "add rule to",
+        )
+    }
+
+    /// 删除按目的前缀匹配的策略规则。
+    pub fn delete_rule_to(
+        &mut self,
+        preference: u32,
+        table: u32,
+        destination: IpAddr,
+        prefix: u8,
+        family: u8,
+    ) -> Result<()> {
+        let body = rule_body_to(preference, table, destination, prefix, family);
+        self.request(
+            RTM_DELRULE,
+            NLM_F_REQUEST | NLM_F_ACK,
+            &body,
+            "delete rule to",
         )
     }
 
