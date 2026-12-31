@@ -1012,18 +1012,35 @@ fn system_proxy_disable_response(wants_text: bool) -> Response {
     }
 }
 
-/// 地区可用性探测（`POST /probe/region`）：对所有节点做真实 HTTPS 判定。
+/// 地区可用性探测（`POST /probe/region`）：逐节点模拟建连、做真实 HTTPS 判定。
+///
+/// 响应带 gemini / antigravity 可用节点数，供前端直接提示。
 async fn region_probe_response(state: &Arc<AppState>, wants_text: bool) -> Response {
     match crate::tasks::run_region_probe_round(state).await {
         Ok(total) => {
-            br_core::info!("region probe completed for {total} node(s)");
+            let results = state.region_snapshot();
+            let gemini = results.values().filter(|info| info.gemini).count();
+            let antigravity = results.values().filter(|info| info.antigravity).count();
+            br_core::info!(
+                "region probe completed: gemini {gemini}/{total}, antigravity {antigravity}/{total} \
+node(s) usable"
+            );
             if wants_text {
-                Response::text(200, "OK", format!("region probe finished: {total} node(s)\n"))
+                Response::text(
+                    200,
+                    "OK",
+                    format!(
+                        "region probe finished: {total} node(s), gemini {gemini}/{total}, \
+antigravity {antigravity}/{total}\n"
+                    ),
+                )
             } else {
                 Response::json(
                     200,
                     "OK",
-                    format!("{{\"ok\":true,\"nodes\":{total}}}"),
+                    format!(
+                        "{{\"ok\":true,\"nodes\":{total},\"gemini\":{gemini},\"antigravity\":{antigravity}}}"
+                    ),
                 )
             }
         }

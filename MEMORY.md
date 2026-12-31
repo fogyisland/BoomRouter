@@ -1,7 +1,12 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-31 15:45（**v1.1.1 发布轮**：BE6500 Pro 专属包 + LAN DNS 接管 + 重启按钮落地后统一升版
+> 最后更新：2026-12-31 16:25（**v1.1.2 发布轮**：Gemini「地区评估」改为逐节点模拟建连 + 会话级判定
+> （识别 200 页面里的「Gemini 目前不支持你所在的地区」/ error 1060），港澳列入 Gemini 不支持名单；
+> Web 面板「Gemini 评估」改调 `POST /probe/region` 并展示 `✓/✗ 地区码`；升版 1.1.2（Android versionCode 4），
+> 重建全平台 + `Up/` 同步（62 文件 / 178.2 MB @ 16:20:36）+ GitHub Release `v1.1.2`）
+>
+> 上一次：2026-12-31 15:45（**v1.1.1 发布轮**：BE6500 Pro 专属包 + LAN DNS 接管 + 重启按钮落地后统一升版
 > 1.1.0 → 1.1.1（Rust workspace / Android versionCode 3 / WPF / console）；
 > `scripts/package.ps1` 兼容 cargo 未传 `--target` 时输出到 `target\pkg\release`（此前一直复制到旧目录里的过期 exe），
 > `scripts/build-wpf.ps1` 按构建时间取最新 daemon；重建 Linux 三架构 musl + 双路由器包 + Android APK + WPF，
@@ -154,6 +159,34 @@
   修复：`rustup default stable-x86_64-pc-windows-gnu`。
 
 ## 最近完成的轮次
+
+### 2026-12-31 · v1.1.2 · Gemini 评估改为逐节点会话级判定
+
+- 用户反馈：路由器的「Gemini 评估」只看 HTTP 200 / 可连，实际打开 Gemini 是
+  「获取创意灵感，提升工作效率 … Gemini 目前不支持你所在的地区。敬请期待！」——需要按
+  「模拟各个节点去连接」做会话可用性评估。
+- `crates/br-daemon/src/region.rs`：
+  - 新增 `is_region_blocked_page`：对 Gemini 页面正文（小写化 + 弯引号折直）匹配中英繁日
+    「地区不支持」文案（`isn't currently supported in your country`、`目前不支持你所在的地区`、
+    `目前不支援你所在地區`、`gemini 目前不支持` 等 20 条），200 页面命中即判会话不可用；
+  - 黑名单拆分为 `GEMINI_UNSUPPORTED_REGIONS`（9 个：原 7 个 + `HK`/`MO`）与
+    `ANTIGRAVITY_UNSUPPORTED_REGIONS`（7 个，港澳以 Antigravity 后端位置检查为准）；
+  - `evaluate(region, blocked_page, hk_redirect, ag)`：页面拦截 > 地区黑名单 > 有码白名单；
+    `google.com.hk` 降级重定向 → 出口港澳 → Gemini 不可用（原逻辑误判为可用）；
+  - `probe_node` 仍经 `outbound::connect(node, Domain(gemini.google.com))` 由**每个节点各自**
+    解析并建连（不用当前选中出口）；`hk_redirect` 时把地区记为 `HK`。
+- `api.rs`：`POST /probe/region` 响应补 `gemini` / `antigravity` 可用节点数（文本 + JSON）。
+- Web 面板（`ui.js` / `ui.html`）：
+  - `Gemini 评估` 按钮改调 `POST /probe/region`（timeout 300s），toast 显示 Gemini 与 Antigravity 可用数；
+  - 轮询任务由 `extra-probe` 换成 `region-probe`（`GET /probe/region`，按节点名建映射）；
+  - 总览卡片「Gemini 可连」→「Gemini 可用 / 逐节点模拟连接 · 含地区判定」，显示 `可用/已评估`；
+  - 节点行 Gemini 单元格改为 `✓ SG` / `✗ HK`，悬停显示出口地区 + 判定原因（detail）；
+  - 帮助文案同步说明「即使 200，页面提示地区不支持也判不可用」。
+- 验证：`cargo test -p br-daemon --lib region` 15 passed、`--lib` 全量 87 passed、`cargo check -p br-daemon`；
+  `node --check ui.js` OK；build-router → build-android → APK（31,509,827 字节，16:17）→
+  `package.ps1 -Direct` 全门禁通过，`Up/` 62 文件 / 178.2 MB @ 16:20:36，be6500pro daemon md5
+  `c95dd0cfaaeb7b955061e212182c6578`（内嵌 `probe/region` 与「Gemini 地区评估完成」已确认）。
+- 版本：1.1.1 → 1.1.2（Android versionCode 4）。
 
 ### 2026-12-31 · v1.1.1 发布轮（全平台产物重建 + GitHub Release）
 

@@ -1,25 +1,27 @@
 //! Google 系服务（Gemini / Antigravity）的地区可用性探测。
 //!
-//! 单纯 TCP 连通 ≠ 地区可用：出口 IP 被 Google 判定为不支持地区时，
-//! 页面照样 200，只是登录后提示「your country is not supported」。
-//! 本模块经节点发起真实 HTTPS 请求，用三条社区实证判据判定：
+//! 单纯 TCP 连通 / HTTP 200 ≠ 地区可用：出口 IP 被 Google 判定为不支持地区时，
+//! 页面照样 200，只是内容变成「Gemini 目前不支持你所在的地区。敬请期待！」/
+//! 「Gemini isn’t currently supported in your country. Stay tuned!」（error 1060）。
+//! 本模块经**每个节点分别**发起真实 HTTPS 请求（由节点侧解析 DNS 与建连，
+//! 不使用当前已选中的出口），用四条实证判据判定：
 //!
 //! 1. **`https://www.google.com/` 是否被重定向到 `google.com.hk`**——
-//!    出口能拿到该 302 说明出口在香港/澳门（大陆出口连 google.com 都无法
-//!    建连，会直接失败）；而 Gemini 网页版与 Antigravity（官方 FAQ
-//!    2026-12-03 更新）均已支持香港/澳门；
+//!    拿到该 302 说明出口在香港/澳门（大陆出口连 google.com 都无法建连）；
+//!    Gemini 网页版不支持港澳，命中即判不可用；
 //! 2. **`https://gemini.google.com/` 页面里的 `,2,1,200,"` + 3 位国家码**——
 //!    Gemini 网页端把出口国家码嵌在应用外壳里（实测在页面约 93% 处）；
-//! 3. **`https://aicode.googleapis.com/v1alpha:fetchLicenses` 无认证请求**——
+//! 3. **`https://gemini.google.com/` 页面正文是否出现「地区不支持」提示**——
+//!    会话级判定：即使状态码是 200、国家码也在白名单，只要页面提示不支持即判不可用；
+//! 4. **`https://aicode.googleapis.com/v1alpha:fetchLicenses` 无认证请求**——
 //!    Antigravity 后端的权威位置检查：支持地区返回 `401 UNAUTHENTICATED`
 //!    （服务可达且位置未被拒）；不支持地区返回 `400 FAILED_PRECONDITION
 //!    "User location is not supported"` 或 `403 LOCATION_NOT_ELIGIBLE
 //!    "Detected location: XX"`，响应里直接回显 Google 判定的 2 位位置码。
 //!
-//! 国家码（统一折算成 2 位 ISO-3166）落在不支持名单
-//! （`CN`/`RU`/`BY`/`IR`/`KP`/`SY`/`CU`）即判定不可用。名单同时覆盖
-//! Gemini 网页版与 Antigravity FAQ 两份清单的并集；香港、澳门两份名单
-//! 均已支持。
+//! Gemini 网页版不支持名单（2 位 ISO-3166）：`CN`/`RU`/`BY`/`IR`/`KP`/`SY`/`CU`
+//! 以及 `HK`/`MO`（港澳实测仍返回「不支持你所在的地区」）；
+//! Antigravity 兜底名单不含港澳（其后端位置检查为准）。
 
 use std::time::Duration;
 
@@ -39,8 +41,36 @@ pub const AICODE_HOST: &str = "aicode.googleapis.com";
 pub const AICODE_PATH: &str = "/v1alpha:fetchLicenses";
 /// 页面里国家码的定位标记。
 const REGION_MARKER: &str = ",2,1,200,\"";
-/// Google 不支持 Gemini / Antigravity 的地区码（2 位 ISO-3166）。
-pub const UNSUPPORTED_REGIONS: [&str; 7] = ["CN", "RU", "BY", "IR", "KP", "SY", "CU"];
+/// Gemini 网页版不支持的地区码（2 位 ISO-3166）。
+/// 港澳实测（2026-12）访问 gemini.google.com 仍返回「Gemini 目前不支持你所在的地区」。
+pub const GEMINI_UNSUPPORTED_REGIONS: [&str; 9] = [
+    "CN", "RU", "BY", "IR", "KP", "SY", "CU", "HK", "MO",
+];
+/// Antigravity 后端位置检查不可用时的兜底黑名单（不含港澳，以其后端位置检查为准）。
+pub const ANTIGRAVITY_UNSUPPORTED_REGIONS: [&str; 7] = ["CN", "RU", "BY", "IR", "KP", "SY", "CU"];
+/// Gemini 页面提示「地区不支持」的文案（已转小写、直引号；中英双语 + 繁体）。
+const BLOCKED_PAGE_MARKERS: [&str; 20] = [
+    "isn't currently supported in your country",
+    "is not currently supported in your country",
+    "not currently supported in your country",
+    "isn't currently available in your country",
+    "is not currently available in your country",
+    "not currently available in your country",
+    "isn't available in your country",
+    "is not available in your country",
+    "not available in your country",
+    "doesn't currently support your country",
+    "does not currently support your country",
+    "目前不支持你所在的地区",
+    "目前不支援你所在地區",
+    "目前不支持你所在的国家",
+    "目前不支援你所在的國家",
+    "目前不支援你所在的地區",
+    "gemini 目前不支持",
+    "在您所在的国家/地区目前无法使用",
+    "在您所在的國家/地區無法使用",
+    "お使いの国や地域ではご利用いただけません",
+];
 /// 单次响应体上限（Gemini 外壳约 850KB，国家码在其后段）。
 const MAX_BODY: usize = 2 * 1024 * 1024;
 /// Antigravity 位置检查响应体上限（JSON 错误体很小）。
@@ -131,6 +161,10 @@ pub async fn probe_node(node: &NodeConfig, timeout: Duration) -> RegionInfo {
     }
     let hk_redirect = google_res.as_ref().is_ok_and(is_hk_redirect);
     let gemini_reachable = gemini_res.is_ok();
+    let blocked_page = gemini_res
+        .as_ref()
+        .ok()
+        .is_some_and(|reply| is_region_blocked_page(&reply.body));
     let region3 = gemini_res
         .as_ref()
         .ok()
@@ -144,11 +178,14 @@ pub async fn probe_node(node: &NodeConfig, timeout: Duration) -> RegionInfo {
         AgProbe::Denied(Some(code)) => Some(code.as_str()),
         _ => None,
     };
-    let effective_region = region2.or(ag_region);
-    let (gemini, antigravity, mut detail) = evaluate(effective_region, hk_redirect, &ag);
+    let effective_region = region2
+        .or(ag_region)
+        .or(if hk_redirect { Some("HK") } else { None });
+    let (gemini, antigravity, mut detail) =
+        evaluate(effective_region, blocked_page, hk_redirect, &ag);
     if !gemini_reachable {
         detail.push_str("（Gemini 页面请求失败）");
-    } else if region3.is_none() && region2.is_none() {
+    } else if !blocked_page && region3.is_none() && region2.is_none() {
         detail.push_str("（Gemini 页面国家码未取到）");
     }
     RegionInfo {
@@ -160,13 +197,19 @@ pub async fn probe_node(node: &NodeConfig, timeout: Duration) -> RegionInfo {
     }
 }
 
-/// 综合三条判据给出 Gemini 与 Antigravity 各自的结论。
+/// 综合各条判据给出 Gemini 与 Antigravity 各自的结论。
 ///
+/// - Gemini：页面出现「地区不支持」提示（会话被拒）→ 不可用；国家码在 Gemini 黑名单
+///   （含港/澳）→ 不可用；有码不在黑名单 → 可用；无码但被降级到香港（google.com.hk）
+///   → 出口在港/澳 → 不可用；其余未知情况保持不误杀。
 /// - Antigravity：后端位置检查的结果优先（Google 权威判定）；
 ///   检查不可用时按国家码/重定向推断，未知不误杀。
-/// - Gemini：国家码在黑名单 → 不可用；有码不在黑名单 → 可用；
-///   无码时 HK 降级重定向说明出口在港/澳（网页版支持）→ 可用。
-pub fn evaluate(region: Option<&str>, hk_redirect: bool, ag: &AgProbe) -> (bool, bool, String) {
+pub fn evaluate(
+    region: Option<&str>,
+    blocked_page: bool,
+    hk_redirect: bool,
+    ag: &AgProbe,
+) -> (bool, bool, String) {
     let mut details: Vec<String> = Vec::new();
     let antigravity = match ag {
         AgProbe::Available => {
@@ -181,7 +224,7 @@ pub fn evaluate(region: Option<&str>, hk_redirect: bool, ag: &AgProbe) -> (bool,
             false
         }
         AgProbe::Unknown => {
-            let blocked = region.is_some_and(is_unsupported_region);
+            let blocked = region.is_some_and(is_ag_unsupported_region);
             if blocked {
                 details.push(format!(
                     "出口地区 {} 不支持 Antigravity",
@@ -193,30 +236,52 @@ pub fn evaluate(region: Option<&str>, hk_redirect: bool, ag: &AgProbe) -> (bool,
             !blocked
         }
     };
-    let gemini = match region {
-        Some(code) if is_unsupported_region(code) => {
-            details.push(format!("出口地区 {code} 不支持 Gemini"));
-            false
-        }
-        Some(_) => true,
-        None => {
-            // 无码：HK 降级重定向说明出口在港/澳（Gemini 网页版支持）；
-            // 否则保持「不误杀」。
-            if hk_redirect {
-                details.push("出口在香港/澳门（google.com.hk 降级重定向）".to_string());
-                true
-            } else {
-                details.push("国家码未知（未命中地区黑名单）".to_string());
-                true
+    let gemini = if blocked_page {
+        details.push("Gemini 页面提示该地区不支持（会话被拒）".to_string());
+        false
+    } else {
+        match region {
+            Some(code) if is_unsupported_region(code) => {
+                details.push(format!("出口地区 {code} 不支持 Gemini"));
+                false
+            }
+            Some(_) => true,
+            None => {
+                // 无码：HK 降级重定向说明出口在港/澳，Gemini 网页版不支持；
+                // 否则保持「不误杀」。
+                if hk_redirect {
+                    details.push("出口在香港/澳门（Gemini 网页版不支持）".to_string());
+                    false
+                } else {
+                    details.push("国家码未知（未命中地区黑名单）".to_string());
+                    true
+                }
             }
         }
     };
     (gemini, antigravity, details.join("；"))
 }
 
-/// 2 位国家码是否在不支持名单。
+/// 2 位国家码是否在 Gemini 不支持名单。
 pub fn is_unsupported_region(code: &str) -> bool {
-    UNSUPPORTED_REGIONS.contains(&code)
+    GEMINI_UNSUPPORTED_REGIONS.contains(&code)
+}
+
+/// 2 位国家码是否在 Antigravity 兜底黑名单。
+fn is_ag_unsupported_region(code: &str) -> bool {
+    ANTIGRAVITY_UNSUPPORTED_REGIONS.contains(&code)
+}
+
+/// 页面正文是否出现「Gemini 不支持所在地区」提示（200 也可能是地区拦截页）。
+///
+/// 判定前统一转小写并把弯引号（’）折成直引号，兼容中英繁日等文案。
+pub fn is_region_blocked_page(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .replace('\u{2019}', "'");
+    BLOCKED_PAGE_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 /// 3 位国家码折算成 2 位；未收录返回 `None`。
@@ -484,28 +549,51 @@ mod tests {
 
     #[test]
     fn unsupported_regions_are_blocked() {
-        // 黑名单（2 位）覆盖大陆/俄/伊/白俄/朝/叙/古；港澳已支持。
-        assert!(!evaluate(Some("CN"), false, &AgProbe::Unknown).0);
-        assert!(!evaluate(Some("RU"), false, &AgProbe::Unknown).0);
-        assert!(evaluate(Some("HK"), false, &AgProbe::Unknown).0);
-        assert!(evaluate(Some("MO"), false, &AgProbe::Unknown).0);
-        assert!(evaluate(Some("SG"), false, &AgProbe::Unknown).0);
+        // 黑名单（2 位）覆盖大陆/俄/伊/白俄/朝/叙/古，港澳实测 Gemini 网页版仍拦截。
+        assert!(!evaluate(Some("CN"), false, false, &AgProbe::Unknown).0);
+        assert!(!evaluate(Some("RU"), false, false, &AgProbe::Unknown).0);
+        assert!(!evaluate(Some("HK"), false, false, &AgProbe::Unknown).0);
+        assert!(!evaluate(Some("MO"), false, false, &AgProbe::Unknown).0);
+        assert!(evaluate(Some("SG"), false, false, &AgProbe::Unknown).0);
+    }
+
+    #[test]
+    fn blocked_page_overrides_supported_region() {
+        // 200 + 白名单国家码，但页面正文提示地区不支持 → 会话不可用。
+        let (gemini, _, detail) = evaluate(Some("SG"), true, false, &AgProbe::Available);
+        assert!(!gemini);
+        assert!(detail.contains("会话被拒"));
+    }
+
+    #[test]
+    fn blocked_page_detection_matches_localized_messages() {
+        let en = "<div>Gemini isn\u{2019}t currently supported in your country. Stay tuned!</div>";
+        assert!(is_region_blocked_page(en.as_bytes()));
+        let en2 = "<div>Gemini isn't currently available in your country.</div>";
+        assert!(is_region_blocked_page(en2.as_bytes()));
+        let zh = "<div>轻松对话，让 Google AI 帮你写作。Gemini 目前不支持你所在的地区。敬请期待！</div>";
+        assert!(is_region_blocked_page(zh.as_bytes()));
+        let zh_tw = "<div>Gemini 目前不支援你所在地區。敬請期待！</div>";
+        assert!(is_region_blocked_page(zh_tw.as_bytes()));
+        assert!(!is_region_blocked_page(b"<html><title>Google Gemini</title></html>"));
     }
 
     #[test]
     fn ag_denial_overrides_region_signal() {
         // Antigravity 后端权威判定优先：检出 CN 即不可用。
-        let (gemini, antigravity, _) = evaluate(None, false, &AgProbe::Denied(Some("CN".into())));
+        let (gemini, antigravity, _) =
+            evaluate(None, false, false, &AgProbe::Denied(Some("CN".into())));
         assert!(gemini);
         assert!(!antigravity);
-        let (_, antigravity, _) = evaluate(Some("SG"), false, &AgProbe::Denied(Some("CN".into())));
+        let (_, antigravity, _) =
+            evaluate(Some("SG"), false, false, &AgProbe::Denied(Some("CN".into())));
         assert!(!antigravity);
     }
 
     #[test]
     fn ag_available_grants_antigravity() {
         let (gemini, antigravity, detail) =
-            evaluate(Some("SG"), false, &AgProbe::Available);
+            evaluate(Some("SG"), false, false, &AgProbe::Available);
         assert!(gemini);
         assert!(antigravity);
         assert!(detail.contains("位置检查通过"));
@@ -514,7 +602,7 @@ mod tests {
     #[test]
     fn unknown_region_is_not_treated_as_blocked() {
         // 国家码未知且无强信号时判定为可用（不误杀）。
-        let (gemini, antigravity, detail) = evaluate(None, false, &AgProbe::Unknown);
+        let (gemini, antigravity, detail) = evaluate(None, false, false, &AgProbe::Unknown);
         assert!(gemini);
         assert!(antigravity);
         assert!(detail.contains("国家码未知"));
@@ -522,9 +610,9 @@ mod tests {
 
     #[test]
     fn hk_redirect_means_hong_kong_egress() {
-        // 拿到 google.com.hk 302 = 出口在港澳，Gemini 网页版支持。
-        let (gemini, antigravity, detail) = evaluate(None, true, &AgProbe::Unknown);
-        assert!(gemini);
+        // 拿到 google.com.hk 302 = 出口在港澳，Gemini 网页版不支持。
+        let (gemini, antigravity, detail) = evaluate(None, false, true, &AgProbe::Unknown);
+        assert!(!gemini);
         assert!(antigravity);
         assert!(detail.contains("香港/澳门"));
     }
