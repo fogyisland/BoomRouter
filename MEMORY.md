@@ -1,7 +1,13 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-30 22:30（**v1.1.0 发布轮**：全平台版本号统一升至 1.1.0（Rust workspace / Android versionCode 2 / WPF / console）
+> 最后更新：2026-12-31 15:45（**v1.1.1 发布轮**：BE6500 Pro 专属包 + LAN DNS 接管 + 重启按钮落地后统一升版
+> 1.1.0 → 1.1.1（Rust workspace / Android versionCode 3 / WPF / console）；
+> `scripts/package.ps1` 兼容 cargo 未传 `--target` 时输出到 `target\pkg\release`（此前一直复制到旧目录里的过期 exe），
+> `scripts/build-wpf.ps1` 按构建时间取最新 daemon；重建 Linux 三架构 musl + 双路由器包 + Android APK + WPF，
+> `Up/` 同步（2026/12/31 15:41:52，62 文件 / 178.1 MB）；GitHub Release `v1.1.1` 发布 8 个资产（新增 BE6500 Pro 包））
+>
+> 上一次：2026-12-30 22:30（**v1.1.0 发布轮**：全平台版本号统一升至 1.1.0（Rust workspace / Android versionCode 2 / WPF / console）
 > + 重建 Linux 三架构 musl 与 Android 三 ABI + APK，`Up/` 同步（2026/12/30 22:17:51，52 文件 / 168.3 MB）
 > + GitHub Release `v1.1.0` 发布 7 个平台资产，手机（2b246389 / 25019PNF3C）已安装并验证运行）
 >
@@ -148,6 +154,24 @@
   修复：`rustup default stable-x86_64-pc-windows-gnu`。
 
 ## 最近完成的轮次
+
+### 2026-12-31 · v1.1.1 发布轮（全平台产物重建 + GitHub Release）
+
+- **版本号**：`Cargo.toml` workspace / `console/package.json` / WPF `BOOMRouter.Desktop.csproj` /
+  Android `versionName` 与 `MainActivity.version()` 统一 `1.1.0 → 1.1.1`，Android `versionCode 2 → 3`。
+- **打包链修复**（此前发布包里的 Windows exe 一直滞后）：`scripts/package.ps1` 在 cargo 未传 `--target` 时
+  产物落在 `<target>/release` 而非 `x86_64-pc-windows-gnu/release`，旧脚本固定读后者 → 复制了上次构建的过期 exe
+  （15:24 前 `Up/Windows/BOOMRouter-daemon.exe` 还是 12-30 22:17 的版本）。现按 `BOOMRouter-daemon.exe`
+  的最后写入时间在两个目录里取最新；`scripts/build-wpf.ps1` 同规则挑 daemon，避免 GUI 内嵌旧版。
+  `D:\Temp\opencode\verify-up-sync.js` 的 `pkgDir` 同步改为按时间选目录。
+- **产物重建顺序**：`build-router.sh`（三架构 musl + relay）→ `build-android.ps1`（三 ABI .so）→
+  `package-apk.ps1` 出 APK（31,505,731 字节，复制为 `dist/android/BOOMRouter.apk`）→
+  `package.ps1 -Direct`（门禁 clippy/test/蒸发布 + 双路由器 tar + WPF zip），
+  `Up/` 62 文件 / 178.1 MB @ 2026-12-31 15:41:52；三个 verify 脚本全 OK。
+- **GitHub Release `v1.1.1`** 8 个资产（由 `Up/` 组装，资产前缀统一 `BOOMRouter-1.1.1-*`）：
+  `windows-x64.zip`、`android.apk`、`linux-{x86_64,aarch64,armv7}.tar.gz`（三二进制 + 安装脚本 + 服务单元）、
+  `be6500.tar.gz`、`be6500pro.tar.gz`（**新增**，含 aarch64 daemon + `start.sh`/`install.sh` 等 DNS 接管脚本）、
+  `relayserver.zip`。
 
 ### 2026-12-31 · LAN DNS 接管（防运营商 DNS 污染）
 

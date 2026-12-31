@@ -11,7 +11,7 @@
     <RootNamespace>BOOMRouter.Desktop</RootNamespace>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <LangVersion>12</LangVersion>
   </PropertyGroup>
 

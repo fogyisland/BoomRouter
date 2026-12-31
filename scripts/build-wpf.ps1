@@ -69,13 +69,18 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 复制守护进程与命令行工具（优先取 package.ps1 刚生成的 Up\Windows\ 产物，其次 target\release）
+# 按构建时间取最新的守护进程：优先 package.ps1 刚产出的 target\pkg\release，
+# 避免拿到 Up\Windows 里上一次打包遗留的旧 exe（造成 GUI 与命令行版本漂移）。
 $candidates = @(
-    (Join-Path $root 'Up\Windows\BOOMRouter-daemon.exe'),
-    (Join-Path $root 'Up\BOOMRouter-daemon.exe'),
+    (Join-Path $root 'target\pkg\release\BOOMRouter-daemon.exe'),
+    (Join-Path $root 'target\pkg\x86_64-pc-windows-gnu\release\BOOMRouter-daemon.exe'),
     (Join-Path $root 'target\release\BOOMRouter-daemon.exe'),
-    (Join-Path $root 'target\pkg\x86_64-pc-windows-gnu\release\BOOMRouter-daemon.exe')
+    (Join-Path $root 'Up\Windows\BOOMRouter-daemon.exe'),
+    (Join-Path $root 'Up\BOOMRouter-daemon.exe')
 )
-$daemon = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+$daemon = $candidates | Where-Object { Test-Path $_ } |
+    Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending |
+    Select-Object -First 1
 if (-not $daemon) {
     throw 'BOOMRouter-daemon.exe not found: run .\scripts\package.ps1 -Direct first (or build the release target)'
 }

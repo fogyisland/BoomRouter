@@ -88,7 +88,21 @@ Invoke-Step -Name 'release build' -Action {
 }
 $releaseDir = $script:lastBuildDir
 
-$profileDir = Join-Path $releaseDir 'x86_64-pc-windows-gnu\release'
+# cargo 在未传 --target 时按主机三元组输出到 <target>/release；显式 --target 时才会
+# 输出到 <target>/x86_64-pc-windows-gnu/release。取两者里 daemon 最新的一份，
+# 避免复制到上一次构建遗留在旧目录里的过期 exe。
+$profileCandidates = @(
+    (Join-Path $releaseDir 'release'),
+    (Join-Path $releaseDir 'x86_64-pc-windows-gnu\release')
+)
+$profileDir = $profileCandidates |
+    Where-Object { Test-Path (Join-Path $_ 'BOOMRouter-daemon.exe') } |
+    Sort-Object { (Get-Item (Join-Path $_ 'BOOMRouter-daemon.exe')).LastWriteTimeUtc } -Descending |
+    Select-Object -First 1
+if (-not $profileDir) {
+    throw "[package] release artifacts not found under $releaseDir (checked release and x86_64-pc-windows-gnu\release)"
+}
+Write-Host "[package] windows release profile: $profileDir"
 $upDir = Join-Path $root 'Up'
 
 # 占用预检：Up\ 下的 exe 被正在运行的客户端占用时，Remove-Item 会在「清空到一半」时失败，
