@@ -24,6 +24,8 @@ use crate::error::{Error, Result};
 pub const QTYPE_A: u16 = 1;
 /// 查询类型：IPv6 地址记录。
 pub const QTYPE_AAAA: u16 = 28;
+/// 查询类型：HTTPS / SVCB 服务绑定记录（现代浏览器用来取 ipv4hint / ECH）。
+pub const QTYPE_HTTPS: u16 = 65;
 /// DNS 服务端口。
 pub const DNS_PORT: u16 = 53;
 /// UDP 报文上限。
@@ -64,6 +66,18 @@ pub fn build_query(domain: &str, qtype: u16, id: u16) -> Result<Vec<u8>> {
 
 /// 解析一个客户端查询（仅接受 RD 置位的单问题查询）。
 pub fn parse_query(pkt: &[u8]) -> Option<DnsQuery> {
+    let query = parse_question(pkt)?;
+    if query.qtype != QTYPE_A && query.qtype != QTYPE_AAAA {
+        return None;
+    }
+    Some(query)
+}
+
+/// 解析一个客户端查询的问题段，**不限制查询类型**（A/AAAA/HTTPS/TXT 等均可）。
+///
+/// TUN 的 DNS 劫持需要先拿到域名与类型，再决定「A/AAAA 自己解析」还是
+/// 「其它类型按域名分流」——不能像 [`parse_query`] 那样在类型这一步就丢掉。
+pub fn parse_question(pkt: &[u8]) -> Option<DnsQuery> {
     if pkt.len() < 17 {
         return None;
     }
@@ -81,9 +95,6 @@ pub fn parse_query(pkt: &[u8]) -> Option<DnsQuery> {
         return None;
     }
     let qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
-    if qtype != QTYPE_A && qtype != QTYPE_AAAA {
-        return None;
-    }
     Some(DnsQuery {
         id,
         domain: domain.to_ascii_lowercase(),
@@ -185,6 +196,15 @@ pub fn build_response(query: &DnsQuery, records: &[IpAddr]) -> Vec<u8> {
         out.extend_from_slice(&rdata);
     }
     out
+}
+
+/// 构造不带回答的成功应答（RCODE=0、ANCOUNT=0，即 NODATA），保留原问题段。
+///
+/// 用于劫持场景中明确告诉客户端「该查询类型没有记录」：例如代理域名的
+/// HTTPS/SVCB 记录不能交给国内上游（会被污染成错误的 ipv4hint/ECH），
+/// 回 NODATA 让浏览器退回 A/AAAA（由代理 DNS 正确解析）。
+pub fn build_nodata_response(query: &DnsQuery) -> Vec<u8> {
+    build_error_response(query, 0)
 }
 
 /// 构造不带回答的错误应答（例如 `rcode = 2` 即 SERVFAIL），保留原问题段。
@@ -617,6 +637,33 @@ mod tests {
         let qtype_pos = txt.len() - 4;
         txt[qtype_pos..qtype_pos + 2].copy_from_slice(&16u16.to_be_bytes());
         assert!(parse_query(&txt).is_none());
+    }
+
+    #[test]
+    fn parse_question_accepts_https_qtype() {
+        // 浏览器发出的 HTTPS/SVCB 查询：parse_query 会拒绝，parse_question 必须能识别域名与类型。
+        let https = build_query("WWW.Google.COM.HK", QTYPE_HTTPS, 0x19).unwrap();
+        assert!(parse_query(&https).is_none());
+        let question = parse_question(&https).unwrap();
+        assert_eq!(question.id, 0x19);
+        assert_eq!(question.domain, "www.google.com.hk");
+        assert_eq!(question.qtype, QTYPE_HTTPS);
+        // 应答包仍不是问题查询。
+        assert!(parse_question(&a_response(1, "example.com", [1, 2, 3, 4])).is_none());
+    }
+
+    #[test]
+    fn nodata_response_keeps_question_without_answers() {
+        let mut pkt = build_query("www.google.com.hk", QTYPE_HTTPS, 0x2b).unwrap();
+        let question = parse_question(&pkt).unwrap();
+        pkt = build_nodata_response(&question);
+        // RCODE=0（NOERROR）、QR=1、ANCOUNT=0：NODATA。
+        assert_eq!(pkt[2] & 0x80, 0x80);
+        assert_eq!(pkt[3] & 0x0f, 0);
+        assert_eq!(u16::from_be_bytes([pkt[4], pkt[5]]), 1);
+        assert_eq!(u16::from_be_bytes([pkt[6], pkt[7]]), 0);
+        // 问题段的类型仍是 HTTPS。
+        assert_eq!(u16::from_be_bytes([pkt[pkt.len() - 4], pkt[pkt.len() - 3]]), QTYPE_HTTPS);
     }
 
     #[test]

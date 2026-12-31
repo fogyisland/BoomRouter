@@ -1,7 +1,12 @@
 # 项目记忆（跨会话续作索引）
 
 > 用途：每次功能轮次完成后更新本文件，供下次会话快速恢复上下文。
-> 最后更新：2026-12-31 16:45（**v1.1.3 发布轮**：Gemini 与 Antigravity 合并为一次「Gemini / AG 评估」并在同一入口展示
+> 最后更新：2026-12-31 17:10（**v1.1.4 发布轮**：修复「Chrome 打不开谷歌/国外站 · ERR_CERT_COMMON_NAME_INVALID」：
+> TUN DNS 劫持对代理域名的非 A/AAAA 查询（HTTPS/SVCB 等）不再转发国内 DNS，改回 NODATA；
+> 此前国内 DNS 把 `www.google.com.hk` 的 HTTPS 记录污染成 `ipv4hint 31.13.94.49`，Chrome 拿提示 IP 建连导致证书域名不匹配；
+> 升版 1.1.4（Android versionCode 6），全平台重建 + `Up/` 同步（62 文件 / 178.2 MB @ 17:06:57）+ GitHub Release `v1.1.4`）
+>
+> 上一次：2026-12-31 16:45（**v1.1.3 发布轮**：Gemini 与 Antigravity 合并为一次「Gemini / AG 评估」并在同一入口展示
 > （卡片 `Gemini X/N · AG Y/N`、节点行 `G✓ A✓ 地区码`、toast 同时报两项）；升版 1.1.3（Android versionCode 5），
 > 全平台重建 + `Up/` 同步（62 文件 / 178.2 MB @ 16:39:33）+ GitHub Release `v1.1.3`）
 >
@@ -163,6 +168,32 @@
   修复：`rustup default stable-x86_64-pc-windows-gnu`。
 
 ## 最近完成的轮次
+
+### 2026-12-31 · v1.1.4 · 修复 HTTPS 记录 DNS 污染导致 Chrome 证书域名不匹配
+
+- 现象：升级后 Chrome 访问 `www.google.com.hk` 报
+  `ERR_CERT_COMMON_NAME_INVALID`（HSTS 拦截），「完全无法打开谷歌和其他站点」；
+  但 `curl -x http://192.168.31.1:10808` 与系统 DNS 的 curl 都正常。
+- 根因：TUN DNS 劫持只解析 A/AAAA，其它类型（HTTPS/SVCB，type 65）原样转发国内直连上游；
+  国内上游对境外域名的 HTTPS 记录被污染——实测路由器返回 `www.google.com.hk HTTPS` 的
+  `ipv4hint 31.13.94.49`（Facebook 地址），`www.google.com` 的 hint 也是无关 IP；
+  Chrome 会使用 HTTPS RR 的 ipv4hint/ECH 作为候选地址，于是连到错误 IP，证书域名对不上。
+- `crates/br-core/src/dns.rs`：
+  - 新增 `parse_question`（不限制 qtype，解析问题段域名与类型，`parse_query` 改为在其上过滤 A/AAAA）；
+  - 新增 `QTYPE_HTTPS = 65` 与 `build_nodata_response`（NOERROR + ANCOUNT=0，保留问题段）；
+  - 单测 `parse_question_accepts_https_qtype`、`nodata_response_keeps_question_without_answers`。
+- `crates/br-daemon/src/tun/mod.rs`：UDP 53 劫持改为先 `parse_question`；非 A/AAAA 查询交给
+  `handle_non_address_query`：
+  - 走代理的域名（`dns_resolver_for(...).is_direct_transport() == false`）→ 回 NODATA，
+    让浏览器退回 A/AAAA（代理 DNS 已正确解析，不再使用污染 hint）；
+  - 直连域名 → 仍 `relay_dns_direct` 原样转发国内上游；
+  - 解析不出问题段的畸形包 → 仍尽力 `relay_dns_direct`。
+  - 单测 `proxy_https_query_is_answered_with_nodata`。
+- 验证：`cargo test -p br-core --lib dns` 13 passed、`cargo test -p br-daemon --lib tun` 9 passed、
+  `cargo check -p br-daemon`；实测代理 10808 与 TUN 路径 curl 均 200/302（说明只是 Chrome 受污染
+  HTTPS 记录影响）；全平台重建 + `package.ps1 -Direct` 通过，`Up/` 62 文件 / 178.2 MB @ 17:06:57，
+  be6500pro daemon md5 `7658d9c48b71b1ad3416b9feba5cd7d9`；版本 1.1.3 → 1.1.4（Android versionCode 6）。
+- 已发布 GitHub Release `v1.1.4`（8 资产）。
 
 ### 2026-12-31 · v1.1.3 · Gemini / Antigravity 合并展示
 

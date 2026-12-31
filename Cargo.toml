@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/br-core", "crates/br-daemon", "crates/br-cli", "crates/br-android", "crates/br-relay", "crates/br-desktop"]
 
 [workspace.package]
-version = "1.1.3"
+version = "1.1.4"
 edition = "2021"
 rust-version = "1.85"
 publish = false

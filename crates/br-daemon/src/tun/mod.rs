@@ -830,10 +830,8 @@ impl UdpUpstream {
                 fakeip,
                 domains,
             } => {
-                let Some(query) = br_core::dns::parse_query(payload) else {
-                    // 非 A/AAAA 查询（HTTPS/SVCB、MX、TXT 等）：`parse_query` 不接受，
-                    // 原样转发到国内直连上游并回传原始应答。路由器部署把 LAN 的
-                    // UDP/53 全部 DNAT 进 TUN，这里必须给出应答，否则这类查询会静默超时。
+                let Some(question) = br_core::dns::parse_question(payload) else {
+                    // 连问题段都解析不出（畸形包等）：尽力原样转发国内直连上游。
                     match relay_dns_direct(state, payload).await {
                         Some(response) => {
                             *pending = Some(response);
@@ -841,13 +839,29 @@ impl UdpUpstream {
                         }
                         None => {
                             br_core::debug!(
-                                "tun udp dns: relay failed for non-address query ({} bytes)",
+                                "tun udp dns: relay failed for unparsable query ({} bytes)",
                                 payload.len()
                             );
                             return Ok(());
                         }
                     }
                 };
+                if question.qtype != br_core::dns::QTYPE_A
+                    && question.qtype != br_core::dns::QTYPE_AAAA
+                {
+                    match handle_non_address_query(state, &question, payload).await {
+                        Some(response) => *pending = Some(response),
+                        None => {
+                            br_core::debug!(
+                                "tun udp dns: no reply for non-address query {} (type {})",
+                                question.domain,
+                                question.qtype
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                let query = question;
                 // fake-ip：A 查询直接答假 IP，**不做真实解析**
                 // （省一次上游查询，也不受本地 DNS 污染影响）。
                 if query.qtype == br_core::dns::QTYPE_A {
@@ -951,6 +965,38 @@ impl UdpUpstream {
             }
         }
     }
+}
+
+/// 处理非 A/AAAA 类型的 DNS 查询（HTTPS/SVCB、MX、TXT 等）。
+///
+/// 路由到**代理**的域名不能交给国内上游：实测 `www.google.com.hk` 的
+/// HTTPS(65) 记录会被污染成 `ipv4hint 31.13.94.49`（Facebook 的地址），
+/// 浏览器拿这个提示地址建连，收到的证书和域名对不上，直接报
+/// `ERR_CERT_COMMON_NAME_INVALID`。因此代理域名回 `NODATA`，让客户端退回
+/// A/AAAA（已由代理 DNS 正确解析）；直连域名仍原样转发国内直连上游。
+async fn handle_non_address_query(
+    state: &Arc<AppState>,
+    question: &br_core::dns::DnsQuery,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let resolver = state.dns_resolver_for(&question.domain);
+    if resolver.is_direct_transport() {
+        let reply = relay_dns_direct(state, payload).await;
+        if reply.is_none() {
+            br_core::debug!(
+                "tun udp dns: relay failed for non-address query {} (type {})",
+                question.domain,
+                question.qtype
+            );
+        }
+        return reply;
+    }
+    br_core::debug!(
+        "tun udp dns: {} type {} via proxy answered NODATA (skip polluted domestic reply)",
+        question.domain,
+        question.qtype
+    );
+    Some(br_core::dns::build_nodata_response(question))
 }
 
 /// 把非 A/AAAA 类型的 DNS 查询原样转发到国内直连上游，返回原始应答。
@@ -1130,6 +1176,49 @@ mod tests {
         config.db_enabled = false;
         config.save(&path).expect("save config");
         AppState::new(path).expect("create state")
+    }
+
+    /// 构造一个默认走代理（带一个选中节点）的测试状态。
+    fn proxy_state() -> Arc<AppState> {
+        let path =
+            std::env::temp_dir().join(format!("br-tun-proxy-test-{}.conf", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let node = br_core::config::NodeConfig::parse_uri("trojan://pass@example.com:443")
+            .expect("parse node");
+        let name = node.name.clone();
+        let mut config = br_core::config::Config {
+            listen: "127.0.0.1:0".to_string(),
+            api: "127.0.0.1:0".to_string(),
+            default_action: Action::Proxy,
+            dns_servers: vec!["1.1.1.1".to_string()],
+            ..br_core::config::Config::default()
+        };
+        config.db_enabled = false;
+        config.nodes.push(node);
+        config.selected = Some(name);
+        config.save(&path).expect("save config");
+        AppState::new(path).expect("create state")
+    }
+
+    /// 代理域名的 HTTPS(65) 查询必须回 NODATA，绝不能转发国内上游拿污染记录。
+    #[tokio::test]
+    async fn proxy_https_query_is_answered_with_nodata() {
+        let state = proxy_state();
+        let payload =
+            br_core::dns::build_query("www.google.com.hk", br_core::dns::QTYPE_HTTPS, 0x61)
+                .expect("build query");
+        let question = br_core::dns::parse_question(&payload).expect("parse question");
+        let reply = handle_non_address_query(&state, &question, &payload)
+            .await
+            .expect("nodata reply");
+        // NOERROR + ANCOUNT=0：NODATA。
+        assert_eq!(reply[3] & 0x0f, 0);
+        assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 0);
+        // 问题段的类型仍是 HTTPS，客户端能匹配到自己的查询。
+        assert_eq!(
+            u16::from_be_bytes([reply[reply.len() - 4], reply[reply.len() - 3]]),
+            br_core::dns::QTYPE_HTTPS
+        );
     }
 
     /// 启动一个回显服务器，返回地址。
