@@ -2,6 +2,31 @@
 
 基于 Rust 自研内核 + Android `VpnService` 的代理客户端，支持 arm64-v8a / armeabi-v7a / x86_64。
 
+> 按系统 / 平台选择产物的总览见 [`../README.md`](../README.md)（Windows / Android / OpenWrt / 小米路由器 / 公网服务器）。
+
+## 安装（部署到手机 / 平板）
+
+**产物**：`Up/Android/BOOMRouter.apk`。
+
+| 项目 | 说明 |
+| --- | --- |
+| 系统版本 | Android 7.0（API 24）及以上 |
+| ABI | arm64-v8a / armeabi-v7a / x86_64（模拟器用 x86_64） |
+| 权限 | 首次点「连接代理」时系统弹 **VPN 授权**，必须允许 |
+| 签名 | 统一打包工具 `D:\packageAPK\local-release.keystore`（证书 `CN=LocalAPK`），可覆盖安装旧版 |
+
+```powershell
+# 方式一：adb 安装（手机开启 USB 调试）
+adb install -r Up\Android\BOOMRouter.apk
+
+# 方式二：把 APK 传到手机（微信 / 网盘 / 数据线），在文件管理器里点击安装
+#        需要允许「安装未知来源应用」
+```
+
+装好后：应用启动即拉起内核（不带 TUN），点「连接代理」才建立 VPN 隧道。
+手机（< 600dp）是原生界面，平板 / 桌面（≥ 600dp）是内嵌 Web 面板。
+配置文件位于应用私有目录 `files/BOOMRouter.conf`，可在「设置 → 原始配置」里编辑。
+
 ## 工作方式
 
 1. **应用进程启动即拉起内核**（`BoomingApp` → `BoomingCore.nativeStart`），内核**不带 TUN** 运行：

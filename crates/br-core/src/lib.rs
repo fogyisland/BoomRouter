@@ -16,6 +16,7 @@ pub mod dial;
 pub mod config;
 pub mod db;
 pub mod dns;
+pub mod donate;
 pub mod fakeip;
 pub mod dotenv;
 pub mod error;

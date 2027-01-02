@@ -106,6 +106,7 @@ pub async fn sample_traffic(state: Arc<AppState>) {
     let mut last_up = state.traffic.snapshot().up;
     let mut last_down = state.traffic.snapshot().down;
     let mut last_prune = Instant::now();
+    let mut last_log_prune = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -126,26 +127,84 @@ pub async fn sample_traffic(state: Arc<AppState>) {
             last_prune = Instant::now();
             prune_once(&state);
         }
+        // 日志保留期只有分钟级，必须更频繁地清理：
+        // 按小时清理会让超出保留期的日志在设备上一直堆着。
+        if last_log_prune.elapsed() >= Duration::from_secs(60) {
+            last_log_prune = Instant::now();
+            prune_logs_once(&state);
+        }
     }
 }
 
-/// 按配置的保留天数清理历史记录，返回删除条数。
+/// 按配置的保留期清理历史记录（样本按天、日志按分钟），返回删除条数。
 pub fn prune_once(state: &AppState) -> usize {
     let Some(db) = &state.db else {
         return 0;
     };
     let runtime = state.runtime();
     let days = runtime.config.history_days;
+    let minutes = runtime.config.log_retention_minutes;
+    let max_mb = runtime.config.max_db_mb;
     drop(runtime);
-    let Some(cutoff) = db::retention_ms(days) else {
+    let samples_cutoff = db::retention_ms(days);
+    let logs_cutoff = db::retention_minutes_ms(minutes);
+    let mut removed = 0;
+    if samples_cutoff.is_some() || logs_cutoff.is_some() {
+        match db.prune(samples_cutoff, logs_cutoff) {
+            Ok(stats) => {
+                let total = stats.traffic + stats.latency + stats.logs;
+                if total > 0 {
+                    br_core::info!(
+                        "pruned history older than {days} day(s) / {minutes} minute(s): \
+                         traffic={} latency={} logs={}",
+                        stats.traffic,
+                        stats.latency,
+                        stats.logs
+                    );
+                }
+                removed += total;
+            }
+            Err(error) => {
+                br_core::warn!("history prune failed: {error}");
+            }
+        }
+    }
+    removed += shrink_to_limit(db, max_mb);
+    removed
+}
+
+/// 只清理过期日志（保留期分钟级）并按体积上限回收空间，返回删除条数。
+pub fn prune_logs_once(state: &AppState) -> usize {
+    let Some(db) = &state.db else {
         return 0;
     };
-    match db.prune(cutoff) {
+    let runtime = state.runtime();
+    let minutes = runtime.config.log_retention_minutes;
+    let max_mb = runtime.config.max_db_mb;
+    drop(runtime);
+    let mut removed = 0;
+    if let Some(cutoff) = db::retention_minutes_ms(minutes) {
+        match db.prune_logs(cutoff) {
+            Ok(count) => removed += count,
+            Err(error) => br_core::warn!("log prune failed: {error}"),
+        }
+    }
+    removed += shrink_to_limit(db, max_mb);
+    removed
+}
+
+/// 数据库超出体积上限时回收空间，返回删除条数。
+fn shrink_to_limit(db: &Db, max_mb: u32) -> usize {
+    if max_mb == 0 {
+        return 0;
+    }
+    let limit = i64::from(max_mb) * 1024 * 1024;
+    match db.shrink_to_fit(limit) {
         Ok(stats) => {
             let total = stats.traffic + stats.latency + stats.logs;
             if total > 0 {
                 br_core::info!(
-                    "pruned history older than {days} day(s): traffic={} latency={} logs={}",
+                    "database exceeds {max_mb} MB: reclaimed traffic={} latency={} logs={}",
                     stats.traffic,
                     stats.latency,
                     stats.logs
@@ -154,7 +213,7 @@ pub fn prune_once(state: &AppState) -> usize {
             total
         }
         Err(error) => {
-            br_core::warn!("history prune failed: {error}");
+            br_core::warn!("database shrink failed: {error}");
             0
         }
     }
@@ -342,7 +401,50 @@ pub async fn run_region_probe_round(state: &Arc<AppState>) -> Result<usize> {
         "region probe finished: gemini {gemini_ok}/{total}, antigravity {antigravity_ok}/{total}, \
 chatgpt {chatgpt_ok}/{total}, claude {claude_ok}/{total}, grok {grok_ok}/{total} node(s) usable"
     );
+    // 整轮结果写入数据库（只留最近一轮），并记录写入时刻（用于一小时保留期）。
+    state.mark_region_results(db::now_secs() as u64);
     Ok(total)
+}
+
+/// 地区可用性评估的后台循环：结果保留一小时，过期后自动重新评估。
+///
+/// - 启动时若快照缺失或已过期（超过 [`crate::state::REGION_RESULTS_TTL_SECS`] 秒），
+///   先跑一轮（否则 `node:auto` 没有可用性数据，只能退回全局当前节点）；
+/// - 之后每小时跑一轮；每轮结果整表覆盖写入数据库，重启后一小时内直接复用。
+///
+/// 只在有节点时运行；节点列表变化（订阅刷新）不会清掉已有结果 ——
+/// 节点名相同的记录仍然有效。
+pub async fn region_probe_loop(state: Arc<AppState>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(60));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let runtime = state.runtime();
+        let has_nodes = !runtime.config.nodes.is_empty();
+        drop(runtime);
+        if !has_nodes {
+            continue;
+        }
+        let now = db::now_secs() as u64;
+        let updated = state.region_updated_at();
+        let fresh = updated > 0
+            && now.saturating_sub(updated) < crate::state::REGION_RESULTS_TTL_SECS;
+        if fresh {
+            continue;
+        }
+        // 快照过期（或从未评估过）：跑一轮新的。上一轮失败时每分钟重试一次，
+        // 不会因为一次失败就等到下一小时。
+        let started = Instant::now();
+        match run_region_probe_round(&state).await {
+            Ok(total) => {
+                br_core::info!(
+                    "region probe round finished in {:.1}s ({total} node(s))",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            Err(error) => br_core::warn!("region probe round failed: {error}"),
+        }
+    }
 }
 
 /// 自动测速循环：按 `probe_interval` 定期对所有节点测速。

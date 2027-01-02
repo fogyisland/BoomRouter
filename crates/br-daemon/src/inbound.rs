@@ -176,12 +176,15 @@ async fn handle_connection(
     };
     // 按应用分流：识别发起连接的本地进程。
     let process = client_process_name(&stream, peer);
-    let action = runtime.router.route(&Target {
+    let decision = runtime.router.route_decision(&Target {
         host,
         ip,
         port: target.port,
         process: process.as_deref(),
     });
+    let action = decision.action;
+    // 目标域名所属的内置 AI 服务（规则 `node:auto` 按它对节点做可用性筛选）。
+    let ai_service = host.and_then(br_core::router::ai_service_for_host);
 
     if action == Action::Block {
         reply_failure(&mut stream, &inbound, socks5::REP_NOT_ALLOWED).await;
@@ -217,7 +220,12 @@ async fn handle_connection(
             let mut connected: Option<(String, BoxStream)> = None;
             while exclude.len() < max_attempts {
                 let exclude_refs: Vec<&str> = exclude.iter().map(String::as_str).collect();
-                let Some(node) = state.pick_node(&exclude_refs) else {
+                // 规则第四段指定了节点选择器就按规则挑；否则沿用全局选节点逻辑。
+                let Some(node) = state.pick_node_for_rule(
+                    decision.node.as_ref(),
+                    ai_service,
+                    &exclude_refs,
+                ) else {
                     break;
                 };
                 match outbound::connect(&node, &target.address, target.port, CONNECT_TIMEOUT).await {

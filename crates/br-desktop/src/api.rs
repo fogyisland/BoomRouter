@@ -131,10 +131,22 @@ impl ListenSnapshot {
     }
 }
 
+/// 单个节点某一地址族出口的判定结果（`GET /probe/region` 的 `v6` 字段）。
+#[derive(Debug, Clone, Default)]
+pub struct RegionFamily {
+    pub region: Option<String>,
+    pub gemini: bool,
+    pub antigravity: bool,
+    pub chatgpt: bool,
+    pub claude: bool,
+    pub grok: bool,
+    pub detail: String,
+}
+
 /// 单个节点的地区判定结果（`GET /probe/region`）。
 #[derive(Debug, Clone, Default)]
 pub struct RegionNode {
-    /// 出口国家码（2 位 ISO-3166，如 `SG`）。
+    /// 出口国家码（2 位 ISO-3166，如 `SG`）；**以下字段是 IPv4 出口**的结论。
     pub region: Option<String>,
     /// 是否可用于 Gemini（网页版）。
     pub gemini: bool,
@@ -151,6 +163,10 @@ pub struct RegionNode {
     pub available: bool,
     /// 中文说明。
     pub detail: String,
+    /// IPv6 出口的判定结果；节点没有 IPv6 出口时为 `None`。
+    pub v6: Option<RegionFamily>,
+    /// IPv4 与 IPv6 两族结论是否不同。
+    pub family_diff: bool,
 }
 
 /// 单个云端贡献者节点快照。
@@ -209,6 +225,18 @@ impl RegionSnapshot {
                     continue;
                 }
                 let available = item.bool_field("available").unwrap_or(false);
+                // IPv6 出口：节点没有 IPv6 出口时 daemon 给的是 null。
+                let v6 = item.get("v6").filter(|value| !matches!(value, crate::json::Json::Null)).map(|v6| {
+                    RegionFamily {
+                        region: v6.str_field("region").map(str::to_string),
+                        gemini: v6.bool_field("gemini").unwrap_or(false),
+                        antigravity: v6.bool_field("antigravity").unwrap_or(false),
+                        chatgpt: v6.bool_field("chatgpt").unwrap_or(false),
+                        claude: v6.bool_field("claude").unwrap_or(false),
+                        grok: v6.bool_field("grok").unwrap_or(false),
+                        detail: v6.str_field("detail").unwrap_or("").to_string(),
+                    }
+                });
                 snapshot.nodes.push((
                     node,
                     RegionNode {
@@ -221,6 +249,8 @@ impl RegionSnapshot {
                         grok: item.bool_field("grok").unwrap_or(false),
                         available,
                         detail: item.str_field("detail").unwrap_or("").to_string(),
+                        v6,
+                        family_diff: item.bool_field("family_diff").unwrap_or(false),
                     },
                 ));
             }
@@ -778,8 +808,13 @@ impl DaemonClient {
     }
 
     /// 发起一轮地区可用性探测（`POST /probe/region`，真实 HTTPS 请求）。
+    ///
+    /// 每个节点要跑 IPv4 / IPv6 两族各约 10 个请求，147 个节点可能要几分钟，
+    /// 所以这里用比普通探测更长的超时（与 Web 面板 / 手机端一致：5 分钟）。
     pub async fn probe_region(&self) -> Result<(), String> {
-        self.call("POST", "/probe/region", PROBE_TIMEOUT).await.map(|_| ())
+        self.call("POST", "/probe/region", Duration::from_secs(300))
+            .await
+            .map(|_| ())
     }
 
     /// 地区判定结果（`GET /probe/region`）。

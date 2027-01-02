@@ -7,6 +7,7 @@
   const VIEW_META = {
     overview: ['总览', '运行状态与实时流量'],
     nodes: ['节点', '选择、测速与订阅'],
+    rules: ['规则', '分流规则与节点选择（内置 AI 规则 / 用户规则）'],
     connections: ['活跃连接', '实时 TCP 连接与流量'],
     logs: ['日志', '内存环形缓冲实时日志'],
     settings: ['设置', '系统集成与配置维护'],
@@ -39,10 +40,15 @@
     listen: null,
     bypass: [],
     processRules: [],
+    /// 规则页数据：`GET /rules` 的结果（用户规则 + 内置 AI 规则 + 开关）。
+    rulesData: null,
+    /// 正在编辑的规则：`{kind: 'user'|'ai', index}`；null 表示没有在编辑。
+    ruleEditing: null,
     profiles: [],
     currentProfile: '',
     regionProbe: null,
     regionKey: '',
+    regionMeta: null,
     pool: null,
     poolFormTouched: false,
     startedAt: 0,
@@ -140,7 +146,8 @@
   const tasks = [
     { name: 'status', interval: 3000, run: loadStatus },
     { name: 'stats', interval: 1000, run: loadStats },
-    { name: 'nodes', interval: 5000, run: loadNodes, views: ['nodes'] },
+    { name: 'nodes', interval: 5000, run: loadNodes, views: ['nodes', 'rules'] },
+    { name: 'rules', interval: 8000, run: loadRules, views: ['rules'] },
     { name: 'connections', interval: 1500, run: loadConnections, views: ['connections'] },
     { name: 'logs', interval: 1000, run: loadLogs, views: ['logs', 'overview'] },
     { name: 'region-probe', interval: 8000, run: loadRegionProbe, views: ['nodes', 'overview'] },
@@ -216,6 +223,8 @@
     $('card-counts').textContent = data.nodes + ' / ' + data.rules;
     $('card-gen').textContent = '配置代次 ' + data.generation;
     $('config-info').textContent = '配置：' + data.config + ' · 测速目标 ' + data.probe_target + ' · 订阅间隔 ' + data.sub_interval + 's';
+    const dbSize = $('db-size-state');
+    if (dbSize) dbSize.textContent = '当前占用 ' + fmtBytes(data.db_bytes);
     renderSettingsInfo(data);
     applyPlatform();
     updateUptime();
@@ -235,7 +244,10 @@
       ['配置代次', data.generation],
       ['运行时长', fmtUptime(data.uptime_secs)],
       ['历史数据库', data.db || '(已禁用)'],
+      ['数据库体积', fmtBytes(data.db_bytes)],
       ['保留天数', data.history_days],
+      ['日志保留时长', (data.log_retention_minutes || 0) + ' 分钟'],
+      ['数据库上限', data.max_db_mb ? data.max_db_mb + ' MB' : '不限制'],
       ['测速目标', data.probe_target],
       ['测速间隔 / 超时', data.probe_interval + 's / ' + data.probe_timeout + 's'],
       ['订阅间隔', data.sub_interval + 's'],
@@ -406,6 +418,8 @@
     setInputValue('cfg-api', config.api);
     setInputValue('cfg-dns', (config.dns_servers || []).join(','));
     setInputValue('cfg-dns-domestic', (config.dns_domestic || []).join(','));
+    setInputValue('cfg-log-retention', config.log_retention_minutes);
+    setInputValue('cfg-max-db-mb', config.max_db_mb);
     for (const button of document.querySelectorAll('#cfg-strategy button')) {
       button.classList.toggle('active', button.dataset.value === config.strategy);
     }
@@ -417,6 +431,9 @@
     }
     for (const button of document.querySelectorAll('#cfg-dns-proxy button')) {
       button.classList.toggle('active', button.dataset.value === (config.dns_proxy || 'auto'));
+    }
+    for (const button of document.querySelectorAll('#cfg-egress-family button')) {
+      button.classList.toggle('active', button.dataset.value === (config.egress_family || 'auto'));
     }
   }
 
@@ -447,6 +464,29 @@
       if (result && result.restart_required) restart = true;
     }
     toast(restart ? '已保存（部分字段需重启守护进程生效）' : '已保存');
+    await Promise.all([loadStatus(), loadSettings()]);
+  }
+
+  /** 保存存储设置：日志保留时长（分钟）与数据库体积上限（MB）。 */
+  async function saveStorageSettings() {
+    const minutes = (($('cfg-log-retention') || {}).value || '').trim();
+    const maxMb = (($('cfg-max-db-mb') || {}).value || '').trim();
+    if (minutes === '' || maxMb === '') {
+      toast('请填写日志保留时长与数据库上限（不限制就填 0）', true);
+      return;
+    }
+    const fields = [
+      ['log_retention_minutes', minutes],
+      ['max_db_mb', maxMb],
+    ];
+    for (const [key, value] of fields) {
+      // 失败会抛异常，由 runAction 统一提示。
+      await api(
+        '/config/set?key=' + encodeURIComponent(key) + '&value=' + encodeURIComponent(value),
+        { method: 'POST' },
+      );
+    }
+    toast('已保存存储设置');
     await Promise.all([loadStatus(), loadSettings()]);
   }
 
@@ -492,14 +532,17 @@
       const data = await api('/history/traffic?since_secs=' + (now - (SAMPLE_WINDOW - 1)) + '&until_secs=' + now + '&limit=' + SAMPLE_WINDOW);
       const samples = data.samples || [];
       if (!samples.length || state.traffic.length > 4) return;
-      const map = new Map();
-      for (const row of samples) map.set(Number(row.ts), row);
-      const seeded = [];
-      for (let t = now - (SAMPLE_WINDOW - 1); t <= now; t++) {
-        const row = map.get(t);
-        seeded.push({ up: row ? Number(row.up) : 0, down: row ? Number(row.down) : 0 });
-      }
-      state.traffic = seeded;
+      // 采样表只保留最近一轮，库里最多只有最新一秒那一条。
+      // 只放真实存在的采样点，缺失的秒不再补 0（否则图上会出现一大段假的 0）；
+      // 点数少于窗口时按右对齐绘制，随后由实时样本逐秒补齐。
+      state.traffic = samples
+        .map((row) => ({
+          up: Number(row.up) || 0,
+          down: Number(row.down) || 0,
+          ts: Number(row.ts) || 0,
+        }))
+        .sort((a, b) => a.ts - b.ts)
+        .map((row) => ({ up: row.up, down: row.down }));
       scheduleChart();
     } catch (error) {
       // 历史库可能被禁用，实时样本继续工作即可。
@@ -594,9 +637,355 @@
     ctx.fillText('现在', width - pad.r, pad.t + chartH + 5);
   }
 
+  // ---------- 规则页 ----------
+  /// 读取规则列表（`GET /rules`：用户规则 + 内置 AI 规则 + 开关）。
+  async function loadRules() {
+    const data = await api('/rules');
+    state.rulesData = data;
+    renderRules();
+    renderRuleNodeOptions();
+  }
+
+  /// 刷新规则页的节点下拉选项（选用节点列表里的全部节点名，支持按输入筛选）。
+  function renderRuleNodeOptions() {
+    const select = $('rule-node-select');
+    if (!select) return;
+    const filter = (($('rule-node-filter') || {}).value || '').trim().toLowerCase();
+    const nodes = (state.nodesMeta && state.nodesMeta.nodes) || [];
+    const visible = filter
+      ? nodes.filter((node) => node.name.toLowerCase().includes(filter))
+      : nodes;
+    const key = visible.map((node) => node.name).join('\n');
+    if (select.dataset.optionsKey === key) return;
+    select.dataset.optionsKey = key;
+    const keep = select.value;
+    while (select.options.length > 2) select.remove(2);
+    for (const node of visible) {
+      const option = document.createElement('option');
+      option.value = 'node:' + node.name;
+      option.textContent = '固定：' + node.name;
+      select.appendChild(option);
+    }
+    select.value = keep;
+    if (select.value !== keep) select.value = '';
+  }
+
+  /// 把一条规则文本解析成原始四段（matcher / action / family / node）。
+  function parseRuleParts(text) {
+    const parts = String(text || '').trim().split(/\s+/);
+    const matcher = parts[0] || '';
+    const action = parts[1] || 'proxy';
+    let family = 'auto';
+    let node = '';
+    for (let i = 2; i < parts.length; i += 1) {
+      if (parts[i].startsWith('node:')) {
+        node = parts.slice(i).join(' ');
+        break;
+      }
+      if (['auto', 'ipv4', 'ipv6'].includes(parts[i])) family = parts[i];
+    }
+    return { matcher, action, family, node };
+  }
+
+  /// 把一条规则文本拆成「匹配 / 动作 / 出口 / 节点」四段用于展示。
+  function splitRuleText(text) {
+    const parts = parseRuleParts(text);
+    const family = parts.family === 'auto' ? '自动' : parts.family.toUpperCase();
+    let node = '当前节点';
+    if (parts.node === 'node:auto') node = '自动（可用最快）';
+    else if (parts.node.startsWith('node:')) node = parts.node.slice(5);
+    return { matcher: parts.matcher, action: parts.action, family, node };
+  }
+
+  /// 按规则四段拼出规则文本。
+  function composeRuleText(matcher, action, family, node) {
+    let text = String(matcher || '').trim() + ' ' + (action || 'proxy');
+    if (family && family !== 'auto') text += ' ' + family;
+    if (node) text += ' ' + node;
+    return text;
+  }
+
+  /// 构造编辑行的节点下拉（选项与「添加规则」表单一致，带输入筛选）。
+  function buildRuleNodeSelect(selected) {
+    const wrap = document.createElement('div');
+    wrap.className = 'rule-node-picker';
+    const filter = document.createElement('input');
+    filter.type = 'text';
+    filter.placeholder = '筛选节点…';
+    filter.autocomplete = 'off';
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', '节点选择器');
+    for (const [value, label] of [
+      ['', '跟随全局当前节点'],
+      ['node:auto', '自动挑可用最快节点'],
+    ]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      select.appendChild(option);
+    }
+    const allNodes = (state.nodesMeta && state.nodesMeta.nodes) || [];
+    const renderOptions = () => {
+      const needle = (filter.value || '').trim().toLowerCase();
+      const keep = select.value;
+      while (select.options.length > 2) select.remove(2);
+      for (const node of allNodes) {
+        if (needle && !node.name.toLowerCase().includes(needle)) continue;
+        const option = document.createElement('option');
+        option.value = 'node:' + node.name;
+        option.textContent = '固定：' + node.name;
+        select.appendChild(option);
+      }
+      select.value = keep;
+      if (select.value !== keep) select.value = '';
+    };
+    filter.addEventListener('input', renderOptions);
+    wrap.appendChild(filter);
+    wrap.appendChild(select);
+    // 保存时读回下拉的当前值（与原来的 select 用法兼容）。
+    Object.defineProperty(wrap, 'value', {
+      get: () => select.value,
+      set: (value) => {
+        if (select.value !== value) select.value = value;
+      },
+    });
+    renderOptions();
+    select.value = selected || '';
+    if (select.value !== (selected || '')) select.value = '';
+    return wrap;
+  }
+
+  /// 构造「修改」行：匹配 / 动作 / 出口 / 节点 四个可编辑控件 + 保存 / 取消。
+  function buildRuleEditRow(text, kind, index) {
+    const parts = parseRuleParts(text);
+    const tr = document.createElement('tr');
+    tr.className = 'rule-edit';
+    const matcherInput = document.createElement('input');
+    matcherInput.type = 'text';
+    matcherInput.value = parts.matcher;
+    matcherInput.placeholder = '匹配条件';
+    const actionSelect = document.createElement('select');
+    for (const [value, label] of [['proxy', 'proxy'], ['direct', 'direct'], ['block', 'block']]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      actionSelect.appendChild(option);
+    }
+    actionSelect.value = parts.action;
+    const familySelect = document.createElement('select');
+    for (const [value, label] of [['auto', '自动'], ['ipv4', 'IPv4'], ['ipv6', 'IPv6']]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      familySelect.appendChild(option);
+    }
+    familySelect.value = parts.family;
+    const nodeSelect = buildRuleNodeSelect(parts.node);
+
+    tr.appendChild(cell(String(index + 1), '', '#'));
+    for (const [control, label] of [
+      [matcherInput, '匹配'],
+      [actionSelect, '动作'],
+      [familySelect, '出口'],
+      [nodeSelect, '节点'],
+    ]) {
+      const td = document.createElement('td');
+      td.dataset.label = label;
+      td.appendChild(control);
+      tr.appendChild(td);
+    }
+    const actions = document.createElement('td');
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'primary';
+    save.textContent = '保存';
+    save.dataset.action = 'rule-edit-save';
+    save.dataset.kind = kind;
+    save.dataset.index = String(index);
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = '取消';
+    cancel.dataset.action = 'rule-edit-cancel';
+    actions.appendChild(save);
+    actions.appendChild(cancel);
+    tr.appendChild(actions);
+    // 保存时读回四个控件的当前值（挂在行上，供点击处理取用）。
+    tr.ruleControls = { matcherInput, actionSelect, familySelect, nodeSelect };
+    return tr;
+  }
+
+  /// 规则表的「修改 / 删除」按钮列。
+  function buildRuleActionCell(kind, index) {
+    const td = document.createElement('td');
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.textContent = '修改';
+    edit.dataset.action = 'rule-edit';
+    edit.dataset.kind = kind;
+    edit.dataset.index = String(index);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'danger';
+    remove.textContent = '删除';
+    remove.dataset.action = kind === 'ai' ? 'ai-rule-remove' : 'rule-remove';
+    remove.dataset.index = String(index);
+    td.appendChild(edit);
+    td.appendChild(remove);
+    return td;
+  }
+
+  function renderRules() {
+    const data = state.rulesData;
+    if (!data) return;
+    const toggle = $('ai-rules-toggle');
+    if (toggle) toggle.checked = !!data.ai_rules;
+    const rules = data.rules || [];
+    const countEl = $('rules-count');
+    if (countEl) countEl.textContent = '用户规则 ' + rules.length + ' 条 · 内置 AI 规则 ' +
+      ((data.builtin_ai_rules || []).length) + ' 条（' + (data.ai_rules ? '已启用' : '默认关闭，未启用') + '）';
+    const body = $('rules-body');
+    if (body) {
+      body.replaceChildren();
+      if (!rules.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 6;
+        td.className = 'empty';
+        td.textContent = '暂无用户规则';
+        tr.appendChild(td);
+        body.appendChild(tr);
+      }
+      rules.forEach((text, index) => {
+        const editing = state.ruleEditing && state.ruleEditing.kind === 'user'
+          && state.ruleEditing.index === index;
+        if (editing) {
+          body.appendChild(buildRuleEditRow(text, 'user', index));
+          return;
+        }
+        const row = splitRuleText(text);
+        const tr = document.createElement('tr');
+        for (const [value, label] of [
+          [String(index + 1), '#'],
+          [row.matcher, '匹配'],
+          [row.action, '动作'],
+          [row.family, '出口'],
+          [row.node, '节点'],
+        ]) {
+          const td = cell(value, '', label);
+          if (label === '匹配') td.title = text;
+          tr.appendChild(td);
+        }
+        tr.appendChild(buildRuleActionCell('user', index));
+        body.appendChild(tr);
+      });
+    }
+    const builtinBody = $('builtin-rules-body');
+    if (builtinBody) {
+      builtinBody.replaceChildren();
+      const builtin = data.builtin_ai_rules || [];
+      if (!builtin.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 6;
+        td.className = 'empty';
+        td.textContent = '没有内置 AI 规则';
+        tr.appendChild(td);
+        builtinBody.appendChild(tr);
+      }
+      builtin.forEach((text, index) => {
+        const editing = state.ruleEditing && state.ruleEditing.kind === 'ai'
+          && state.ruleEditing.index === index;
+        if (editing) {
+          builtinBody.appendChild(buildRuleEditRow(text, 'ai', index));
+          return;
+        }
+        const row = splitRuleText(text);
+        const tr = document.createElement('tr');
+        for (const [value, label] of [
+          [String(index + 1), '#'],
+          [row.matcher, '匹配'],
+          [row.action, '动作'],
+          [row.family, '出口'],
+          [row.node, '节点'],
+        ]) {
+          tr.appendChild(cell(value, '', label, text));
+        }
+        tr.appendChild(buildRuleActionCell('ai', index));
+        builtinBody.appendChild(tr);
+      });
+    }
+  }
+
+  async function addRule() {
+    const matcher = (($('rule-matcher-input') || {}).value || '').trim();
+    if (!matcher) { toast('请输入匹配条件（如 domain:claude.ai）'); return; }
+    const action = ($('rule-action-select') || {}).value || 'proxy';
+    const family = ($('rule-family-select') || {}).value || 'auto';
+    const node = ($('rule-node-select') || {}).value || '';
+    const text = composeRuleText(matcher, action, family, node);
+    await api('/rules/add?text=' + encodeURIComponent(text), { method: 'POST' });
+    $('rule-matcher-input').value = '';
+    toast('规则已添加：' + text);
+    await loadRules();
+  }
+
+  async function removeRule(index) {
+    await api('/rules/remove?index=' + encodeURIComponent(String(index + 1)), { method: 'POST' });
+    toast('规则已删除');
+    await loadRules();
+  }
+
+  /// 进入某条规则的编辑态（用户规则 kind='user' / 内置 AI 规则 kind='ai'）。
+  function beginRuleEdit(kind, index) {
+    state.ruleEditing = { kind, index };
+    renderRules();
+  }
+
+  function cancelRuleEdit() {
+    state.ruleEditing = null;
+    renderRules();
+  }
+
+  /// 保存编辑中的规则：按四个控件当前值拼出规则文本并调用对应接口。
+  async function saveRuleEdit(button) {
+    const kind = button.dataset.kind === 'ai' ? 'ai' : 'user';
+    const index = Number(button.dataset.index);
+    const row = button.closest('tr');
+    const controls = row && row.ruleControls;
+    if (!controls) return;
+    const matcher = (controls.matcherInput.value || '').trim();
+    if (!matcher) { toast('请输入匹配条件（如 domain:claude.ai）', true); return; }
+    const text = composeRuleText(
+      matcher,
+      controls.actionSelect.value,
+      controls.familySelect.value,
+      controls.nodeSelect.value,
+    );
+    const prefix = kind === 'ai' ? '/rules/ai/update' : '/rules/update';
+    await api(prefix + '?index=' + encodeURIComponent(String(index + 1)) +
+      '&text=' + encodeURIComponent(text), { method: 'POST' });
+    state.ruleEditing = null;
+    toast('规则已修改：' + text);
+    await loadRules();
+  }
+
+  /// 删除一条内置 AI 规则。
+  async function removeAiRule(index) {
+    await api('/rules/ai/remove?index=' + encodeURIComponent(String(index + 1)), { method: 'POST' });
+    toast('内置 AI 规则已删除');
+    await loadRules();
+  }
+
+  async function toggleAiRules(enabled) {
+    await api('/config/set?key=ai_rules&value=' + (enabled ? 'on' : 'off'), { method: 'POST' });
+    toast(enabled ? '已启用内置 AI 规则' : '已关闭内置 AI 规则');
+    await loadRules();
+  }
+
   // ---------- 节点 ----------
   // AI 服务地区评估结果（GET /probe/region）：逐节点模拟连接后得到的
   // 「出口地区 + Gemini/Antigravity/ChatGPT/Claude/Grok 可用性」，只展示不再重算。
+  // 结果保留一小时（`updated_at` + `ttl_secs`），过期后后台任务会自动重新评估。
   async function loadRegionProbe() {
     const data = await api('/probe/region');
     const list = (data && data.nodes) || [];
@@ -604,16 +993,32 @@
     for (const item of list) {
       if (item && item.node) map[item.node] = item;
     }
-    const key = JSON.stringify(map);
+    const updatedAt = Number(data && data.updated_at) || 0;
+    const ttl = Number(data && data.ttl_secs) || 0;
+    const meta = { updatedAt, ttl };
+    const key = JSON.stringify(map) + '|' + updatedAt;
     if (key === state.regionKey) return;
     state.regionKey = key;
     state.regionProbe = map;
+    state.regionMeta = meta;
     renderGeminiCard();
     state.nodesKey = '';
     renderNodes();
   }
 
+  /// 把评估时间显示成「x 分钟前」，用于卡片副标题。
+  function formatRegionAge(updatedAt, ttl) {
+    if (!updatedAt) return '尚未评估';
+    const age = Math.max(0, Math.floor(Date.now() / 1000) - updatedAt);
+    if (age < 60) return '刚刚评估';
+    if (age < 3600) return Math.floor(age / 60) + ' 分钟前评估';
+    const hours = Math.floor(age / 3600);
+    if (ttl > 0 && age > ttl) return hours + ' 小时前评估（已过期，稍后自动重评）';
+    return hours + ' 小时前评估';
+  }
+
   // AI 服务评估汇总（总览卡片）：Gemini/AG 与 ChatGPT/Claude/Grok 一起展示可用节点数。
+  // 同一节点的 IPv4 / IPv6 出口常在不同地区，卡片里把两族分开计数。
   function renderGeminiCard() {
     const el = $('card-gemini');
     const sub = $('card-gemini-sub');
@@ -631,33 +1036,60 @@
     const claude = list.filter((info) => info.claude).length;
     const grok = list.filter((info) => info.grok).length;
     el.textContent = 'Gemini ' + gemini + '/' + total + ' · AG ' + antigravity + '/' + total;
-    if (sub) {
-      sub.textContent =
-        '已评估 ' + total + ' 个节点 · ChatGPT ' + chatgpt + '/' + total +
-        ' · Claude ' + claude + '/' + total + ' · Grok ' + grok + '/' + total;
+    const v6List = list.filter((info) => info.v6);
+    let line = '已评估 ' + total + ' 个节点 · ChatGPT ' + chatgpt + '/' + total +
+      ' · Claude ' + claude + '/' + total + ' · Grok ' + grok + '/' + total;
+    if (v6List.length) {
+      const v6gemini = v6List.filter((info) => info.v6.gemini).length;
+      const v6ag = v6List.filter((info) => info.v6.antigravity).length;
+      const v6claude = v6List.filter((info) => info.v6.claude).length;
+      line += ' ｜ IPv6 出口 ' + v6List.length + ' 个：Gemini ' + v6gemini + '/' + v6List.length +
+        ' · AG ' + v6ag + '/' + v6List.length + ' · Claude ' + v6claude + '/' + v6List.length;
+    } else {
+      line += ' ｜ 无 IPv6 出口';
     }
+    const diff = list.filter((info) => info.family_diff).length;
+    if (diff) line += ' · 两族结论不同 ' + diff + ' 个节点';
+    if (state.regionMeta) {
+      line += ' · ' + formatRegionAge(state.regionMeta.updatedAt, state.regionMeta.ttl);
+    }
+    if (sub) sub.textContent = line;
   }
 
   // 节点行的 Gemini / Antigravity 地区评估单元格（含悬停说明）。
   // 单元格文本：G✓ A✓ 地区码（G=Gemini，A=Antigravity，✓ 可用 / ✗ 不可用）。
+  // 同一节点的 IPv4 / IPv6 出口常在不同地区（结论也会不同），v6 存在且与 v4
+  // 不一致时追加一段 `| v6 G✓ A✗ JP`，一眼能看出两族结论差异。
   function geminiCell(node) {
     const info = state.regionProbe && state.regionProbe[node.name];
     if (!info) {
       return { text: '-', title: '尚未评估：点击「AI 可用性评估」逐节点模拟连接判定' };
     }
-    const region = info.region || '??';
-    const detail = info.detail ? ' · ' + info.detail : '';
     const mark = (ok) => (ok ? '✓' : '✗');
-    const text = 'G' + mark(info.gemini) + ' A' + mark(info.antigravity) + ' ' + region;
-    const title =
-      '出口 ' + region +
+    const region = info.region || '??';
+    const v4 = 'G' + mark(info.gemini) + ' A' + mark(info.antigravity) + ' ' + region;
+    const v6 = info.v6;
+    let text = v4;
+    let title =
+      'IPv4 出口 ' + region +
       ' · Gemini ' + (info.gemini ? '可用' : '不可用') +
-      ' · Antigravity ' + (info.antigravity ? '可用' : '不可用') +
-      detail;
+      ' · Antigravity ' + (info.antigravity ? '可用' : '不可用');
+    if (v6) {
+      const v6region = v6.region || '??';
+      const v6text = 'G' + mark(v6.gemini) + ' A' + mark(v6.antigravity) + ' ' + v6region;
+      title += ' ｜ IPv6 出口 ' + v6region +
+        ' · Gemini ' + (v6.gemini ? '可用' : '不可用') +
+        ' · Antigravity ' + (v6.antigravity ? '可用' : '不可用');
+      if (info.family_diff) text = v4 + ' | v6 ' + v6text;
+    } else {
+      title += ' ｜ 无 IPv6 出口';
+    }
+    if (info.detail) title += ' · ' + info.detail;
     return { text, title };
   }
 
   // ChatGPT / Claude / Grok 单元格：✓ 可用 / ✗ 不可用，悬停看判定依据。
+  // 两族结论不同时写成 `v4/v6`（如 `✓/✗` = IPv4 可用、IPv6 不可用）。
   function serviceCell(node, key, label) {
     const info = state.regionProbe && state.regionProbe[node.name];
     if (!info) {
@@ -665,17 +1097,28 @@
     }
     const ok = !!info[key];
     const region = info.region || '??';
-    const detail = info.detail ? ' · ' + info.detail : '';
-    return {
-      text: ok ? '✓' : '✗',
-      title: '出口 ' + region + ' · ' + label + ' ' + (ok ? '可用' : '不可用') + detail,
-    };
+    const mark = (value) => (value ? '✓' : '✗');
+    let text = mark(ok);
+    let title = 'IPv4 出口 ' + region + ' · ' + label + ' ' + (ok ? '可用' : '不可用');
+    const v6 = info.v6;
+    if (v6) {
+      const v6region = v6.region || '??';
+      title += ' ｜ IPv6 出口 ' + v6region + ' · ' + label + ' ' + (v6[key] ? '可用' : '不可用');
+      // 只有该服务在两族上结论不同时才写成 `✓/✗`（v4/v6）；相同就只写一个符号。
+      if (!!v6[key] !== ok) text = mark(ok) + '/' + mark(!!v6[key]);
+    } else {
+      title += ' ｜ 无 IPv6 出口';
+    }
+    if (info.detail) title += ' · ' + info.detail;
+    return { text, title };
   }
 
   async function loadNodes() {
     const data = await api('/nodes');
     state.nodesMeta = data;
     renderNodes();
+    // 规则页的节点下拉选项依赖节点名列表。
+    renderRuleNodeOptions();
     // 订阅来源列表（节点页的「订阅管理」）。
     try {
       const subs = await api('/subscriptions');
@@ -775,7 +1218,7 @@
     if (!nodes.length) {
       const tr = document.createElement('tr');
       const td = cell(allNodes.length ? '没有匹配的节点' : '尚未配置节点', 'empty');
-      td.colSpan = 11;
+      td.colSpan = 12;
       tr.appendChild(td);
       body.replaceChildren(tr);
       return;
@@ -791,7 +1234,7 @@
       tr.append(
         cell(node.name + (node.effective ? ' ★' : ''), '', '名称'),
         cell(node.server + ':' + node.port, 'mono', '地址'),
-        cell((node.protocol || '-') + ' / ' + node.transport + ' / ' + node.security + (node.flow ? ' / ' + node.flow : ''), 'mono', '协议'),
+        cell((node.protocol || '-') + ' / ' + node.transport + ' / ' + node.security + (node.flow ? ' / ' + node.flow : ''), 'mono proto', '协议'),
         cell(node.latency_ms != null ? Number(node.latency_ms).toFixed(1) + ' ms' : '-', 'num', '延迟'),
         cell(gemini.text, 'num', 'Gemini / AG', gemini.title),
         cell(chatgpt.text, 'num', 'ChatGPT', chatgpt.title),
@@ -810,6 +1253,22 @@
       }
       statusTd.appendChild(pill);
       tr.append(statusTd, cell(node.last_error || '-', 'err', '错误'));
+      // 出口地址族：按节点覆盖（自动 = 跟随全局设置）。
+      const egressTd = document.createElement('td');
+      egressTd.dataset.label = '出口';
+      const egressSel = document.createElement('select');
+      egressSel.className = 'egress-select';
+      egressSel.title = '该节点的出站地址族：自动 = 跟随全局设置；IPv6 = 流量从节点的 IPv6 出口出去（出口 IP 的地区随之改变）';
+      for (const [value, label] of [['auto', '自动'], ['ipv4', 'IPv4'], ['ipv6', 'IPv6']]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        if (value === (node.egress_set || 'auto')) option.selected = true;
+        egressSel.appendChild(option);
+      }
+      egressSel.dataset.nodeEgress = node.name;
+      egressTd.appendChild(egressSel);
+      tr.appendChild(egressTd);
       const actionTd = document.createElement('td');
       actionTd.className = 'actions-cell';
       const wrap = document.createElement('div');
@@ -1323,6 +1782,10 @@
     state.connectionsKey = '';
     tick(true);
     if (view === 'overview') scheduleChart();
+    // 规则页需要规则列表与节点名（节点下拉选项）。
+    if (view === 'rules') {
+      loadRules().catch((error) => toast(error.message, true));
+    }
     // 设置页需要配置与档案数据。
     if (view === 'settings') {
       loadIntegration().catch((error) => toast(error.message, true));
@@ -1363,6 +1826,22 @@
     toast('已删除节点：' + name);
     state.nodesKey = '';
     await Promise.all([loadNodes(), loadStatus()]);
+  }
+
+  // 设置某个节点的出站地址族（自动 = 跟随全局设置）。
+  async function setNodeEgress(name, family) {
+    const labels = { auto: '自动', ipv4: 'IPv4', ipv6: 'IPv6' };
+    try {
+      await api(
+        '/config/set?key=node_egress&value=' + encodeURIComponent(family + ' ' + name),
+        { method: 'POST' },
+      );
+      toast(`${name}：出口地址族 → ${labels[family] || family}`);
+    } catch (error) {
+      toast('设置出口地址族失败：' + (error && error.message ? error.message : error), true);
+    }
+    state.nodesKey = '';
+    await loadNodes();
   }
 
   const ACTIONS = {
@@ -1508,6 +1987,9 @@
     async 'bypass-add'() {
       await addBypassEntry();
     },
+    async 'rule-add'() {
+      await addRule();
+    },
     async 'bypass-save'() {
       await saveBypass();
     },
@@ -1575,6 +2057,9 @@
     async 'cfg-save'() {
       await saveBasicConfig();
     },
+    async 'log-save'() {
+      await saveStorageSettings();
+    },
     async 'cfg-strategy'() {
       // 由按钮自身的 active 状态决定目标值（在点击处理里切换）。
       const button = document.querySelector('#cfg-strategy button.active');
@@ -1615,6 +2100,18 @@
       );
       const mode = (result && result.dns_proxy) || button.dataset.value;
       toast('DNS 查询：' + (labels[mode] || mode));
+      await loadSettings();
+    },
+    async 'cfg-egress-family'() {
+      const button = document.querySelector('#cfg-egress-family button.active');
+      if (!button) return;
+      const labels = { auto: '自动', ipv4: 'IPv4', ipv6: 'IPv6' };
+      const result = await api(
+        '/config/set?key=egress_family&value=' + encodeURIComponent(button.dataset.value),
+        { method: 'POST' },
+      );
+      const family = (result && result.egress_family) || button.dataset.value;
+      toast('出口地址族：' + (labels[family] || family));
       await loadSettings();
     },
     async 'raw-toggle'() {
@@ -1707,6 +2204,26 @@
         withButtonLock(button, () => removeBypassEntry(Number(button.dataset.index)));
         return;
       }
+      if (button.dataset.action === 'rule-remove') {
+        withButtonLock(button, () => removeRule(Number(button.dataset.index)));
+        return;
+      }
+      if (button.dataset.action === 'ai-rule-remove') {
+        withButtonLock(button, () => removeAiRule(Number(button.dataset.index)));
+        return;
+      }
+      if (button.dataset.action === 'rule-edit') {
+        beginRuleEdit(button.dataset.kind === 'ai' ? 'ai' : 'user', Number(button.dataset.index));
+        return;
+      }
+      if (button.dataset.action === 'rule-edit-save') {
+        withButtonLock(button, () => saveRuleEdit(button));
+        return;
+      }
+      if (button.dataset.action === 'rule-edit-cancel') {
+        cancelRuleEdit();
+        return;
+      }
       if (button.dataset.action === 'sub-remove') {
         withButtonLock(button, () => removeSubscription(button.dataset.url || ''));
         return;
@@ -1720,7 +2237,8 @@
         return;
       }
       if (button.dataset.action === 'cfg-strategy' || button.dataset.action === 'cfg-tun'
-        || button.dataset.action === 'cfg-mode' || button.dataset.action === 'cfg-dns-proxy') {
+        || button.dataset.action === 'cfg-mode' || button.dataset.action === 'cfg-dns-proxy'
+        || button.dataset.action === 'cfg-egress-family') {
         // 分段控件：先切换高亮，再执行动作（动作读取高亮项作为目标值）。
         const group = button.parentElement;
         if (group) {
@@ -1744,6 +2262,7 @@
       $('token-input').value = '';
       toast('令牌已保存');
       tick(true);
+      loadDonateQr();
     });
     $('token-input').addEventListener('keydown', (event) => {
       if (event.key === 'Enter') $('btn-token').click();
@@ -1753,6 +2272,7 @@
       ['process-input', 'process-add'],
       ['profile-input', 'profile-save'],
       ['node-uri-input', 'node-add'],
+      ['rule-matcher-input', 'rule-add'],
     ]) {
       const el = $(inputId);
       if (el) {
@@ -1767,6 +2287,11 @@
     }
 
     $('node-filter').addEventListener('input', renderNodes);
+    // 规则页的节点下拉筛选：输入即过滤选项（输入框为空时恢复全部节点）。
+    const ruleNodeFilter = $('rule-node-filter');
+    if (ruleNodeFilter) {
+      ruleNodeFilter.addEventListener('input', renderRuleNodeOptions);
+    }
   const appFilter = $('app-filter');
   if (appFilter) appFilter.addEventListener('input', renderAppRules);
     const sortBtn = $('btn-sort-speed');
@@ -1786,12 +2311,22 @@
       logFilterTimer = setTimeout(renderLogsAll, 150);
     });
     $('log-live').addEventListener('change', () => { if ($('log-live').checked) tick(true); });
+    // 节点表里的「出口地址族」下拉：改动即热生效（只影响该节点）。
+    document.addEventListener('change', (event) => {
+      const select = event.target.closest('select[data-node-egress]');
+      if (select) {
+        setNodeEgress(select.dataset.nodeEgress, select.value);
+        return;
+      }
+      const aiToggle = event.target.closest('#ai-rules-toggle');
+      if (aiToggle) toggleAiRules(aiToggle.checked);
+    });
 
     document.addEventListener('keydown', (event) => {
       const tag = (event.target && event.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.ctrlKey || event.metaKey || event.altKey) return;
-      const views = ['overview', 'nodes', 'connections', 'logs', 'settings', 'help', 'about'];
-      if (event.key >= '1' && event.key <= '7') { switchView(views[Number(event.key) - 1]); return; }
+      const views = ['overview', 'nodes', 'rules', 'connections', 'logs', 'settings', 'help', 'about'];
+      if (event.key >= '1' && event.key <= views.length) { switchView(views[Number(event.key) - 1]); return; }
       if (event.key === 't' || event.key === 'T') { toggleTheme(); return; }
       if (event.key === 'r' || event.key === 'R') { tick(true); toast('已刷新'); return; }
       if (event.key === '/') {
@@ -1807,6 +2342,34 @@
       new ResizeObserver(scheduleChart).observe(document.querySelector('.chart-wrap'));
     } else {
       window.addEventListener('resize', scheduleChart);
+    }
+  }
+
+  // ---------- 赞赏收款码 ----------
+  // 收款码在守护进程里只以密文保存，接口需要令牌；这里带 Authorization 头取回 PNG，
+  // 再用 blob URL 交给 <img>。不把地址写进 HTML，否则会绕过令牌直接暴露图片。
+  async function loadDonateQr() {
+    const img = $('donate-qr');
+    const hint = $('donate-qr-hint');
+    if (!img || !hint) return;
+    const headers = {};
+    if (state.token) headers.Authorization = 'Bearer ' + state.token;
+    try {
+      const resp = await fetch('/ui/wechat-pay.png', { headers, cache: 'no-store' });
+      if (resp.status === 401) {
+        hint.textContent = '需要访问令牌：请在上方输入 api_token 后重试。';
+        return;
+      }
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const previous = img.dataset.objectUrl;
+      img.dataset.objectUrl = url;
+      img.src = url;
+      if (previous) URL.revokeObjectURL(previous);
+      hint.textContent = '微信扫一扫左侧收款码';
+    } catch (error) {
+      hint.textContent = '收款码加载失败：' + (error && error.message ? error.message : error);
     }
   }
 
@@ -1829,6 +2392,7 @@
     }
     bindEvents();
     renderMiniLogs();
+    loadDonateQr();
     tick(true);
     seedTraffic();
     setInterval(() => tick(false), 1000);

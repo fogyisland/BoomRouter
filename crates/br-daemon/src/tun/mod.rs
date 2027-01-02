@@ -15,7 +15,7 @@ use br_core::fakeip::FakeIpPool;
 use br_core::error::{Error, Result};
 use br_core::outbound::{self, BoxStream};
 use br_core::protocol::address::Address;
-use br_core::router::{Action, Target};
+use br_core::router::{Action, AddressForm, Decision, Target};
 use br_core::tun::packet::{tcp_flags, IpPacket, IpProtocol, TcpSegment};
 use br_core::tun::tcp::TcpFlow;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -67,11 +67,42 @@ const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// DNS 解析结果（IP → 域名）的有效期：超过就当没解析过。
 const DOMAIN_MAP_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// DNS 劫持记录表：IP → (域名, 记录时间)。
+/// DNS 劫持记录表：IP → 解析记录。
 ///
 /// TUN 里的包只有 IP 没有域名，DNS 劫持解析成功时记下「IP → 域名」，
 /// 建连时反查域名，域名类规则（国内域名直连等）在 TUN 下同样生效。
-type DnsDomainMap = Arc<Mutex<HashMap<IpAddr, (String, std::time::Instant)>>>;
+type DnsDomainMap = Arc<Mutex<HashMap<IpAddr, DnsRecord>>>;
+
+/// 一条 DNS 解析记录。
+#[derive(Debug, Clone)]
+struct DnsRecord {
+    /// 解析出的域名。
+    domain: String,
+    /// 是否经**代理通道**解析：境外视角的地址，与节点自行解析同源，可信；
+    /// 直连通道解析出的地址可能已被污染。
+    via_proxy: bool,
+    /// 同一域名的**另一族**地址（如客户端拿的是 A，这里存 AAAA）。
+    ///
+    /// 出站换族用：客户端连的是 IPv4，强制 IPv6 出口时把目标换成这个地址，
+    /// 节点就会从自己的 IPv6 出口连接目标（出口 IP 的地区随之改变）。
+    /// 该族没有记录时为 `None`（目标只有单族地址，无法换族）。
+    alt: Option<IpAddr>,
+    /// 记录时间（用于有效期判定）。
+    at: std::time::Instant,
+}
+
+/// 目标地址反查出的域名信息。
+#[derive(Debug, Clone)]
+struct TargetDomain {
+    /// 域名。
+    domain: String,
+    /// 该地址是否经代理通道解析得出。
+    via_proxy: bool,
+    /// 该地址是否 fake-ip（没有对应的真实地址，出站只能用域名）。
+    is_fake: bool,
+    /// 同一域名的另一族地址（见 [`DnsRecord::alt`]）。
+    alt: Option<IpAddr>,
+}
 
 /// TUN 服务。
 pub struct TunService {
@@ -320,11 +351,13 @@ impl TunService {
 }
 
 /// 反查目标地址对应的域名：fake-ip 优先，其次 DNS 解析时记下的映射（带有效期）。
-fn domain_for(
+///
+/// 解析通道（代理 / 直连）一并带出：出站时据此决定是「用地址」还是「用域名」。
+fn domain_info_for(
     fakeip: &Option<Arc<Mutex<FakeIpPool>>>,
     dns_domains: &DnsDomainMap,
     ip: IpAddr,
-) -> Option<String> {
+) -> Option<TargetDomain> {
     if let Some(pool) = fakeip {
         if let IpAddr::V4(address) = ip {
             let guard = match pool.lock() {
@@ -332,7 +365,12 @@ fn domain_for(
                 Err(poisoned) => poisoned.into_inner(),
             };
             if let Some(domain) = guard.lookup(address) {
-                return Some(domain.to_string());
+                return Some(TargetDomain {
+                    domain: domain.to_string(),
+                    via_proxy: true,
+                    is_fake: true,
+                    alt: None,
+                });
             }
         }
     }
@@ -342,8 +380,128 @@ fn domain_for(
     };
     // 顺带清掉过期条目，避免表无限增长。
     let now = std::time::Instant::now();
-    guard.retain(|_, (_, at)| now.duration_since(*at) < DOMAIN_MAP_TTL);
-    guard.get(&ip).map(|(domain, _)| domain.clone())
+    guard.retain(|_, record| now.duration_since(record.at) < DOMAIN_MAP_TTL);
+    guard.get(&ip).map(|record| TargetDomain {
+        domain: record.domain.clone(),
+        via_proxy: record.via_proxy,
+        is_fake: false,
+        alt: record.alt,
+    })
+}
+
+/// 判断某个地址族能否对外暴露（DNS 应答时用）。
+///
+/// **只看客户端侧的承载能力，不看出站地址族** —— 两者是解耦的：
+/// 规则第三段（`ipv4` / `ipv6`）与全局 `egress_family` 决定的是**出口**地址族
+/// （节点用哪个族去连目标，决定出口 IP 落在哪个地区），
+/// 与客户端拿什么地址来连无关。早期版本在 DNS 层也按规则过滤地址族，
+/// 结果是「规则写 ipv6 + 客户端只有 IPv4」时域名**完全解析不出来**。
+///
+/// - 直连域名：不受 TUN 承载能力限制 —— 直连流量走物理网卡，IPv6 本来就能出去；
+/// - 代理域名：TUN 承载不了 IPv6 时**不能**暴露 AAAA，
+///   否则客户端会拿 IPv6 地址走路由器原生 IPv6，整个绕开隧道。
+fn dns_family_allowed(tun_ipv6: bool, action: Action, want_ipv6: bool) -> bool {
+    if action != Action::Proxy {
+        return true;
+    }
+    tun_ipv6 || !want_ipv6
+}
+
+/// 构造交给远端节点的出站地址。
+///
+/// **客户端侧与出口侧是解耦的两件事**：
+/// - 客户端侧：客户端用什么地址族连进来（IPv4-only 局域网就是 IPv4）；
+/// - 出口侧：节点用哪个地址族去连目标 —— 这才决定**出口 IP 落在哪个地区**。
+///
+/// `egress` 是**生效的**出站地址族：按节点覆盖优先、没有覆盖时用全局设置。
+/// 要求 IPv6 出口时，即使客户端连的是 IPv4，
+/// 也把目标换成该域名的 IPv6 地址（`TargetDomain::alt`，DNS 应答时记下），
+/// 节点于是从自己的 IPv6 出口出去 —— 同一个节点 IPv4 出口在坏区、
+/// IPv6 出口在支持区时，这正是需要的转换。
+///
+/// **不能无条件把域名交给节点重新解析**：节点会按自己的偏好挑地址族（多半是 AAAA），
+/// 客户端选定的 IPv4 就此被改写成 IPv6 —— 出口 IP 随之漂移，
+/// 按出口 IP 判定的服务（地域限制）给出的结论与预期不符。
+///
+/// - fake-ip 目标：没有真实地址可用，只能把域名交给节点在境外解析；
+/// - 代理通道解析出的地址：与节点自行解析同源，直接用地址即可**保留客户端选定的地址族**；
+/// - 直连通道解析出的地址：可能被污染，仍然把域名交给节点在境外解析；
+/// - 规则强制了地址族：规则优先于按节点设置与全局设置 ——
+///   用户点名要某一族，就按那一族走；换族时同样用**已记录的另一族地址**，
+///   没有可信记录才退回域名交给节点解析。
+fn upstream_address(
+    info: Option<&TargetDomain>,
+    target_ip: IpAddr,
+    form: AddressForm,
+    egress: AddressForm,
+) -> Address {
+    let Some(info) = info else {
+        // 客户端用了自己的解析结果，守护进程不知道域名：只能把地址本身交给节点。
+        return Address::Ip(target_ip);
+    };
+    if info.is_fake {
+        return Address::Domain(info.domain.clone());
+    }
+    match form {
+        // 规则没写地址族：看生效的出站地址族（按节点覆盖优先，否则全局）。
+        AddressForm::Auto => match egress {
+            // 都没指定：保留客户端选定的地址族。
+            AddressForm::Auto => same_family_address(info, target_ip),
+            // 要求 IPv4 出口：目标已经是 IPv4 就用它，否则换族。
+            AddressForm::IPv4 => match target_ip {
+                IpAddr::V4(_) => same_family_address(info, target_ip),
+                IpAddr::V6(_) => swapped_address(info, false),
+            },
+            // 要求 IPv6 出口：目标已经是 IPv6 就用它，否则换族（IPv4 → IPv6）。
+            AddressForm::IPv6 => match target_ip {
+                IpAddr::V6(_) => same_family_address(info, target_ip),
+                IpAddr::V4(_) => swapped_address(info, true),
+            },
+        },
+        // 规则显式指定了地址族：按规则走（规则覆盖按节点设置与全局设置，
+        // 同时也覆盖防污染判断 —— 用户点名要某一族，就按那一族走）。
+        AddressForm::IPv4 => match target_ip {
+            IpAddr::V4(_) => Address::Ip(target_ip),
+            // 客户端连的是 IPv6 而规则要求 IPv4：换成同域名的 A 记录。
+            IpAddr::V6(_) => swapped_address(info, false),
+        },
+        AddressForm::IPv6 => match target_ip {
+            IpAddr::V6(_) => Address::Ip(target_ip),
+            // 客户端连的是 IPv4 而规则要求 IPv6：换成同域名的 AAAA 记录 ——
+            // 记录里没有就退回域名，由节点在境外解析（多半挑 AAAA）。
+            IpAddr::V4(_) => swapped_address(info, true),
+        },
+    }
+}
+
+/// 目标地址族与要求一致时的出站地址。
+///
+/// 代理通道解析出的地址可信（境外视角、与节点自行解析同源），直接用地址；
+/// 直连通道解析出的地址可能已被污染，交给节点在境外解析更稳。
+fn same_family_address(info: &TargetDomain, target_ip: IpAddr) -> Address {
+    if info.via_proxy {
+        Address::Ip(target_ip)
+    } else {
+        Address::Domain(info.domain.clone())
+    }
+}
+
+/// 换族出站：把目标换成同一域名的另一族地址。
+///
+/// 只有**代理通道解析**的记录才可信（境外视角，未污染）；
+/// 直连通道解析出的另一族地址可能已被污染，宁可把域名交给节点在境外解析。
+///
+/// 换不到（目标只有单族地址，或没有可信记录）时退回域名：
+/// 由节点在境外自行解析，多半会挑 AAAA —— 仍然是想要的出口族。
+fn swapped_address(info: &TargetDomain, want_v6: bool) -> Address {
+    if info.via_proxy {
+        if let Some(alt) = info.alt {
+            if alt.is_ipv6() == want_v6 {
+                return Address::Ip(alt);
+            }
+        }
+    }
+    Address::Domain(info.domain.clone())
 }
 
 /// 不可路由的目标（0.0.0.0/8、::）：连接只会挂到系统超时，直接复位。
@@ -354,6 +512,41 @@ fn is_unroutable_target(address: IpAddr) -> bool {
     }
 }
 
+/// 建连结果：上游流 + 面板展示用的连接信息。
+struct TunUpstream {
+    reader: tokio::io::ReadHalf<BoxStream>,
+    writer: tokio::io::WriteHalf<BoxStream>,
+    /// 路由动作（`direct` / `proxy`）。
+    action: &'static str,
+    /// 路由标签（直连为 `direct`，代理为节点名）。
+    route: String,
+    /// 目标展示串（域名:端口 或 IP:端口）。
+    target: String,
+    /// 发起连接的本地进程名（仅 Windows，可能为空）。
+    process: Option<String>,
+}
+
+/// 活跃连接表守卫：连接结束（正常或提前返回）时从表中移除。
+struct TunConnectionGuard {
+    state: Arc<AppState>,
+    id: u64,
+}
+
+impl TunConnectionGuard {
+    fn new(state: &Arc<AppState>, id: u64) -> Self {
+        Self {
+            state: state.clone(),
+            id,
+        }
+    }
+}
+
+impl Drop for TunConnectionGuard {
+    fn drop(&mut self) {
+        self.state.unregister_connection(self.id);
+    }
+}
+
 /// 建立到上游的 TCP 连接（走代理或直连），在 Windows 下反查本地进程名以支持 `process:` 规则。
 async fn connect_tcp_upstream(
     state: &Arc<AppState>,
@@ -361,45 +554,61 @@ async fn connect_tcp_upstream(
     dns_domains: &DnsDomainMap,
     source: SocketAddr,
     target: SocketAddr,
-) -> Result<(tokio::io::ReadHalf<BoxStream>, tokio::io::WriteHalf<BoxStream>)> {
+) -> Result<TunUpstream> {
     // 目标是假地址或 DNS 解析过的地址时还原成域名 ——
-    // 路由能按域名匹配（国内域名直连），出站也用域名（节点境外解析）。
-    let domain = domain_for(fakeip, dns_domains, target.ip());
+    // 路由能按域名匹配（国内域名直连），出站时再决定用地址还是用域名。
+    let domain = domain_info_for(fakeip, dns_domains, target.ip());
     let process = lookup_tun_process(source, target).await;
     let runtime = state.runtime();
     // 本机 / 保留地址（0.0.0.0、局域网段）一律直连：
     // 送进远端节点必然失败，有些 App（本机服务端口）会因此连不上。
-    let action = if is_local_target(target.ip()) {
-        Action::Direct
+    let decision = if is_local_target(target.ip()) {
+        Decision::direct()
     } else {
-        runtime.router.route(&Target {
-            host: domain.as_deref(),
+        runtime.router.route_decision(&Target {
+            host: domain.as_ref().map(|info| info.domain.as_str()),
             ip: Some(target.ip()),
             port: target.port(),
             process: process.as_deref(),
         })
     };
-    let node = runtime
-        .config
-        .nodes
-        .iter()
-        .find(|node| Some(node.name.as_str()) == runtime.config.selected.as_deref())
-        .cloned();
+    // 目标域名所属的内置 AI 服务（`node:auto` 按它对节点做可用性筛选）。
+    let ai_service = domain
+        .as_ref()
+        .and_then(|info| br_core::router::ai_service_for_host(&info.domain));
+    // 节点：规则第四段指定了节点选择器就按规则挑（固定节点 / 自动挑选），
+    // 否则沿用全局选节点逻辑（当前选中节点）。
+    let node = match &decision.node {
+        Some(selector) => state.pick_node_for_rule(Some(selector), ai_service, &[]),
+        None => runtime.config.selected_node().cloned(),
+    };
+    // 出站地址族：**按节点覆盖**优先，没有覆盖时用全局设置。
+    // 决定节点用哪个族去连目标 —— 出口 IP 的地区由它决定。
+    let egress_family = match node.as_ref() {
+        Some(node) => runtime.config.effective_egress_family(&node.name),
+        None => runtime.config.egress_family,
+    };
     drop(runtime);
     // 路由判定结果写进日志：排障时能直接看到「这个连接走没走代理」。
-    let route = match action {
+    // 只在 debug 级别记录 —— 每条连接一行 INFO 会把落库日志撑爆设备存储。
+    let route = match decision.action {
         Action::Direct => "direct",
         Action::Proxy => "proxy",
         Action::Block => "block",
     };
-    br_core::info!("tun tcp {} -> {} {}", source, target, route);
-    match action {
+    br_core::debug!("tun tcp {} -> {} {}", source, target, route);
+    // 面板「活跃连接」里展示的目标：有域名用域名，否则用地址。
+    let target_label = match domain.as_ref() {
+        Some(info) => format!("{}:{}", info.domain, target.port()),
+        None => target.to_string(),
+    };
+    match decision.action {
         Action::Block => Err(Error::protocol("tun target blocked")),
         Action::Direct => {
             let connect = async {
-                match &domain {
-                    Some(domain) => {
-                        tokio::net::TcpStream::connect((domain.as_str(), target.port())).await
+                match domain.as_ref() {
+                    Some(info) => {
+                        tokio::net::TcpStream::connect((info.domain.as_str(), target.port())).await
                     }
                     None => tokio::net::TcpStream::connect(target).await,
                 }
@@ -410,19 +619,37 @@ async fn connect_tcp_upstream(
                 .map_err(|error| Error::Io(error).context("tun direct connect"))?;
             let boxed: BoxStream = Box::new(stream);
             let (reader, writer) = tokio::io::split(boxed);
-            Ok((reader, writer))
+            Ok(TunUpstream {
+                reader,
+                writer,
+                action: "direct",
+                route: "direct".to_string(),
+                target: target_label,
+                process,
+            })
         }
         Action::Proxy => {
             let node = node.ok_or_else(|| Error::not_found("no node selected for tun proxy"))?;
-            // 假地址换成真实域名：由节点在境外解析，避开本地污染。
-            let address = match &domain {
-                Some(domain) => Address::Domain(domain.clone()),
-                None => Address::Ip(target.ip()),
-            };
+            let node_name = node.name.clone();
+            // 出站地址形态由路由决策决定（规则优先），全局出站地址族兜底：
+            // 保留客户端选定的地址族，除非显式要求换族（换族后出口 IP 的地区随之改变）。
+            let address = upstream_address(
+                domain.as_ref(),
+                target.ip(),
+                decision.address_form,
+                egress_family,
+            );
             let stream = outbound::connect(&node, &address, target.port(), Duration::from_secs(15))
                 .await?;
             let (reader, writer) = tokio::io::split(stream);
-            Ok((reader, writer))
+            Ok(TunUpstream {
+                reader,
+                writer,
+                action: "proxy",
+                route: node_name,
+                target: target_label,
+                process,
+            })
         }
     }
 }
@@ -455,11 +682,11 @@ async fn run_tcp_flow(
     let (source_ip, destination_ip) = br_core::tun::flow_addrs(&packet);
     let source = SocketAddr::new(source_ip, first.source_port);
     let destination = SocketAddr::new(destination_ip, first.destination_port);
-    let (mut reader, mut writer) =
+    let upstream =
         match connect_tcp_upstream(&state, &fakeip, &dns_domains, source, destination).await {
-            Ok(pair) => pair,
+            Ok(upstream) => upstream,
             Err(error) => {
-                br_core::info!(
+                br_core::debug!(
                     "tun tcp {} -> {} connect failed: {error}",
                     source,
                     destination
@@ -470,6 +697,19 @@ async fn run_tcp_flow(
                 return;
             }
         };
+    let TunUpstream {
+        mut reader,
+        mut writer,
+        action,
+        route,
+        target,
+        process,
+    } = upstream;
+    // 登记到活跃连接表：面板「活跃连接」能实时看到目标、路由与字节数。
+    // TUN 路径（路由器 / Android）此前只统计了计数，没有登记条目 ——
+    // 面板上永远是 0 条，这里补上。
+    let connection = state.register_connection(target, action.to_string(), route, process);
+    let _connection_guard = TunConnectionGuard::new(&state, connection.id);
     // 连接计数：TUN 路径也要计入（Android 上整机流量都走这里）。
     state.traffic.counters().conn_opened();
     let mut flow = new_flow(&packet, &first, random_sequence());
@@ -520,6 +760,7 @@ async fn run_tcp_flow(
                         br_core::debug!("tun upstream write failed: {error}");
                         break;
                     }
+                    connection.metrics.add_up(outcome.to_upstream.len() as u64);
                 }
                 if outcome.upstream_closed {
                     let _ = writer.shutdown().await;
@@ -538,6 +779,7 @@ async fn run_tcp_flow(
                         }
                     }
                     Ok(read) => {
+                        connection.metrics.add_down(read as u64);
                         for packet in flow.push_upstream(&buffer[..read]) {
                             if outgoing.send(packet).is_err() {
                                 upstream_open = false;
@@ -664,29 +906,39 @@ async fn build_udp_upstream(
         });
     }
     // 目标是假地址或 DNS 解析过的地址时还原成域名（路由按域名匹配）。
-    let domain = domain_for(fakeip, dns_domains, target.ip());
+    let domain = domain_info_for(fakeip, dns_domains, target.ip());
     let runtime = state.runtime();
     // UDP 也反查进程名：TUN 捕获的源端点即应用 socket 本地端点，
     // 这样 `process:` 规则在 TUN + UDP（游戏 / QUIC）下同样生效。
     let process = lookup_tun_udp_process(key.source).await;
-    let action = if is_local_target(target.ip()) {
-        Action::Direct
+    let decision = if is_local_target(target.ip()) {
+        Decision::direct()
     } else {
-        runtime.router.route(&Target {
-            host: domain.as_deref(),
+        runtime.router.route_decision(&Target {
+            host: domain.as_ref().map(|info| info.domain.as_str()),
             ip: Some(target.ip()),
             port: target.port(),
             process: process.as_deref(),
         })
     };
-    let node = runtime
-        .config
-        .nodes
-        .iter()
-        .find(|node| Some(node.name.as_str()) == runtime.config.selected.as_deref())
-        .cloned();
+    // 目标域名所属的内置 AI 服务（`node:auto` 按它对节点做可用性筛选）。
+    let ai_service = domain
+        .as_ref()
+        .and_then(|info| br_core::router::ai_service_for_host(&info.domain));
+    // 节点：规则第四段指定了节点选择器就按规则挑（固定节点 / 自动挑选），
+    // 否则沿用全局选节点逻辑（当前选中节点）。
+    let node = match &decision.node {
+        Some(selector) => state.pick_node_for_rule(Some(selector), ai_service, &[]),
+        None => runtime.config.selected_node().cloned(),
+    };
+    // 出站地址族：**按节点覆盖**优先，没有覆盖时用全局设置。
+    // 决定节点用哪个族去连目标 —— 出口 IP 的地区由它决定。
+    let egress_family = match node.as_ref() {
+        Some(node) => runtime.config.effective_egress_family(&node.name),
+        None => runtime.config.egress_family,
+    };
     drop(runtime);
-    match action {
+    match decision.action {
         Action::Block => Err(Error::protocol("tun udp target blocked")),
         Action::Direct => {
             let socket = bind_udp_any(target).await?;
@@ -694,10 +946,14 @@ async fn build_udp_upstream(
         }
         Action::Proxy => {
             let node = node.ok_or_else(|| Error::not_found("no node selected for tun proxy"))?;
-            let address = match &domain {
-                Some(domain) => Address::Domain(domain.clone()),
-                None => Address::Ip(target.ip()),
-            };
+            // 出站地址形态由路由决策决定（规则优先），全局出站地址族兜底：
+            // 保留客户端选定的地址族，除非显式要求换族（换族后出口 IP 的地区随之改变）。
+            let address = upstream_address(
+                domain.as_ref(),
+                target.ip(),
+                decision.address_form,
+                egress_family,
+            );
             let stream = outbound::connect_udp(&node, &address, target.port(), Duration::from_secs(15))
                 .await?;
             Ok(UdpUpstream::Proxy(stream))
@@ -883,15 +1139,49 @@ impl UdpUpstream {
                     }
                 }
                 let want_ipv6 = query.qtype == br_core::dns::QTYPE_AAAA;
+                // 地址族约束（DNS 层）：
+                // TUN 承载不了 IPv6 时，**代理域名**不能答 AAAA ——
+                // 客户端拿到 IPv6 地址会走路由器原生 IPv6 出去，整个绕开隧道，
+                // 出口 IP 与预期不符，按出口 IP 判定的服务会给出错误结论。
+                // 注意这里**不再**按规则的地址族过滤：规则的第三段与全局
+                // `egress_family` 只作用于**出站**（节点用哪个族去连目标），
+                // 与客户端拿什么地址来连无关。
+                let runtime = state.runtime();
+                let decision = runtime.router.route_decision(&br_core::router::Target {
+                    host: Some(query.domain.as_str()),
+                    ip: None,
+                    port: 443,
+                    process: None,
+                });
+                let tun_ipv6 = runtime.config.ipv6;
+                drop(runtime);
+                if !dns_family_allowed(tun_ipv6, decision.action, want_ipv6) {
+                    br_core::debug!(
+                        "dns {} {} answered NODATA (tun_ipv6={tun_ipv6}, action={})",
+                        query.domain,
+                        if want_ipv6 { "AAAA" } else { "A" },
+                        decision.action
+                    );
+                    *pending = Some(br_core::dns::build_nodata_response(&query));
+                    return Ok(());
+                }
                 // 按域名选解析器：直连域名直连解析，代理域名走代理解析。
                 let resolver = state.dns_resolver_for(&query.domain);
-                let via = if resolver.is_direct_transport() { "direct" } else { "proxy" };
+                let via_proxy = !resolver.is_direct_transport();
+                let via = if via_proxy { "proxy" } else { "direct" };
                 match resolver.resolve(&query.domain).await {
                     Ok(records) => {
-                        let matched: Vec<std::net::IpAddr> = records
-                            .into_iter()
-                            .filter(|record| record.is_ipv6() == want_ipv6)
-                            .collect();
+                        // 一边挑出应答给客户端的那一族，一边记下**另一族**的地址：
+                        // 出站换族（IPv4 目标 → IPv6 出口）时用它把目标换成 IPv6 地址。
+                        let mut matched: Vec<std::net::IpAddr> = Vec::new();
+                        let mut alt: Option<std::net::IpAddr> = None;
+                        for record in records {
+                            if record.is_ipv6() == want_ipv6 {
+                                matched.push(record);
+                            } else if alt.is_none() {
+                                alt = Some(record);
+                            }
+                        }
                         if matched.is_empty() {
                             // 该域名没有对应地址族的记录（例如只有 A 没有 AAAA）：
                             // 回 NODATA，客户端立即知道无记录，不必再等兜底超时。
@@ -912,6 +1202,7 @@ impl UdpUpstream {
                             }
                         }
                         // 记下「IP → 域名」，建连时好还原域名（域名规则在 TUN 下生效）。
+                        // 同时记下解析通道：代理通道解析的地址可信，出站可直接用地址。
                         if let Some(domains) = domains {
                             let now = std::time::Instant::now();
                             let mut guard = match domains.lock() {
@@ -919,10 +1210,18 @@ impl UdpUpstream {
                                 Err(poisoned) => poisoned.into_inner(),
                             };
                             for address in &matched {
-                                guard.insert(*address, (query.domain.clone(), now));
+                                guard.insert(
+                                    *address,
+                                    DnsRecord {
+                                        domain: query.domain.clone(),
+                                        via_proxy,
+                                        alt,
+                                        at: now,
+                                    },
+                                );
                             }
                         }
-                        br_core::info!(
+                        br_core::debug!(
                             "dns {} via {} -> {:?}",
                             query.domain,
                             via,
@@ -1163,9 +1462,194 @@ mod tests {
     use super::*;
     use crate::state::AppState;
 
+    /// 构造一条域名信息记录。
+    fn target_domain(domain: &str, via_proxy: bool, is_fake: bool) -> TargetDomain {
+        TargetDomain {
+            domain: domain.to_string(),
+            via_proxy,
+            is_fake,
+            alt: None,
+        }
+    }
+
+    /// 构造带「另一族地址」的目标信息（模拟 DNS 应答时记下了 AAAA）。
+    fn target_domain_with_alt(
+        domain: &str,
+        via_proxy: bool,
+        alt: Option<IpAddr>,
+    ) -> TargetDomain {
+        TargetDomain {
+            domain: domain.to_string(),
+            via_proxy,
+            is_fake: false,
+            alt,
+        }
+    }
+
+    #[test]
+    fn upstream_address_keeps_client_address_family() {
+        let v4: IpAddr = "142.251.151.119".parse().unwrap();
+        let v6: IpAddr = "2607:f8b0:4007::200e".parse().unwrap();
+
+        // 代理通道解析出的地址与节点自行解析同源：直接用地址，
+        // **保留客户端选定的地址族**（出口 IP 不再漂到另一个族）。
+        let info = target_domain("www.google.com", true, false);
+        assert_eq!(
+            upstream_address(Some(&info), v4, AddressForm::Auto, AddressForm::Auto),
+            Address::Ip(v4)
+        );
+        assert_eq!(
+            upstream_address(Some(&info), v6, AddressForm::Auto, AddressForm::Auto),
+            Address::Ip(v6)
+        );
+
+        // 直连通道解析出的地址可能被污染：仍然把域名交给节点在境外解析。
+        let polluted = target_domain("www.google.com", false, false);
+        assert_eq!(
+            upstream_address(Some(&polluted), v4, AddressForm::Auto, AddressForm::Auto),
+            Address::Domain("www.google.com".to_string())
+        );
+
+        // 客户端用了自己的解析结果（守护进程不知道域名）：只能交地址。
+        assert_eq!(
+            upstream_address(None, v4, AddressForm::Auto, AddressForm::Auto),
+            Address::Ip(v4)
+        );
+    }
+
+    #[test]
+    fn upstream_address_respects_forced_address_form() {
+        let v4: IpAddr = "142.251.151.119".parse().unwrap();
+        let v6: IpAddr = "2607:f8b0:4007::200e".parse().unwrap();
+        let info = target_domain("antigravity.google.com", true, false);
+
+        // 强制 IPv4：目标是 IPv4 就用目标地址。
+        assert_eq!(
+            upstream_address(Some(&info), v4, AddressForm::IPv4, AddressForm::Auto),
+            Address::Ip(v4)
+        );
+        // 目标是 IPv6 而规则要求 IPv4：没有可用的 IPv4 地址，退回域名。
+        assert_eq!(
+            upstream_address(Some(&info), v6, AddressForm::IPv4, AddressForm::Auto),
+            Address::Domain("antigravity.google.com".to_string())
+        );
+        // 强制 IPv6：目标是 IPv6 就用目标地址。
+        assert_eq!(
+            upstream_address(Some(&info), v6, AddressForm::IPv6, AddressForm::Auto),
+            Address::Ip(v6)
+        );
+        assert_eq!(
+            upstream_address(Some(&info), v4, AddressForm::IPv6, AddressForm::Auto),
+            Address::Domain("antigravity.google.com".to_string())
+        );
+    }
+
+    /// 全局出站地址族：客户端仍用 IPv4，交给节点的目标换成 IPv6 地址。
+    ///
+    /// 这就是「客户端侧地址族与出口侧地址族解耦」的转换：
+    /// 节点从自己的 IPv6 出口连目标，出口 IP 的地区随之改变。
+    #[test]
+    fn upstream_address_swaps_family_for_forced_egress() {
+        let v4: IpAddr = "142.251.151.119".parse().unwrap();
+        let v6: IpAddr = "2607:f8b0:4007::200e".parse().unwrap();
+        let info = target_domain_with_alt("www.google.com", true, Some(v6));
+
+        // 要求 IPv6 出口、客户端连的是 IPv4：换用记下的 AAAA。
+        assert_eq!(
+            upstream_address(Some(&info), v4, AddressForm::Auto, AddressForm::IPv6),
+            Address::Ip(v6)
+        );
+        // 目标本来就是 IPv6：直接用它。
+        assert_eq!(
+            upstream_address(Some(&info), v6, AddressForm::Auto, AddressForm::IPv6),
+            Address::Ip(v6)
+        );
+
+        // 要求 IPv4 出口、客户端连的是 IPv6：用记下的 A。
+        let info_v4 = target_domain_with_alt("www.google.com", true, Some(v4));
+        assert_eq!(
+            upstream_address(Some(&info_v4), v6, AddressForm::Auto, AddressForm::IPv4),
+            Address::Ip(v4)
+        );
+
+        // 换不到（目标只有单族地址）：退回域名，由节点在境外自行解析。
+        let single = target_domain("www.google.com", true, false);
+        assert_eq!(
+            upstream_address(Some(&single), v4, AddressForm::Auto, AddressForm::IPv6),
+            Address::Domain("www.google.com".to_string())
+        );
+
+        // 直连通道解析出的另一族地址可能被污染：不用它，退回域名。
+        let polluted = target_domain_with_alt("www.google.com", false, Some(v6));
+        assert_eq!(
+            upstream_address(Some(&polluted), v4, AddressForm::Auto, AddressForm::IPv6),
+            Address::Domain("www.google.com".to_string())
+        );
+
+        // 规则显式指定的地址族优先于全局设置。
+        assert_eq!(
+            upstream_address(Some(&info), v4, AddressForm::IPv4, AddressForm::IPv6),
+            Address::Ip(v4)
+        );
+    }
+
+    /// 规则第三段指定地址族时，换族也用**已记录的另一族地址**（确定性），
+    /// 不再完全依赖节点自行解析 —— 「某些网站走 IPv4、某些网站转 IPv6」就是这么定的。
+    #[test]
+    fn rule_address_form_swaps_family_with_recorded_address() {
+        let v4: IpAddr = "142.251.151.119".parse().unwrap();
+        let v6: IpAddr = "2607:f8b0:4007::200e".parse().unwrap();
+        let info_v6 = target_domain_with_alt("claude.ai", true, Some(v6));
+
+        // 规则要求 IPv6：客户端连的是 IPv4，改用记下的 AAAA。
+        assert_eq!(
+            upstream_address(Some(&info_v6), v4, AddressForm::IPv6, AddressForm::Auto),
+            Address::Ip(v6)
+        );
+        // 规则要求 IPv4：客户端连的是 IPv6，改用记下的 A。
+        let info_v4 = target_domain_with_alt("claude.ai", true, Some(v4));
+        assert_eq!(
+            upstream_address(Some(&info_v4), v6, AddressForm::IPv4, AddressForm::Auto),
+            Address::Ip(v4)
+        );
+    }
+
+    #[test]
+    fn upstream_address_uses_domain_for_fake_ip() {
+        let fake: IpAddr = "198.18.0.7".parse().unwrap();
+        let info = target_domain("www.google.com", true, true);
+        // fake-ip 没有真实地址，只能把域名交给节点在境外解析。
+        assert_eq!(
+            upstream_address(Some(&info), fake, AddressForm::Auto, AddressForm::Auto),
+            Address::Domain("www.google.com".to_string())
+        );
+    }
+
+    #[test]
+    fn dns_family_guard_blocks_ipv6_escape() {
+        // TUN 只有 IPv4 且域名走代理：不能暴露 AAAA ——
+        // 客户端拿到 IPv6 地址会走物理网卡出去，整个绕开隧道。
+        assert!(!dns_family_allowed(false, Action::Proxy, true));
+        // IPv4 记录照常给。
+        assert!(dns_family_allowed(false, Action::Proxy, false));
+        // TUN 支持双栈时两个族都给。
+        assert!(dns_family_allowed(true, Action::Proxy, true));
+        // 直连域名不受 TUN 承载能力限制（直连流量走物理网卡）。
+        assert!(dns_family_allowed(false, Action::Direct, true));
+    }
+
+    /// 每个测试用独立的临时配置路径：同一进程里多个测试并行执行时，
+    /// 共用同一个文件名会在「写 .tmp → rename」之间互相踩踏，rename 报 NotFound。
+    fn unique_config_path(prefix: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("{prefix}-{}-{seq}.conf", std::process::id()))
+    }
+
     /// 构造一个只做直连的测试状态。
     fn direct_state() -> Arc<AppState> {
-        let path = std::env::temp_dir().join(format!("br-tun-test-{}.conf", std::process::id()));
+        let path = unique_config_path("br-tun-test");
         let _ = std::fs::remove_file(&path);
         let mut config = br_core::config::Config {
             listen: "127.0.0.1:0".to_string(),
@@ -1180,8 +1664,7 @@ mod tests {
 
     /// 构造一个默认走代理（带一个选中节点）的测试状态。
     fn proxy_state() -> Arc<AppState> {
-        let path =
-            std::env::temp_dir().join(format!("br-tun-proxy-test-{}.conf", std::process::id()));
+        let path = unique_config_path("br-tun-proxy-test");
         let _ = std::fs::remove_file(&path);
         let node = br_core::config::NodeConfig::parse_uri("trojan://pass@example.com:443")
             .expect("parse node");
@@ -1345,16 +1828,18 @@ mod tests {
             fakeip: Some(pool),
         };
         assert_eq!(
-            domain_for(&service.fakeip, &service.dns_domains, IpAddr::V4(address)),
+            domain_info_for(&service.fakeip, &service.dns_domains, IpAddr::V4(address))
+                .map(|info| info.domain),
             Some("www.example.com".to_string())
         );
         // 非假地址没有映射。
         assert_eq!(
-            domain_for(
+            domain_info_for(
                 &service.fakeip,
                 &service.dns_domains,
                 IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4))
-            ),
+            )
+            .map(|info| info.domain),
             None
         );
     }

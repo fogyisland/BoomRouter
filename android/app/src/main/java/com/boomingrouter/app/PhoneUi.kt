@@ -3,14 +3,18 @@ package com.boomingrouter.app
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -29,6 +33,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /** 项目仓库地址（关于页外链与复制）。 */
@@ -40,11 +47,32 @@ private const val ABOUT_AUTHOR = "fogyisland (10853913@qq.com)"
 /** 日志标签（与 Activity 保持一致）。 */
 private const val TAG = "BoomingRouter"
 
+/** 状态轮询间隔（毫秒）。 */
+private const val POLL_INTERVAL_MS = 2500L
+
+/** 节点列表一次最多渲染多少行（其余用「显示更多」翻页，避免一屏塞几百个 View）。 */
+private const val NODE_PAGE_SIZE = 60
+
+/** 日志缓冲区最多保留多少行。 */
+private const val LOG_BUFFER_LIMIT = 200
+
+/** AI 可用性评估的超时（逐节点模拟真实 HTTPS，147 个节点可能跑几分钟）。 */
+private const val REGION_PROBE_TIMEOUT_MS = 300000
+
+/** 搜索框输入防抖（毫秒）。 */
+private const val SEARCH_DEBOUNCE_MS = 220L
+
 /**
  * 手机端原生界面：状态 / 节点 / 日志 / 设置 / 关于 五个页面。
  *
  * 数据全部来自内置守护进程的控制接口（与 Web 面板同一套端点），
  * 不加载任何网页；后台线程轮询、主线程刷新。
+ *
+ * 稳定性约定（历史上踩过的坑）：
+ * 1. **只有一个轮询调度**（`handler.postDelayed`），不再另起裸线程；上一轮没回来时不叠加请求；
+ * 2. **节点列表增量更新**：结构（排序 / 筛选 / 行数）没变时只改单元格文字，不重建 View；
+ * 3. **耗时操作一律离开主线程**：已安装应用扫描、配置读取、长耗时接口调用都走 worker；
+ * 4. **搜索框带防抖**，输入即生效（旧版没有监听，要等下一轮轮询才刷新）。
  *
  * @param vpnStarter 请求建立 VPN 隧道（由 Activity 负责系统授权弹窗）。
  */
@@ -55,7 +83,11 @@ class PhoneUi(
 
     private val context: Context = activity
     private val handler = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor()
+
+    /** 后台线程池：2 条线程，长耗时操作（测速 / 评估）不会把轮询刷新堵死。 */
+    private val worker = Executors.newFixedThreadPool(2) { runnable ->
+        Thread(runnable, "br-phone-ui").apply { isDaemon = true }
+    }
 
     /** 分应用代理列表一次最多渲染多少行（应用太多时避免卡顿）。 */
     private val appListLimit = 50
@@ -73,11 +105,18 @@ class PhoneUi(
     private val navLabels = linkedMapOf<String, TextView>()
     private val emptyHint = UiKit.card(context)
 
-    private val statusNode = UiKit.text(context, "当前节点", 12f, UiKit.MUTED)
-    private val statusValue = UiKit.text(context, "-", 22f, UiKit.TEXT, bold = true).apply {
+    /** 顶栏：状态点 + 连接按钮（所有页面常驻，只占一行）。 */
+    private val statusDot = UiKit.dot(context, UiKit.MUTED, 8)
+    private val connectButton = UiKit.button(context, "连接代理", primary = true)
+
+    private val statusNode = UiKit.text(context, "当前节点", 12f, UiKit.MUTED, bold = true)
+    private val statusValue = UiKit.text(context, "-", 24f, UiKit.TEXT, bold = true).apply {
         fontFeatureSettings = "tnum"
+        maxLines = 2
     }
-    private val statusHint = UiKit.text(context, "", 13f, UiKit.MUTED)
+    private val statusHint = UiKit.text(context, "", 12f, UiKit.MUTED).apply {
+        setLineSpacing(0f, 1.15f)
+    }
     private val trafficUp = UiKit.text(context, "-", 17f, UiKit.TEXT, bold = true).apply {
         fontFeatureSettings = "tnum"
     }
@@ -88,12 +127,19 @@ class PhoneUi(
         fontFeatureSettings = "tnum"
     }
     private val trafficMeta = UiKit.text(context, "", 12f, UiKit.MUTED)
-    private val connectButton = UiKit.button(context, "连接代理", primary = true)
+    private val trafficChart = TrafficChart(context)
 
     /** 长耗时操作的提示条（订阅更新 / 测速可能几十秒，Toast 太短）。 */
     private val busyText = UiKit.text(context, "", 13f, UiKit.ACCENT).apply {
         visibility = View.GONE
     }
+
+    /** AI 可用性评估：五项服务的可用节点数芯片 + 评估按钮。 */
+    private val aiChips = linkedMapOf<String, TextView>()
+    private val aiDetail = UiKit.text(context, "尚未评估。点击下方按钮，逐节点模拟连接后判定出口地区与各项 AI 服务可用性。", 12f, UiKit.MUTED).apply {
+        setLineSpacing(0f, 1.15f)
+    }
+    private val aiButton = UiKit.button(context, "开始 AI 可用性评估")
 
     /** 分段控件：状态页的代理模式快捷切换、设置页的模式 / 策略 / DNS 选择。 */
     private val statusModeSeg = UiKit.Segmented(
@@ -115,6 +161,7 @@ class PhoneUi(
 
     private val nodeSearch = input("按名称 / 地址筛选")
     private val nodeList = UiKit.column(context)
+    private val nodeMoreButton = UiKit.button(context, "显示更多")
 
     /** 节点排序方式：false = 按名称（自然序），true = 按延迟。 */
     private var sortByLatency = false
@@ -122,12 +169,13 @@ class PhoneUi(
         setOnClickListener {
             sortByLatency = !sortByLatency
             text = if (sortByLatency) "按延迟" else "按名称"
-            // 排序方式变了：让节点列表整体重建。
-            nodeSignature = ""
+            nodeRenderLimit = NODE_PAGE_SIZE
+            nodeStructureSignature = ""
             refreshOnce()
         }
     }
     private val nodeSummary = UiKit.text(context, "", 12f, UiKit.MUTED)
+
     /** 分应用代理：搜索框 / 摘要 / 列表容器。 */
     private val appSearch = input("按应用名或包名筛选")
     private val appSummary = UiKit.text(context, "", 12f, UiKit.MUTED)
@@ -136,8 +184,9 @@ class PhoneUi(
     private val subscriptionList = UiKit.column(context)
 
     private val logView = UiKit.text(context, "", 11f, UiKit.MUTED).apply {
-        typeface = android.graphics.Typeface.MONOSPACE
+        typeface = Typeface.MONOSPACE
         setTextIsSelectable(true)
+        setLineSpacing(0f, 1.2f)
     }
     private val logCount = UiKit.text(context, "0 条", 12f, UiKit.MUTED)
 
@@ -149,7 +198,7 @@ class PhoneUi(
     private val bypassInput = input("example.com 或 ip:10.0.0.0/8")
     private val bypassList = UiKit.column(context)
     private val rawText = UiKit.text(context, "", 12f, UiKit.TEXT).apply {
-        typeface = android.graphics.Typeface.MONOSPACE
+        typeface = Typeface.MONOSPACE
     }
     private val rawToggle = UiKit.button(context, "展开编辑")
     private val rawPath = UiKit.text(context, "", 11f, UiKit.MUTED)
@@ -167,9 +216,28 @@ class PhoneUi(
     private var currentPage = "status"
     private var logSeq = 0L
     private val logBuffer = ArrayDeque<String>()
-    private var nodeSignature = ""
+    private var logRendered = ""
     private var polling = false
+    private var refreshing = false
     private var tunnelAttached = false
+
+    /** 节点列表状态：结构签名（变了才重建）+ 行视图缓存。 */
+    private var nodeStructureSignature = ""
+    private var nodeRenderLimit = NODE_PAGE_SIZE
+    private val nodeRowHolders = HashMap<String, NodeRowViews>()
+
+    /** AI 可用性判定结果（按节点名）。 */
+    private var regionMap: Map<String, RegionInfo> = emptyMap()
+
+    /** 已安装应用扫描结果缓存（PackageManager 查询离开主线程）。 */
+    private var installedAppsCache: List<AppRules.AppEntry>? = null
+
+    /** 搜索框防抖用的可取消任务。 */
+    private val nodeFilterTask = Runnable { refreshOnce() }
+    private val appFilterTask = Runnable { loadAppRules() }
+
+    /** 日志时间格式化（复用一个实例，避免每行新建）。 */
+    private val logTimeFormat = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
 
     /** 构建整屏视图。 */
     fun view(): View {
@@ -196,7 +264,7 @@ class PhoneUi(
     }
 
     /**
-     * 系统栏内边距：标题区延伸进状态栏（底色连续，不再被切出一条），
+     * 系统栏内边距：顶栏延伸进状态栏（底色连续，不再被切出一条），
      * 底栏背景延伸进手势导航条、只给内容留高度——这是「整块 App」的观感来源。
      */
     private fun applyWindowInsets() {
@@ -215,12 +283,7 @@ class PhoneUi(
                 @Suppress("DEPRECATION")
                 bottom = insets.systemWindowInsetBottom
             }
-            header.setPadding(
-                UiKit.dp(context, 20),
-                UiKit.dp(context, 8) + top,
-                UiKit.dp(context, 20),
-                UiKit.dp(context, 4),
-            )
+            header.setPadding(0, top, 0, 0)
             navItemsRow.setPadding(
                 UiKit.dp(context, 8),
                 UiKit.dp(context, 4),
@@ -232,72 +295,97 @@ class PhoneUi(
         root.requestApplyInsets()
     }
 
-    // ---------- 头部 ----------
+    // ---------- 顶栏 ----------
 
+    /**
+     * 顶栏只占一行：Logo + 标题 + 状态点 + 连接按钮。
+     *
+     * 旧版把「当前节点」整张卡片钉在顶栏里（约 200dp），小屏上滚不动内容；
+     * 现在节点信息回到状态页，连接按钮仍然所有页面可达。
+     */
     private fun buildHeader() {
-        header.apply {
-            setPadding(UiKit.dp(context, 20), UiKit.dp(context, 8), UiKit.dp(context, 20), UiKit.dp(context, 4))
+        val bar = UiKit.row(context).apply {
+            setPadding(UiKit.dp(context, 16), UiKit.dp(context, 8), UiKit.dp(context, 16), UiKit.dp(context, 8))
+            minimumHeight = UiKit.dp(context, 56)
         }
-        val titleRow = UiKit.row(context)
-        // 头部品牌 Logo（与桌面端 / 启动图标同一套设计）。
-        val logoSize = UiKit.dp(context, 30)
+        val logoSize = UiKit.dp(context, 26)
         val logo = ImageView(context).apply {
             setImageResource(R.mipmap.ic_launcher)
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
-        titleRow.addView(
+        bar.addView(
             logo,
             LinearLayout.LayoutParams(logoSize, logoSize).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                setMargins(0, 0, UiKit.dp(context, 10), 0)
+                marginEnd = UiKit.dp(context, 10)
             },
         )
-        titleRow.addView(
-            UiKit.text(context, "BOOMRouter", 24f, UiKit.TEXT, bold = true),
+        bar.addView(
+            UiKit.text(context, "BOOMRouter", 18f, UiKit.TEXT, bold = true),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
-        titleRow.addView(statusNode)
-        header.addView(
-            titleRow,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ),
+        bar.addView(
+            statusDot,
+            LinearLayout.LayoutParams(UiKit.dp(context, 8), UiKit.dp(context, 8)).apply {
+                marginEnd = UiKit.dp(context, 10)
+            },
         )
-
-        // 连接卡片：当前节点 + 状态说明 + 主操作按钮（所有页面常驻）。
-        val card = UiKit.card(context)
-        card.setPadding(UiKit.dp(context, 18), UiKit.dp(context, 16), UiKit.dp(context, 18), UiKit.dp(context, 16))
-        card.addView(UiKit.text(context, "当前节点", 12f, UiKit.MUTED))
-        card.addView(UiKit.spaced(context, statusValue, top = 4))
-        card.addView(UiKit.spaced(context, statusHint, top = 4))
-        card.addView(UiKit.spaced(context, busyText, top = 8))
-        connectButton.minHeight = UiKit.dp(context, 52)
-        connectButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-        card.addView(UiKit.spaced(context, connectButton, top = 14))
+        connectButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        connectButton.minHeight = UiKit.dp(context, 38)
+        connectButton.setPadding(
+            UiKit.dp(context, 14),
+            UiKit.dp(context, 8),
+            UiKit.dp(context, 14),
+            UiKit.dp(context, 8),
+        )
         connectButton.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             toggleTunnel()
         }
         styleConnectButton(BoomingVpnService.isRunning)
-        header.addView(card)
-
+        bar.addView(
+            connectButton,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        header.addView(
+            bar,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        header.addView(UiKit.hairline(context))
         root.addView(header)
     }
 
-    /** 连接按钮的双态样式：未连接 = 系统蓝实心 + 抬升；已连接 = 红色 tinted。 */
+    /** 连接按钮的双态样式：未连接 = 系统蓝实心；已连接 = 红色 tinted。 */
     private fun styleConnectButton(running: Boolean) {
         connectButton.text = if (running) "断开代理" else "连接代理"
         connectButton.background = if (running) {
-            UiKit.ripple(context, UiKit.rounded(context, UiKit.soft(UiKit.BAD), null, 14), 14)
+            UiKit.ripple(context, UiKit.rounded(context, UiKit.soft(UiKit.BAD), null, 10), 10)
         } else {
-            UiKit.ripple(context, UiKit.rounded(context, UiKit.ACCENT, null, 14), 14)
+            UiKit.ripple(context, UiKit.rounded(context, UiKit.ACCENT, null, 10), 10)
         }
         connectButton.setTextColor(if (running) UiKit.BAD else Color.WHITE)
-        connectButton.elevation = if (running) 0f else UiKit.dp(context, 3).toFloat()
+        statusDot.background = UiKit.rounded(
+            context,
+            if (running) UiKit.OK else UiKit.MUTED,
+            null,
+            999,
+        )
     }
 
     // ---------- 页面 ----------
+
+    private fun pageColumn(): LinearLayout = UiKit.column(context).apply {
+        setPadding(UiKit.dp(context, 16), 0, UiKit.dp(context, 16), UiKit.dp(context, 28))
+    }
+
+    private fun cardTitle(value: String): TextView =
+        UiKit.text(context, value, 12f, UiKit.MUTED, bold = true)
 
     private fun buildPages() {
         pages["status"] = buildStatusPage()
@@ -311,27 +399,61 @@ class PhoneUi(
     }
 
     private fun buildStatusPage(): View {
-        val column = UiKit.column(context).apply {
-            setPadding(UiKit.dp(context, 20), 0, UiKit.dp(context, 20), UiKit.dp(context, 28))
-        }
+        val column = pageColumn()
 
-        // 代理模式快捷切换（当前节点与连接按钮在顶部卡片里，全页面可见）
-        val hero = UiKit.card(context)
-        hero.addView(UiKit.text(context, "代理模式", 12f, UiKit.MUTED))
-        hero.addView(UiKit.spaced(context, statusModeSeg.view, top = 8))
-        column.addView(hero)
+        // 当前节点（顶栏只放按钮，节点信息在这里展开）
+        val nodeCard = UiKit.card(context)
+        nodeCard.addView(statusNode)
+        nodeCard.addView(UiKit.spaced(context, statusValue, top = 4))
+        nodeCard.addView(UiKit.spaced(context, statusHint, top = 6))
+        nodeCard.addView(UiKit.spaced(context, busyText, top = 8))
+        column.addView(nodeCard)
 
-        // 实时流量
+        // 代理模式快捷切换
+        val mode = UiKit.card(context)
+        mode.addView(cardTitle("代理模式"))
+        mode.addView(UiKit.spaced(context, statusModeSeg.view, top = 8))
+        column.addView(mode)
+
+        // 实时流量：三个读数 + 吞吐曲线
         val traffic = UiKit.card(context)
-        traffic.addView(UiKit.text(context, "实时流量", 12f, UiKit.MUTED))
+        traffic.addView(cardTitle("实时流量"))
         val grid = UiKit.row(context)
         grid.addView(metric(trafficUp, "上传"), weight(1))
         grid.addView(metric(trafficDown, "下载"), weight(1))
         grid.addView(metric(trafficConn, "活跃连接"), weight(1))
         traffic.addView(UiKit.spaced(context, grid, top = 10))
+        traffic.addView(
+            UiKit.spaced(
+                context,
+                trafficChart,
+                top = 12,
+            ),
+        )
         traffic.addView(UiKit.divider(context))
         traffic.addView(trafficMeta)
         column.addView(traffic)
+
+        // AI 可用性（与 Web 面板 / 桌面端一致的五项服务）
+        val ai = UiKit.card(context)
+        ai.addView(cardTitle("AI 可用性"))
+        val rowOne = UiKit.row(context)
+        rowOne.addView(aiChip("gemini", "Gemini"), weight(1))
+        rowOne.addView(aiChip("antigravity", "Antigravity"), weight(1))
+        rowOne.addView(aiChip("chatgpt", "ChatGPT"), weight(1))
+        ai.addView(UiKit.spaced(context, rowOne, top = 8))
+        val rowTwo = UiKit.row(context)
+        rowTwo.addView(aiChip("claude", "Claude"), weight(1))
+        rowTwo.addView(aiChip("grok", "Grok"), weight(1))
+        rowTwo.addView(View(context), weight(1))
+        ai.addView(UiKit.spaced(context, rowTwo, top = 6))
+        ai.addView(UiKit.spaced(context, aiDetail, top = 8))
+        aiButton.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            probeAi()
+        }
+        ai.addView(UiKit.spaced(context, aiButton, top = 10))
+        column.addView(ai)
 
         // 还没有节点时的引导
         emptyHint.addView(UiKit.text(context, "还没有节点", 14f, UiKit.TEXT, bold = true))
@@ -351,48 +473,63 @@ class PhoneUi(
 
         // 快速操作
         val actions = UiKit.card(context)
-        actions.addView(UiKit.text(context, "快速操作", 13f, UiKit.MUTED))
+        actions.addView(cardTitle("快速操作"))
         val buttonRow = UiKit.row(context)
-        buttonRow.addView(
-            UiKit.button(context, "立即测速") { probeNodes() },
-            weight(1),
-        )
-        buttonRow.addView(
-            UiKit.button(context, "更新订阅") { updateSubscription() },
-            weight(1),
-        )
+        buttonRow.addView(UiKit.button(context, "立即测速") { probeNodes() }, weight(1))
+        buttonRow.addView(UiKit.button(context, "更新订阅") { updateSubscription() }, weight(1))
         actions.addView(UiKit.spaced(context, buttonRow, top = 8))
         val buttonRow2 = UiKit.row(context)
         buttonRow2.addView(
             UiKit.button(context, "重载配置") { action("重载配置…") { DaemonApi.post(context, "/reload") } },
             weight(1),
         )
-        buttonRow2.addView(
-            UiKit.button(context, "重启内核") { restartDaemon() },
-            weight(1),
-        )
+        buttonRow2.addView(UiKit.button(context, "重启内核") { restartDaemon() }, weight(1))
         actions.addView(UiKit.spaced(context, buttonRow2, top = 8))
         column.addView(actions)
         return column
     }
 
-    private fun buildNodesPage(): View {
-        val column = UiKit.column(context).apply {
-            setPadding(UiKit.dp(context, 20), 0, UiKit.dp(context, 20), UiKit.dp(context, 28))
+    /** AI 服务芯片（服务名 + 可用节点数）。 */
+    private fun aiChip(key: String, label: String): TextView {
+        val view = UiKit.text(context, "$label -", 11f, UiKit.MUTED, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = UiKit.rounded(context, UiKit.PANEL_2, null, 8)
+            setPadding(UiKit.dp(context, 4), UiKit.dp(context, 7), UiKit.dp(context, 4), UiKit.dp(context, 7))
+            maxLines = 1
         }
+        aiChips[key] = view
+        return view
+    }
+
+    private fun buildNodesPage(): View {
+        val column = pageColumn()
         val card = UiKit.card(context)
         val filterRow = UiKit.row(context)
         filterRow.addView(nodeSearch, weight(1))
-        filterRow.addView(nodeSortButton)
-        filterRow.addView(
-            UiKit.button(context, "测速", primary = true) { probeNodes() },
-        )
+        filterRow.addView(nodeSortButton, widthWrap())
+        filterRow.addView(UiKit.button(context, "测速", primary = true) { probeNodes() }, widthWrap())
         card.addView(filterRow)
         card.addView(UiKit.spaced(context, nodeSummary, top = 8))
         column.addView(card)
 
-        val listCard = UiKit.card(context)
+        nodeSearch.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {
+                handler.removeCallbacks(nodeFilterTask)
+                handler.postDelayed(nodeFilterTask, SEARCH_DEBOUNCE_MS)
+            }
+            override fun afterTextChanged(editable: android.text.Editable?) = Unit
+        })
+
+        val listCard = UiKit.surface(context)
         listCard.addView(nodeList)
+        nodeMoreButton.visibility = View.GONE
+        nodeMoreButton.setOnClickListener {
+            nodeRenderLimit += NODE_PAGE_SIZE
+            nodeStructureSignature = ""
+            refreshOnce()
+        }
+        listCard.addView(UiKit.spaced(context, nodeMoreButton, top = 4, bottom = 10, start = 16))
         column.addView(listCard)
 
         val actions = UiKit.card(context)
@@ -412,11 +549,11 @@ class PhoneUi(
 
         // 订阅：可添加多个来源，逐个更新或删除。
         val subscription = UiKit.card(context)
-        subscription.addView(UiKit.text(context, "订阅", 13f, UiKit.MUTED))
+        subscription.addView(cardTitle("订阅"))
         subscription.addView(UiKit.spaced(context, subscriptionList, top = 8))
         val subscriptionRow = UiKit.row(context)
         subscriptionRow.addView(subscriptionUrlInput, weight(1))
-        subscriptionRow.addView(UiKit.button(context, "添加") { addSubscription() })
+        subscriptionRow.addView(UiKit.button(context, "添加") { addSubscription() }, widthWrap())
         subscription.addView(UiKit.spaced(context, subscriptionRow, top = 8))
         subscription.addView(
             UiKit.spaced(context, UiKit.button(context, "更新全部订阅") { updateSubscription() }, top = 8),
@@ -426,13 +563,20 @@ class PhoneUi(
     }
 
     private fun buildLogsPage(): View {
-        val column = UiKit.column(context).apply {
-            setPadding(UiKit.dp(context, 20), 0, UiKit.dp(context, 20), UiKit.dp(context, 28))
-        }
+        val column = pageColumn()
         val card = UiKit.card(context)
         val head = UiKit.row(context)
-        head.addView(UiKit.text(context, "运行日志", 13f, UiKit.MUTED), weight(1))
+        head.addView(cardTitle("运行日志"), weight(1))
         head.addView(logCount)
+        head.addView(
+            UiKit.button(context, "清空") {
+                logBuffer.clear()
+                logRendered = ""
+                logView.text = ""
+                logCount.text = "0 条"
+            },
+            widthWrap(),
+        )
         card.addView(head)
         card.addView(UiKit.spaced(context, logView, top = 8))
         column.addView(card)
@@ -440,12 +584,10 @@ class PhoneUi(
     }
 
     private fun buildSettingsPage(): View {
-        val column = UiKit.column(context).apply {
-            setPadding(UiKit.dp(context, 20), 0, UiKit.dp(context, 20), UiKit.dp(context, 28))
-        }
+        val column = pageColumn()
 
         val basic = UiKit.card(context)
-        basic.addView(UiKit.text(context, "基础配置", 12f, UiKit.MUTED))
+        basic.addView(cardTitle("基础配置"))
         basic.addView(UiKit.spaced(context, field("代理模式", settingsModeSeg.view), top = 10))
         basic.addView(UiKit.spaced(context, field("本地监听", listenInput), top = 10))
         basic.addView(UiKit.spaced(context, field("控制接口", apiInput), top = 10))
@@ -464,13 +606,7 @@ class PhoneUi(
                 top = 4,
             ),
         )
-        basic.addView(
-            UiKit.spaced(
-                context,
-                field("DNS 查询", dnsSeg.view),
-                top = 10,
-            ),
-        )
+        basic.addView(UiKit.spaced(context, field("DNS 查询", dnsSeg.view), top = 10))
         basic.addView(
             UiKit.spaced(
                 context,
@@ -493,7 +629,7 @@ class PhoneUi(
         column.addView(basic)
 
         val subscription = UiKit.card(context)
-        subscription.addView(UiKit.text(context, "主订阅地址", 13f, UiKit.MUTED))
+        subscription.addView(cardTitle("主订阅地址"))
         subscription.addView(
             UiKit.spaced(
                 context,
@@ -512,17 +648,17 @@ class PhoneUi(
         column.addView(subscription)
 
         val bypass = UiKit.card(context)
-        bypass.addView(UiKit.text(context, "例外规则（命中即直连）", 13f, UiKit.MUTED))
+        bypass.addView(cardTitle("例外规则（命中即直连）"))
         bypass.addView(UiKit.spaced(context, bypassList, top = 8))
         val bypassRow = UiKit.row(context)
         bypassRow.addView(bypassInput, weight(1))
-        bypassRow.addView(UiKit.button(context, "添加") { addBypass() })
+        bypassRow.addView(UiKit.button(context, "添加") { addBypass() }, widthWrap())
         bypass.addView(UiKit.spaced(context, bypassRow, top = 8))
         column.addView(bypass)
 
         // 分应用代理：银行 / 政务类 App 可单独直连（或反过来只让某些 App 走代理）。
         val apps = UiKit.card(context)
-        apps.addView(UiKit.text(context, "分应用代理", 13f, UiKit.MUTED))
+        apps.addView(cardTitle("分应用代理"))
         apps.addView(
             UiKit.spaced(
                 context,
@@ -542,14 +678,15 @@ class PhoneUi(
         appSearch.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {
-                loadAppRules()
+                handler.removeCallbacks(appFilterTask)
+                handler.postDelayed(appFilterTask, SEARCH_DEBOUNCE_MS)
             }
             override fun afterTextChanged(editable: android.text.Editable?) = Unit
         })
         column.addView(apps)
 
         val raw = UiKit.card(context)
-        raw.addView(UiKit.text(context, "原始配置", 13f, UiKit.MUTED))
+        raw.addView(cardTitle("原始配置"))
         raw.addView(UiKit.spaced(context, rawPath, top = 4))
         raw.addView(UiKit.spaced(context, rawToggle, top = 8))
         rawToggle.setOnClickListener { toggleRaw() }
@@ -565,14 +702,36 @@ class PhoneUi(
         return column
     }
 
-    /** 载入并渲染分应用代理列表。 */
+    /**
+     * 载入并渲染分应用代理列表。
+     *
+     * PackageManager 的扫描放到 worker（应用多的机型上主线程会卡），结果缓存；
+     * 搜索只做内存过滤，不再重复扫描。
+     */
     private fun loadAppRules() {
-        val filter = appSearch.text.toString().trim()
-        val all = try {
-            AppRules.installedApps(context)
-        } catch (error: Exception) {
-            emptyList()
+        val cached = installedAppsCache
+        if (cached != null) {
+            renderAppRules(cached)
+            return
         }
+        appSummary.text = "正在读取已安装应用…"
+        worker.execute {
+            val all = try {
+                AppRules.installedApps(context)
+            } catch (error: Exception) {
+                Log.w(TAG, "failed to list installed apps", error)
+                emptyList()
+            }
+            handler.post {
+                installedAppsCache = all
+                renderAppRules(all)
+            }
+        }
+    }
+
+    /** 渲染已安装应用（内存过滤 + 前 N 个）。 */
+    private fun renderAppRules(all: List<AppRules.AppEntry>) {
+        val filter = appSearch.text.toString().trim()
         val matched = if (filter.isEmpty()) {
             all
         } else {
@@ -583,8 +742,8 @@ class PhoneUi(
         }
         val directCount = all.count { it.mode == AppRules.MODE_DIRECT }
         val proxyCount = all.count { it.mode == AppRules.MODE_PROXY }
-        appSummary.text = "共 ${all.size} 个应用 · 直连 ${directCount} · 强制走代理 ${proxyCount}" +
-            if (matched.size > appListLimit) " · 显示前 ${appListLimit} 个" else ""
+        appSummary.text = "共 ${all.size} 个应用 · 直连 $directCount · 强制走代理 $proxyCount" +
+            if (matched.size > appListLimit) " · 显示前 $appListLimit 个" else ""
 
         appList.removeAllViews()
         for (entry in matched.take(appListLimit)) {
@@ -607,40 +766,54 @@ class PhoneUi(
         val row = UiKit.row(context).apply {
             setPadding(0, UiKit.dp(context, 4), 0, UiKit.dp(context, 4))
         }
-        val name = UiKit.text(context, entry.label, 14f, UiKit.TEXT)
+        val name = UiKit.text(context, entry.label, 14f, UiKit.TEXT).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
         name.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         row.addView(name)
         val options = UiKit.row(context)
-        val buttons = mutableMapOf<String, android.widget.TextView>()
+        val buttons = mutableMapOf<String, TextView>()
         for (pair in listOf(
             AppRules.MODE_DEFAULT to "默认",
             AppRules.MODE_DIRECT to "直连",
             AppRules.MODE_PROXY to "代理",
         )) {
             val mode = pair.first
-            val button = UiKit.button(context, pair.second)
-            buttons[mode] = button
-            button.setOnClickListener {
-                AppRules.setMode(context, entry.packageName, mode)
-                loadAppRules()
+            val active = entry.mode == mode
+            val button = UiKit.text(context, pair.second, 12f, if (active) UiKit.ACCENT else UiKit.TEXT, bold = true).apply {
+                gravity = Gravity.CENTER
+                minHeight = UiKit.dp(context, 36)
+                minWidth = UiKit.dp(context, 44)
+                setPadding(UiKit.dp(context, 8), UiKit.dp(context, 6), UiKit.dp(context, 8), UiKit.dp(context, 6))
+                background = UiKit.ripple(
+                    context,
+                    UiKit.rounded(context, if (active) UiKit.soft(UiKit.ACCENT) else UiKit.PANEL_2, null, 8),
+                    8,
+                )
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    AppRules.setMode(context, entry.packageName, mode)
+                    installedAppsCache = installedAppsCache?.map { item ->
+                        if (item.packageName == entry.packageName) item.copy(mode = mode) else item
+                    }
+                    loadAppRules()
+                }
             }
-            options.addView(button)
+            buttons[mode] = button
+            options.addView(button, widthWrapWithMargin())
         }
         row.addView(options)
-        // 高亮当前模式。
-        for (pair in buttons) {
-            pair.value.setTextColor(if (pair.key == entry.mode) UiKit.ACCENT else UiKit.TEXT)
-        }
         return row
     }
 
     private fun buildAboutPage(): View {
-        val column = UiKit.column(context).apply {
-            setPadding(UiKit.dp(context, 20), 0, UiKit.dp(context, 20), UiKit.dp(context, 28))
-        }
+        val column = pageColumn()
 
         val info = UiKit.card(context)
-        info.addView(UiKit.text(context, "关于 BOOMRouter", 13f, UiKit.MUTED))
+        info.addView(cardTitle("关于 BOOMRouter"))
         info.addView(
             UiKit.spaced(
                 context,
@@ -685,7 +858,7 @@ class PhoneUi(
         column.addView(info)
 
         val donate = UiKit.card(context)
-        donate.addView(UiKit.text(context, "支持与赞赏", 13f, UiKit.MUTED))
+        donate.addView(cardTitle("支持与赞赏"))
         donate.addView(
             UiKit.spaced(
                 context,
@@ -701,7 +874,7 @@ class PhoneUi(
         donate.addView(
             UiKit.spaced(
                 context,
-                UiKit.button(context, "★ 去 GitHub Star 项目") { openExternal(ABOUT_REPO) },
+                UiKit.button(context, "去 GitHub Star 项目") { openExternal(ABOUT_REPO) },
                 top = 10,
             ),
         )
@@ -718,31 +891,62 @@ class PhoneUi(
         return column
     }
 
-    /** 后台加载微信赞赏码：从内置守护进程的 `/ui/wechat-pay.png` 拉取，失败只记日志不阻塞界面。 */
+    /**
+     * 后台加载微信赞赏码。
+     *
+     * 首选**进程内解密**：收款码以密文形式内嵌在原生库里，`nativeDonateQr()` 直接
+     * 返回 PNG 字节，不受控制接口端口 / 令牌影响，也不需要联网。
+     * 原生库不可用时才退回 HTTP 拉取；两条路都失败只记日志，不阻塞界面。
+     */
     private fun loadDonateQr() {
         worker.execute {
-            val bitmap = try {
-                val connection = URL(DaemonApi.baseUrl(context) + "/ui/wechat-pay.png")
-                    .openConnection() as HttpURLConnection
-                connection.connectTimeout = 4000
-                connection.readTimeout = 8000
-                try {
-                    if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                        connection.inputStream.use { BitmapFactory.decodeStream(it) }
-                    } else {
-                        Log.w(TAG, "donate qr http ${connection.responseCode}")
-                        null
-                    }
-                } finally {
-                    connection.disconnect()
-                }
-            } catch (error: Exception) {
-                Log.w(TAG, "failed to load donate qr", error)
-                null
-            }
+            val bitmap = decodeDonateQrNative() ?: loadDonateQrOverHttp()
             if (bitmap != null) {
                 handler.post { aboutQr.setImageBitmap(bitmap) }
             }
+        }
+    }
+
+    /** 进程内解密收款码；原生库缺失或解密失败时返回 `null`。 */
+    private fun decodeDonateQrNative(): Bitmap? {
+        val bytes = try {
+            BoomingCore.nativeDonateQr()
+        } catch (error: Throwable) {
+            // 原生库加载失败会抛 UnsatisfiedLinkError（Error 而非 Exception），这里一并兜住。
+            Log.w(TAG, "native donate qr unavailable", error)
+            null
+        } ?: return null
+        if (bytes.isEmpty()) {
+            Log.w(TAG, "native donate qr returned empty payload")
+            return null
+        }
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        if (bitmap == null) {
+            Log.w(TAG, "native donate qr payload is not a decodable image")
+        }
+        return bitmap
+    }
+
+    /** 兜底：从内置守护进程的控制接口拉取收款码图片。 */
+    private fun loadDonateQrOverHttp(): Bitmap? {
+        return try {
+            val connection = URL(DaemonApi.baseUrl(context) + "/ui/wechat-pay.png")
+                .openConnection() as HttpURLConnection
+            connection.connectTimeout = 4000
+            connection.readTimeout = 8000
+            try {
+                if (connection.responseCode == HttpURLConnection.HTTP_OK) {
+                    connection.inputStream.use { BitmapFactory.decodeStream(it) }
+                } else {
+                    Log.w(TAG, "donate qr http ${connection.responseCode}")
+                    null
+                }
+            } finally {
+                connection.disconnect()
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "failed to load donate qr", error)
+            null
         }
     }
 
@@ -760,15 +964,7 @@ class PhoneUi(
         // iOS 风格标签栏：微透底 + 顶部发丝线 + 图标 / 文字选中态。
         navBar.setBackgroundColor(0xF21C1C1E.toInt())
         navBar.elevation = UiKit.dp(context, 12).toFloat()
-        navBar.addView(
-            View(context).apply {
-                setBackgroundColor(UiKit.BORDER)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    maxOf(1, (UiKit.dp(context, 1) * 0.5f).toInt()),
-                )
-            },
-        )
+        navBar.addView(UiKit.hairline(context))
         navItemsRow.apply {
             setPadding(UiKit.dp(context, 8), UiKit.dp(context, 4), UiKit.dp(context, 8), UiKit.dp(context, 4))
             layoutParams = LinearLayout.LayoutParams(
@@ -866,36 +1062,46 @@ class PhoneUi(
 
     // ---------- 轮询 ----------
 
+    /**
+     * 单一轮询调度：上一轮请求没回来时不叠加请求，回来后隔一个间隔再发下一轮。
+     *
+     * 旧版是一条 `Thread` 死循环 sleep，和 `refreshOnce` 的 worker 会同时打接口；
+     * 现在统一走主线程 Handler 排期，`stop()` 一次就能停干净。
+     */
+    private val pollTask: Runnable = object : Runnable {
+        override fun run() {
+            if (!polling || refreshing) {
+                return
+            }
+            refreshing = true
+            worker.execute {
+                val snapshot = fetch()
+                handler.post {
+                    refreshing = false
+                    if (polling) {
+                        if (snapshot != null) {
+                            apply(snapshot)
+                        }
+                        handler.postDelayed(this, POLL_INTERVAL_MS)
+                    }
+                }
+            }
+        }
+    }
+
     private fun startPolling() {
         if (polling) {
             return
         }
         polling = true
-        Thread {
-            while (polling) {
-                val snapshot = fetch()
-                handler.post {
-                    if (polling && snapshot != null) {
-                        apply(snapshot)
-                    }
-                }
-                try {
-                    Thread.sleep(2500)
-                } catch (interrupted: InterruptedException) {
-                    return@Thread
-                }
-            }
-        }.apply {
-            isDaemon = true
-            start()
-        }
+        handler.post(pollTask)
     }
 
     /** 停止轮询（界面销毁时调用）。 */
     fun stop() {
         polling = false
-        worker.shutdownNow()
         handler.removeCallbacksAndMessages(null)
+        worker.shutdownNow()
     }
 
     private data class Snapshot(
@@ -905,6 +1111,7 @@ class PhoneUi(
         val logs: JSONArray?,
         val config: JSONObject?,
         val subscriptions: JSONObject?,
+        val region: JSONObject?,
         val error: String?,
     )
 
@@ -916,16 +1123,33 @@ class PhoneUi(
             val logs = if (currentPage == "logs") DaemonApi.logs(context, logSeq, 200) else null
             val config = if (currentPage == "settings") DaemonApi.get(context, "/config") else null
             val subscriptions = if (currentPage == "nodes") {
-                DaemonApi.get(context, "/subscriptions")
+                try {
+                    DaemonApi.get(context, "/subscriptions")
+                } catch (error: Exception) {
+                    Log.w(TAG, "subscriptions fetch failed", error)
+                    null
+                }
             } else {
                 null
             }
-            Snapshot(status, stats, nodes, logs, config, subscriptions, null)
+            // AI 地区判定结果只存在内核内存里，取不到不影响其它数据。
+            val region = if (currentPage == "nodes" || currentPage == "status") {
+                try {
+                    DaemonApi.get(context, "/probe/region")
+                } catch (error: Exception) {
+                    Log.w(TAG, "region fetch failed", error)
+                    null
+                }
+            } else {
+                null
+            }
+            Snapshot(status, stats, nodes, logs, config, subscriptions, region, null)
         } catch (error: Exception) {
-            Snapshot(null, null, null, null, null, null, error.message ?: "无法连接控制接口")
+            Snapshot(null, null, null, null, null, null, null, error.message ?: "无法连接控制接口")
         }
     }
 
+    /** 立即刷新一次（用户操作后调用；不打断轮询节奏）。 */
     private fun refreshOnce() {
         worker.execute {
             val snapshot = fetch()
@@ -952,7 +1176,6 @@ class PhoneUi(
             val strategy = if (status.optString("strategy") == "auto") "自动选路" else "手动选路"
             statusHint.text = "${modeLabel(status.optString("mode"))} · $strategy · " +
                 "监听 ${status.optString("listen")} · 节点 ${status.optInt("nodes")} / 规则 ${status.optInt("rules")}"
-            statusNode.text = "v" + status.optString("version")
             aboutVersion.text = "v" + status.optString("version")
             trafficMeta.text = "累计 上 ${UiKit.fmtBytes(snapshot.stats?.optLong("up") ?: 0)}" +
                 " · 下 ${UiKit.fmtBytes(snapshot.stats?.optLong("down") ?: 0)}" +
@@ -964,86 +1187,274 @@ class PhoneUi(
             settingsModeSeg.select(mode)
         }
         snapshot.stats?.let { stats ->
-            trafficUp.text = UiKit.fmtBytes(stats.optLong("up_rate")) + "/s"
-            trafficDown.text = UiKit.fmtBytes(stats.optLong("down_rate")) + "/s"
+            val upRate = stats.optLong("up_rate")
+            val downRate = stats.optLong("down_rate")
+            trafficUp.text = UiKit.fmtBytes(upRate) + "/s"
+            trafficDown.text = UiKit.fmtBytes(downRate) + "/s"
             trafficConn.text = stats.optInt("conns_active").toString()
+            trafficChart.push(upRate, downRate)
         }
+        snapshot.region?.let { region -> applyRegion(region) }
         snapshot.nodes?.let { renderNodes(it) }
         snapshot.subscriptions?.let { renderSubscriptions(it) }
         snapshot.logs?.let { renderLogs(it) }
         snapshot.config?.let { renderConfig(it) }
     }
 
+    // ---------- AI 可用性 ----------
+
+    /** 单个节点的 AI 判定结果。 */
+    private data class RegionInfo(
+        val region: String,
+        val gemini: Boolean,
+        val antigravity: Boolean,
+        val chatgpt: Boolean,
+        val claude: Boolean,
+        val grok: Boolean,
+        /** IPv6 出口的判定结果；节点没有 IPv6 出口时为 null。 */
+        val v6: RegionFamily? = null,
+        /** IPv4 与 IPv6 两族结论是否不同。 */
+        val familyDiff: Boolean = false,
+    ) {
+        fun allOk(): Boolean = gemini && antigravity && chatgpt && claude && grok
+
+        fun noneOk(): Boolean = !gemini && !antigravity && !chatgpt && !claude && !grok
+
+        fun flag(key: String): Boolean = when (key) {
+            "gemini" -> gemini
+            "antigravity" -> antigravity
+            "chatgpt" -> chatgpt
+            "claude" -> claude
+            else -> grok
+        }
+    }
+
+    /** 某个地址族出口的判定结果（IPv6 用）。 */
+    private data class RegionFamily(
+        val region: String,
+        val gemini: Boolean,
+        val antigravity: Boolean,
+        val chatgpt: Boolean,
+        val claude: Boolean,
+        val grok: Boolean,
+    ) {
+        fun flag(key: String): Boolean = when (key) {
+            "gemini" -> gemini
+            "antigravity" -> antigravity
+            "chatgpt" -> chatgpt
+            "claude" -> claude
+            else -> grok
+        }
+    }
+
+    private fun parseRegionFamily(item: JSONObject?): RegionFamily? {
+        if (item == null || item == JSONObject.NULL) return null
+        return RegionFamily(
+            region = item.optString("region").takeIf { it.isNotEmpty() && it != "null" } ?: "??",
+            gemini = item.optBoolean("gemini"),
+            antigravity = item.optBoolean("antigravity"),
+            chatgpt = item.optBoolean("chatgpt"),
+            claude = item.optBoolean("claude"),
+            grok = item.optBoolean("grok"),
+        )
+    }
+
+    private fun applyRegion(payload: JSONObject) {
+        val list = payload.optJSONArray("nodes") ?: JSONArray()
+        val map = HashMap<String, RegionInfo>(list.length())
+        for (index in 0 until list.length()) {
+            val item = list.optJSONObject(index) ?: continue
+            val node = item.optString("node")
+            if (node.isEmpty()) {
+                continue
+            }
+            map[node] = RegionInfo(
+                region = item.optString("region").takeIf { it.isNotEmpty() && it != "null" } ?: "??",
+                gemini = item.optBoolean("gemini"),
+                antigravity = item.optBoolean("antigravity"),
+                chatgpt = item.optBoolean("chatgpt"),
+                claude = item.optBoolean("claude"),
+                grok = item.optBoolean("grok"),
+                v6 = parseRegionFamily(item.optJSONObject("v6")),
+                familyDiff = item.optBoolean("family_diff"),
+            )
+        }
+        regionMap = map
+        val total = map.size
+        val v6Total = map.values.count { it.v6 != null }
+        for ((key, chip) in aiChips) {
+            val label = when (key) {
+                "gemini" -> "Gemini"
+                "antigravity" -> "Antigravity"
+                "chatgpt" -> "ChatGPT"
+                "claude" -> "Claude"
+                else -> "Grok"
+            }
+            val count = map.values.count { it.flag(key) }
+            val v6Count = map.values.count { it.v6?.flag(key) == true }
+            val color = when {
+                total == 0 -> UiKit.MUTED
+                count == total -> UiKit.OK
+                count == 0 -> UiKit.BAD
+                else -> UiKit.WARN
+            }
+            val labelText = when {
+                total == 0 -> "$label -"
+                v6Total > 0 -> "$label $count/$total · v6 $v6Count/$v6Total"
+                else -> "$label $count/$total"
+            }
+            if (chip.text.toString() != labelText) {
+                chip.text = labelText
+                chip.setTextColor(color)
+                chip.background = UiKit.rounded(context, UiKit.soft(color), null, 8)
+            }
+        }
+        val diffCount = map.values.count { it.familyDiff }
+        aiDetail.text = if (total == 0) {
+            "尚未评估。点击下方按钮，逐节点模拟连接后判定出口地区与各项 AI 服务可用性。"
+        } else {
+            buildString {
+                append("已评估 $total 个节点")
+                if (v6Total > 0) append(" · IPv6 出口 $v6Total 个")
+                if (diffCount > 0) append(" · 两族结论不同 $diffCount 个")
+                append(" · 结果只存在内核内存里，重启内核后需重新评估。")
+            }
+        }
+    }
+
+    /** 发起一轮 AI 可用性评估（逐节点真实 HTTPS 请求，可能耗时几分钟）。 */
+    private fun probeAi() {
+        actionWithResult("AI 可用性评估中，逐节点模拟连接，可能需要几分钟…") {
+            val result = DaemonApi.post(context, "/probe/region", null, REGION_PROBE_TIMEOUT_MS)
+            "评估完成：Gemini ${result.optInt("gemini")} · AG ${result.optInt("antigravity")} · " +
+                "ChatGPT ${result.optInt("chatgpt")} · Claude ${result.optInt("claude")} · " +
+                "Grok ${result.optInt("grok")} / ${result.optInt("nodes")} 个节点"
+        }
+    }
+
     // ---------- 节点页 ----------
 
-    private fun renderNodes(nodes: JSONArray) {
-        val filter = nodeSearch.text.toString().trim()
-        val rows = mutableListOf<String>()
-        val items = mutableListOf<JSONObject>()
-        var total = 0
+    /** 节点列表的一行数据（从 `/nodes` 解析出来，避免反复读 JSONObject）。 */
+    private data class NodeItem(
+        val name: String,
+        val server: String,
+        val port: Int,
+        val protocol: String,
+        val transport: String,
+        val security: String,
+        val latencyMs: Double,
+        val ok: Boolean,
+        val effective: Boolean,
+        val lastError: String,
+    )
+
+    /** 节点行里需要原地更新的 View。 */
+    private class NodeRowViews(
+        val name: TextView,
+        val status: TextView,
+        val meta: TextView,
+        val ai: TextView,
+        val error: TextView,
+        val select: TextView,
+    )
+
+    private fun parseNodes(nodes: JSONArray): List<NodeItem> {
+        val items = ArrayList<NodeItem>(nodes.length())
         for (index in 0 until nodes.length()) {
             val node = nodes.optJSONObject(index) ?: continue
             val name = node.optString("name")
-            total++
-            val signature = buildString {
-                append(name).append('|').append(node.optString("server"))
-                append('|').append(node.optInt("port")).append('|').append(node.optDouble("latency_ms", -1.0))
-                append('|').append(node.optBoolean("effective"))
+            if (name.isEmpty()) {
+                continue
             }
-            rows.add(signature)
-            items.add(node)
+            items.add(
+                NodeItem(
+                    name = name,
+                    server = node.optString("server"),
+                    port = node.optInt("port"),
+                    protocol = node.optString("protocol"),
+                    transport = node.optString("transport"),
+                    security = node.optString("security"),
+                    latencyMs = node.optDouble("latency_ms", -1.0),
+                    ok = node.optBoolean("ok"),
+                    effective = node.optBoolean("effective"),
+                    lastError = node.optString("last_error").takeIf { it.isNotEmpty() && it != "null" } ?: "",
+                ),
+            )
         }
+        return items
+    }
+
+    private fun renderNodes(nodes: JSONArray) {
+        val filter = nodeSearch.text.toString().trim()
+        val parsed = parseNodes(nodes)
         // 排序：按名称（自然序，数字按数值比：B02 < B10）或按延迟（没测速的排最后）。
-        if (sortByLatency) {
-            items.sortWith { left, right ->
+        val sorted = if (sortByLatency) {
+            parsed.sortedWith { left, right ->
                 val byLatency = latencyKey(left).compareTo(latencyKey(right))
                 if (byLatency != 0) {
                     byLatency
                 } else {
-                    compareNatural(left.optString("name"), right.optString("name"))
+                    compareNatural(left.name, right.name)
                 }
             }
         } else {
-            items.sortWith { left, right ->
-                compareNatural(left.optString("name"), right.optString("name"))
+            parsed.sortedWith { left, right -> compareNatural(left.name, right.name) }
+        }
+        val matched = if (filter.isEmpty()) {
+            sorted
+        } else {
+            sorted.filter {
+                it.name.contains(filter, ignoreCase = true) || it.server.contains(filter, ignoreCase = true)
             }
         }
-        val container = UiKit.column(context)
-        for (node in items) {
-            val name = node.optString("name")
-            if (filter.isNotEmpty() &&
-                !name.contains(filter, ignoreCase = true) &&
-                !node.optString("server").contains(filter, ignoreCase = true)
-            ) {
-                continue
+        val visible = matched.take(nodeRenderLimit)
+
+        // 结构签名只包含「行集合与顺序」：延迟变化不会触发重建。
+        val signature = (if (sortByLatency) "lat" else "name") + "|" + filter + "|" +
+            visible.joinToString(",") { it.name }
+        if (signature != nodeStructureSignature) {
+            nodeStructureSignature = signature
+            rebuildNodeList(visible)
+        } else {
+            for (item in visible) {
+                nodeRowHolders[item.name]?.let { bindNodeRow(it, item) }
             }
-            container.addView(nodeRow(node))
         }
-        nodeSummary.text = "共 $total 个节点" + if (filter.isEmpty()) "" else " · 命中 ${container.childCount} 个"
-        val signature = (if (sortByLatency) "lat" else "name") + "|" + rows.joinToString(";")
-        if (signature != nodeSignature) {
-            nodeSignature = signature
-            nodeList.removeAllViews()
-            if (total == 0) {
-                nodeList.addView(
-                    UiKit.text(
-                        context,
-                        if (filter.isEmpty()) "还没有节点，添加订阅或导入节点链接即可。" else "没有匹配的节点。",
-                        12f,
-                        UiKit.MUTED,
-                    ),
-                )
+        val remaining = matched.size - visible.size
+        nodeMoreButton.visibility = if (remaining > 0) View.VISIBLE else View.GONE
+        nodeMoreButton.text = "显示更多（还有 $remaining 个）"
+        nodeSummary.text = "共 ${parsed.size} 个节点" +
+            if (filter.isEmpty()) "" else " · 命中 ${matched.size} 个"
+    }
+
+    /** 重建节点列表（只在排序 / 筛选 / 分页变化时发生）。 */
+    private fun rebuildNodeList(items: List<NodeItem>) {
+        nodeRowHolders.clear()
+        nodeList.removeAllViews()
+        if (items.isEmpty()) {
+            val hint = if (nodeSearch.text.isNullOrEmpty()) {
+                "还没有节点，添加订阅或导入节点链接即可。"
             } else {
-                nodeList.addView(container)
+                "没有匹配的节点。"
             }
+            nodeList.addView(
+                UiKit.text(context, hint, 12f, UiKit.MUTED).apply {
+                    setPadding(UiKit.dp(context, 16), UiKit.dp(context, 16), UiKit.dp(context, 16), UiKit.dp(context, 16))
+                },
+            )
+            return
+        }
+        for ((index, item) in items.withIndex()) {
+            if (index > 0) {
+                nodeList.addView(UiKit.hairline(context))
+            }
+            nodeList.addView(buildNodeRow(item))
         }
     }
 
     /** 延迟排序键：没测速（-1）的排最后。 */
-    private fun latencyKey(node: JSONObject): Double {
-        val latency = node.optDouble("latency_ms", -1.0)
-        return if (latency < 0) Double.MAX_VALUE else latency
-    }
+    private fun latencyKey(node: NodeItem): Double =
+        if (node.latencyMs < 0) Double.MAX_VALUE else node.latencyMs
 
     /** 自然序比较：数字段按数值比较，其余按字符比较（B02 排在 B10 前面）。 */
     private fun compareNatural(left: String, right: String): Int {
@@ -1083,52 +1494,143 @@ class PhoneUi(
         return (left.length - indexLeft) - (right.length - indexRight)
     }
 
-    private fun nodeRow(node: JSONObject): View {
-        val card = UiKit.card(context).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = UiKit.dp(context, 6) }
+    /** 节点行：分组面里的一行（不是一张卡片）。 */
+    private fun buildNodeRow(item: NodeItem): View {
+        val row = UiKit.column(context).apply {
+            setPadding(UiKit.dp(context, 16), UiKit.dp(context, 12), UiKit.dp(context, 16), UiKit.dp(context, 12))
         }
         val head = UiKit.row(context)
-        val name = UiKit.text(context, node.optString("name"), 15f, UiKit.TEXT, bold = true)
+        val name = UiKit.text(context, item.name, 15f, UiKit.TEXT, bold = true).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
         head.addView(name, weight(1))
-        val latency = node.optDouble("latency_ms", -1.0)
-        val ok = node.optBoolean("ok")
-        val chip = when {
-            node.optBoolean("effective") -> UiKit.chip(context, "使用中", UiKit.OK)
-            latency >= 0 -> UiKit.chip(context, String.format("%.0f ms", latency), UiKit.MUTED)
-            !ok -> UiKit.chip(context, "不可用", UiKit.BAD)
-            else -> UiKit.chip(context, "未测速", UiKit.MUTED)
+        val status = UiKit.text(context, "", 11f, UiKit.MUTED, bold = true).apply {
+            setPadding(UiKit.dp(context, 8), UiKit.dp(context, 3), UiKit.dp(context, 8), UiKit.dp(context, 3))
         }
-        head.addView(chip)
-        card.addView(head)
-        card.addView(
-            UiKit.spaced(
-                context,
-                UiKit.text(
-                    context,
-                    "${node.optString("server")}:${node.optInt("port")} · " +
-                        "${node.optString("protocol")}/${node.optString("transport")}",
-                    12f,
-                    UiKit.MUTED,
-                ),
-                top = 4,
-            ),
-        )
-        val error = node.optString("last_error")
-        if (error.isNotEmpty() && error != "null") {
-            card.addView(UiKit.spaced(context, UiKit.text(context, error, 12f, UiKit.BAD), top = 4))
+        head.addView(status, widthWrap())
+        row.addView(head)
+
+        val meta = UiKit.text(context, "", 12f, UiKit.MUTED)
+        row.addView(UiKit.spaced(context, meta, top = 4))
+        val ai = UiKit.text(context, "", 12f, UiKit.MUTED)
+        row.addView(UiKit.spaced(context, ai, top = 4))
+        val error = UiKit.text(context, "", 12f, UiKit.BAD)
+        row.addView(UiKit.spaced(context, error, top = 4))
+
+        val actions = UiKit.row(context).apply { gravity = Gravity.END }
+        val select = UiKit.text(context, "选用", 12f, UiKit.TEXT, bold = true).apply {
+            gravity = Gravity.CENTER
+            minHeight = UiKit.dp(context, 34)
+            setPadding(UiKit.dp(context, 12), UiKit.dp(context, 6), UiKit.dp(context, 12), UiKit.dp(context, 6))
+            background = UiKit.ripple(context, UiKit.rounded(context, UiKit.PANEL_2, null, 8), 8)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                action("切换节点…") { DaemonApi.post(context, "/select?name=" + encode(item.name)) }
+            }
         }
-        val actions = UiKit.row(context)
-        actions.gravity = Gravity.END
-        actions.addView(
-            UiKit.button(context, "选用", primary = node.optBoolean("effective")) {
-                action("切换节点…") { DaemonApi.post(context, "/select?name=" + encode(node.optString("name"))) }
-            },
+        actions.addView(select, widthWrap())
+        row.addView(UiKit.spaced(context, actions, top = 8))
+
+        val views = NodeRowViews(name, status, meta, ai, error, select)
+        nodeRowHolders[item.name] = views
+        bindNodeRow(views, item)
+        return row
+    }
+
+    /** 原地更新一行的文字（不动 View 结构）。 */
+    private fun bindNodeRow(views: NodeRowViews, item: NodeItem) {
+        setTextIfChanged(views.name, item.name)
+        val (label, color) = when {
+            item.effective -> "使用中" to UiKit.OK
+            item.latencyMs >= 0 -> String.format(Locale.US, "%.0f ms", item.latencyMs) to UiKit.MUTED
+            !item.ok -> "不可用" to UiKit.BAD
+            else -> "未测速" to UiKit.MUTED
+        }
+        setTextIfChanged(views.status, label)
+        if (views.status.currentTextColor != color) {
+            views.status.setTextColor(color)
+            views.status.background = UiKit.rounded(context, UiKit.soft(color), null, 999)
+        }
+        setTextIfChanged(
+            views.meta,
+            "${item.server}:${item.port} · ${item.protocol}/${item.transport}/${item.security}",
         )
-        card.addView(UiKit.spaced(context, actions, top = 8))
-        return card
+        val info = regionMap[item.name]
+        if (info == null) {
+            views.ai.visibility = View.GONE
+        } else {
+            views.ai.visibility = View.VISIBLE
+            views.ai.text = aiLine(info)
+        }
+        if (item.lastError.isEmpty()) {
+            views.error.visibility = View.GONE
+        } else {
+            views.error.visibility = View.VISIBLE
+            setTextIfChanged(views.error, item.lastError)
+        }
+        setTextIfChanged(views.select, if (item.effective) "已选用" else "选用")
+        val selectColor = if (item.effective) UiKit.ACCENT else UiKit.TEXT
+        if (views.select.currentTextColor != selectColor) {
+            views.select.setTextColor(selectColor)
+        }
+    }
+
+    /** AI 可用性一行：`G✓ A✓ GPT✗ C✗ X✗ · HK`，可用项绿色、不可用红色。 */
+    private fun aiLine(info: RegionInfo): CharSequence {
+        val builder = SpannableStringBuilder()
+        appendFamilyLine(builder, info)
+        builder.append(" · ").append(info.region)
+        // IPv6 出口结论不同时再起一行（`v6 G✓ A✓ GPT✗ C✗ X✗ · JP`）。
+        val v6 = info.v6
+        if (v6 != null && info.familyDiff) {
+            builder.append("\n")
+            builder.append("v6 ")
+            appendFamilyLine(builder, v6)
+            builder.append(" · ").append(v6.region)
+        }
+        return builder
+    }
+
+    private fun appendFamilyLine(builder: SpannableStringBuilder, info: RegionInfo) {
+        val entries = listOf(
+            "G" to info.gemini,
+            "A" to info.antigravity,
+            "GPT" to info.chatgpt,
+            "C" to info.claude,
+            "X" to info.grok,
+        )
+        appendEntries(builder, entries)
+    }
+
+    private fun appendFamilyLine(builder: SpannableStringBuilder, info: RegionFamily) {
+        val entries = listOf(
+            "G" to info.gemini,
+            "A" to info.antigravity,
+            "GPT" to info.chatgpt,
+            "C" to info.claude,
+            "X" to info.grok,
+        )
+        appendEntries(builder, entries)
+    }
+
+    private fun appendEntries(builder: SpannableStringBuilder, entries: List<Pair<String, Boolean>>) {
+        for ((index, entry) in entries.withIndex()) {
+            if (index > 0) {
+                builder.append(" ")
+            }
+            val (label, ok) = entry
+            val start = builder.length
+            builder.append(label).append(if (ok) "✓" else "✗")
+            builder.setSpan(
+                ForegroundColorSpan(if (ok) UiKit.OK else UiKit.BAD),
+                start + label.length,
+                builder.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
     }
 
     // ---------- 订阅 ----------
@@ -1147,11 +1649,14 @@ class PhoneUi(
             val nodes = item.optInt("nodes")
             val row = UiKit.row(context)
             row.addView(
-                UiKit.text(context, "$url（$nodes 个节点）", 12f, UiKit.TEXT),
+                UiKit.text(context, "$url（$nodes 个节点）", 12f, UiKit.TEXT).apply {
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                },
                 weight(1),
             )
-            row.addView(UiKit.button(context, "删除", danger = true) { removeSubscription(url) })
-            subscriptionList.addView(row)
+            row.addView(UiKit.button(context, "删除", danger = true) { removeSubscription(url) }, widthWrap())
+            subscriptionList.addView(UiKit.spaced(context, row, top = 4))
         }
     }
 
@@ -1180,6 +1685,7 @@ class PhoneUi(
 
     // ---------- 日志页 ----------
     private fun renderLogs(records: JSONArray) {
+        var appended = false
         for (index in 0 until records.length()) {
             val record = records.optJSONObject(index) ?: continue
             logSeq = maxOf(logSeq, record.optLong("seq"))
@@ -1190,21 +1696,29 @@ class PhoneUi(
             val line = "$stamp ${record.optString("level")} " +
                 "${record.optString("target")} ${record.optString("message")}"
             logBuffer.addLast(line)
+            appended = true
         }
-        while (logBuffer.size > 300) {
+        if (!appended) {
+            return
+        }
+        while (logBuffer.size > LOG_BUFFER_LIMIT) {
             logBuffer.removeFirst()
         }
         logCount.text = "${logBuffer.size} 条 · seq $logSeq"
-        logView.text = logBuffer.joinToString("\n")
+        val text = logBuffer.joinToString("\n")
+        if (text != logRendered) {
+            logRendered = text
+            logView.text = text
+        }
     }
 
-    /** 按设备时区格式化纪元毫秒（`yyyy-MM-dd HH:mm:ss.SSS`）。 */
+    /** 按设备时区格式化纪元毫秒（`MM-dd HH:mm:ss`）。 */
     private fun formatLocalMillis(timeMs: Long): String {
         if (timeMs <= 0) return ""
         return try {
-            val format = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
-            format.format(java.util.Date(timeMs))
+            logTimeFormat.format(Date(timeMs))
         } catch (error: Exception) {
+            Log.w(TAG, "failed to format time", error)
             ""
         }
     }
@@ -1256,10 +1770,8 @@ class PhoneUi(
             val entry = entries.optString(index)
             val row = UiKit.row(context)
             row.addView(UiKit.text(context, entry, 13f, UiKit.TEXT), weight(1))
-            row.addView(
-                UiKit.button(context, "删除", danger = true) { removeBypass(entry) },
-            )
-            bypassList.addView(row)
+            row.addView(UiKit.button(context, "删除", danger = true) { removeBypass(entry) }, widthWrap())
+            bypassList.addView(UiKit.spaced(context, row, top = 4))
         }
     }
 
@@ -1268,7 +1780,7 @@ class PhoneUi(
     private fun toggleTunnel() {
         if (BoomingVpnService.isRunning) {
             context.startService(
-                android.content.Intent(context, BoomingVpnService::class.java).apply {
+                Intent(context, BoomingVpnService::class.java).apply {
                     action = BoomingVpnService.ACTION_STOP
                 },
             )
@@ -1287,6 +1799,9 @@ class PhoneUi(
                     BoomingCore.nativeLastError().ifEmpty { "内核启动失败（code=$code）" },
                 )
             }
+            // 内核重启后内存态全部清空：本地缓存也跟着清。
+            installedAppsCache = null
+            regionMap = emptyMap()
         }
     }
 
@@ -1295,7 +1810,8 @@ class PhoneUi(
     }
 
     /** 切换代理模式（直连 / 规则分流 / 全局代理 / 非国内）。 */
-    private fun setMode(value: String) {        val labels = mapOf(
+    private fun setMode(value: String) {
+        val labels = mapOf(
             "direct" to "直连",
             "rules" to "规则分流",
             "global" to "全局代理",
@@ -1316,7 +1832,8 @@ class PhoneUi(
         }
     }
 
-    private fun saveBasic() {        val listen = listenInput.text.toString().trim()
+    private fun saveBasic() {
+        val listen = listenInput.text.toString().trim()
         val api = apiInput.text.toString().trim()
         val dns = dnsInput.text.toString().trim()
         val domesticDns = domesticDnsInput.text.toString().trim()
@@ -1470,7 +1987,7 @@ class PhoneUi(
 
     /** 弹一个输入框（手机端没有多行编辑控件时用系统对话框代替）。 */
     private fun prompt(title: String, onConfirm: (String) -> Unit) {
-        val editor = android.widget.EditText(context).apply {
+        val editor = EditText(context).apply {
             setTextColor(UiKit.TEXT)
             setHintTextColor(UiKit.MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -1505,6 +2022,13 @@ class PhoneUi(
 
     // ---------- 小组件 ----------
 
+    /** 只在文字真的变了才 setText（避免每轮轮询都触发一次重排）。 */
+    private fun setTextIfChanged(view: TextView, value: String) {
+        if (view.text.toString() != value) {
+            view.text = value
+        }
+    }
+
     private fun metric(value: TextView, label: String): View = UiKit.column(context).apply {
         addView(value)
         addView(UiKit.text(context, label, 12f, UiKit.MUTED))
@@ -1522,6 +2046,18 @@ class PhoneUi(
         LinearLayout.LayoutParams.WRAP_CONTENT,
         value.toFloat(),
     )
+
+    /** 不拉伸的按钮（放在行尾，宽度随文字）。 */
+    private fun widthWrap(): LinearLayout.LayoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+    )
+
+    /** 行内小按钮：宽度随文字，与左侧控件留一点间距。 */
+    private fun widthWrapWithMargin(): LinearLayout.LayoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+    ).apply { marginStart = UiKit.dp(context, 6) }
 
     private fun encode(value: String): String =
         java.net.URLEncoder.encode(value, "UTF-8")

@@ -33,8 +33,6 @@ const PROJECT_REPO: &str = "https://github.com/fogyisland/BoomRouter";
 const PROJECT_AUTHOR: &str = "fogyisland";
 /// 作者联系邮箱。
 const PROJECT_EMAIL: &str = "10853913@qq.com";
-/// 内嵌微信收款码图片（PNG）。
-const EMBEDDED_WECHAT_PAY_PNG: &[u8] = include_bytes!("../assets/wechat-pay.png");
 
 /// 地区探测覆盖的服务（Gemini / Antigravity / ChatGPT / Claude / Grok）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -812,21 +810,45 @@ impl DesktopApp {
                     RegionService::Grok => info.grok,
                 })
                 .count();
-            (usable, total)
+            // IPv6 出口单独统计（存在 IPv6 出口的节点里，该服务可用的数量）。
+            let v6_nodes: Vec<_> = region
+                .nodes
+                .iter()
+                .filter_map(|(_, info)| info.v6.as_ref())
+                .collect();
+            let v6_total = v6_nodes.len();
+            let v6_usable = v6_nodes
+                .iter()
+                .filter(|v6| match service {
+                    RegionService::Gemini => v6.gemini,
+                    RegionService::Antigravity => v6.antigravity,
+                    RegionService::ChatGpt => v6.chatgpt,
+                    RegionService::Claude => v6.claude,
+                    RegionService::Grok => v6.grok,
+                })
+                .count();
+            (usable, total, v6_usable, v6_total)
         });
         let (text, fg, bg, hint) = match region_stats {
-            Some((usable, total)) if total > 0 => {
+            Some((usable, total, v6_usable, v6_total)) if total > 0 => {
                 let (fg, bg) = if usable > 0 {
                     (palette.ok, palette.ok_soft)
                 } else {
                     (palette.bad, palette.bad_soft)
                 };
-                (
-                    format!("{name} {usable}/{total}"),
-                    fg,
-                    bg,
-                    format!("地区可用节点数 / 已判定节点数（真实请求 {hint_detail} 判定）"),
-                )
+                let label = if v6_total > 0 {
+                    format!("{name} {usable}/{total} · v6 {v6_usable}/{v6_total}")
+                } else {
+                    format!("{name} {usable}/{total}")
+                };
+                let detail = if v6_total > 0 {
+                    format!(
+                        "IPv4 可用 {usable}/{total}，IPv6 可用 {v6_usable}/{v6_total}（真实请求 {hint_detail} 判定；两族出口地区不同结论也会不同）"
+                    )
+                } else {
+                    format!("IPv4 可用 {usable}/{total}；无 IPv6 出口（真实请求 {hint_detail} 判定）")
+                };
+                (label, fg, bg, detail)
             }
             _ => {
                 let evaluated = if service == RegionService::Gemini {
@@ -2325,8 +2347,8 @@ impl DesktopApp {
                 mark(info.claude),
                 mark(info.grok)
             );
-            let hint = format!(
-                "地区判定：Gemini {}，Antigravity {}，ChatGPT {}，Claude {}，Grok {}（{}）",
+            let mut hint = format!(
+                "IPv4 出口：Gemini {}，Antigravity {}，ChatGPT {}，Claude {}，Grok {}（{}）",
                 mark(info.gemini),
                 mark(info.antigravity),
                 mark(info.chatgpt),
@@ -2334,6 +2356,33 @@ impl DesktopApp {
                 mark(info.grok),
                 info.detail
             );
+            // IPv6 出口结论（存在且与 IPv4 不同时在芯片上也标出来）。
+            let mut text = text;
+            match &info.v6 {
+                Some(v6) => {
+                    let v6code = v6.region.clone().unwrap_or_else(|| "?".to_string());
+                    hint.push_str(&format!(
+                        "\nIPv6 出口 {v6code}：Gemini {}，Antigravity {}，ChatGPT {}，Claude {}，Grok {}（{}）",
+                        mark(v6.gemini),
+                        mark(v6.antigravity),
+                        mark(v6.chatgpt),
+                        mark(v6.claude),
+                        mark(v6.grok),
+                        v6.detail
+                    ));
+                    if info.family_diff {
+                        text.push_str(&format!(
+                            " | v6 {v6code} G{} A{} GPT{} C{} X{}",
+                            mark(v6.gemini),
+                            mark(v6.antigravity),
+                            mark(v6.chatgpt),
+                            mark(v6.claude),
+                            mark(v6.grok)
+                        ));
+                    }
+                }
+                None => hint.push_str("\n无 IPv6 出口"),
+            }
             theme::chip(ui, palette, &text, fg, bg).on_hover_text(hint);
             return;
         }
@@ -2789,7 +2838,7 @@ impl eframe::App for DesktopApp {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            self.about_page(ui);
+                            self.about_page(ui, ctx);
                         });
                 }
             }
@@ -2801,9 +2850,14 @@ impl eframe::App for DesktopApp {
 }
 
 impl DesktopApp {
-    /// 关于页面：展示项目仓库、作者信息与捐助入口。
-    fn about_page(&mut self, ui: &mut egui::Ui) {
+    /// 关于页面：展示项目仓库、作者信息与赞助收款码。
+    ///
+    /// 收款码**直接内嵌在页面上**（和 Web 面板 / 手机端一致），不需要点开弹窗才能扫码。
+    fn about_page(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         let palette = theme::palette(self.theme_mode);
+        // 收款码纹理懒加载一次：进程内解密，磁盘上没有明文图片。
+        self.ensure_donate_qr_texture(ctx);
+        let donate_texture = self.donate_qr_texture.clone();
         ui.heading("关于 BOOMRouter");
         ui.weak(
             RichText::new("轻量级全自研 Rust 代理客户端（Windows 桌面 / Linux 路由器 / Android）。")
@@ -2855,16 +2909,50 @@ impl DesktopApp {
                     .color(palette.accent),
                 PROJECT_REPO,
             );
-            ui.add_space(8.0);
-            let donate_btn = egui::Button::new(
-                RichText::new("微信赞赏（小额收款）")
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-            .fill(Color32::from_rgb(7, 193, 96))
-            .rounding(egui::Rounding::same(6.0));
-            if ui.add(donate_btn).clicked() {
-                self.show_donate_modal = true;
+            ui.add_space(10.0);
+            // 收款码直接铺在页面上（与 Web 面板 / 手机原生界面一致）：不用点开弹窗。
+            let wechat_green = Color32::from_rgb(7, 193, 96);
+            match donate_texture {
+                Some(texture) => {
+                    ui.horizontal_top(|ui| {
+                        let tex_size = texture.size_vec2();
+                        let width = 220.0_f32;
+                        let height = if tex_size.x > 0.0 {
+                            width * (tex_size.y / tex_size.x)
+                        } else {
+                            width
+                        };
+                        ui.image((texture.id(), egui::vec2(width, height)));
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("微信赞赏 · 小额收款")
+                                    .strong()
+                                    .size(15.0)
+                                    .color(wechat_green),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("感谢支持开源维护，金额随意，心意最重要。")
+                                    .small()
+                                    .color(palette.text_weak),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("微信扫一扫左侧收款码")
+                                    .small()
+                                    .color(palette.text_weak),
+                            );
+                        });
+                    });
+                }
+                None => {
+                    ui.label(
+                        RichText::new("微信收款码加载失败（内置资源损坏）")
+                            .small()
+                            .color(palette.text_weak),
+                    );
+                }
             }
         });
     }
@@ -2888,19 +2976,20 @@ impl DesktopApp {
         ));
     }
 
-    /// 加载微信收款码纹理：优先读取程序同目录外置 `wechat-pay.png`，否则使用内嵌图片。
+    /// 加载微信收款码纹理。
+    ///
+    /// 收款码只以**密文**形式内嵌在二进制里（`br_core::donate`），运行时在进程内解密：
+    /// * 不再读取程序同目录的 `wechat-pay.png`——那会让别人替换收款码；
+    /// * 磁盘上不存在明文图片，也不会被随手拷走。
     fn ensure_donate_qr_texture(&mut self, ctx: &Context) {
         if self.donate_qr_checked {
             return;
         }
         self.donate_qr_checked = true;
-        let external_bytes = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("wechat-pay.png")))
-            .and_then(|path| std::fs::read(path).ok());
-        let bytes = external_bytes
-            .as_deref()
-            .unwrap_or(EMBEDDED_WECHAT_PAY_PNG);
+        let Ok(bytes) = br_core::donate::qr_png() else {
+            // 解密失败（资源被篡改或损坏）：不显示任何图片，避免展示错误内容。
+            return;
+        };
         if let Ok(img) = image::load_from_memory(bytes) {
             let rgba = img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
@@ -3516,8 +3605,9 @@ mod tests {
 
     #[test]
     fn embedded_wechat_pay_qr_decodes_as_png() {
-        let img = image::load_from_memory(EMBEDDED_WECHAT_PAY_PNG)
-            .expect("embedded wechat-pay.png should decode");
+        // 收款码以密文内嵌，运行期解密后应能解出可用的 PNG。
+        let bytes = br_core::donate::qr_png().expect("赞赏码应能解密");
+        let img = image::load_from_memory(bytes).expect("赞赏码应能解码为图片");
         assert!(img.width() >= 200 && img.height() >= 200);
     }
 }

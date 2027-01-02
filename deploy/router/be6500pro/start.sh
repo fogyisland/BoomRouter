@@ -30,6 +30,9 @@ IFACE=BOOMRouter
 # （198.18.0.0–198.18.127.255）也不在保留网段直通表里，因此查表 2022 的默认
 # 路由进入 TUN，由守护进程内置 DNS 内核按分流规则应答（境外域名走节点解析防污染）。
 DNS_SINK=198.18.255.53
+# IPv6 的 DNS 汇地址：必须**不在** fc00::/7（那是 LAN 直通规则 2020 查 main 的网段，
+# 会绕过 TUN）；2001:db8::/32 是文档保留段，本机不会真去路由它，只用来命中表 2022。
+DNS_SINK6=2001:db8::53
 
 say() {
   echo "[start] $1"
@@ -193,6 +196,11 @@ cleanup_dns_takeover() {
   while iptables -t nat -C PREROUTING -i "$lan" -p udp --dport 53 -j DNAT --to-destination "$DNS_SINK:53" 2>/dev/null; do
     iptables -t nat -D PREROUTING -i "$lan" -p udp --dport 53 -j DNAT --to-destination "$DNS_SINK:53" 2>/dev/null || break
   done
+  if command -v ip6tables >/dev/null 2>&1; then
+    while ip6tables -t nat -C PREROUTING -i "$lan" -p udp --dport 53 -j DNAT --to-destination "[$DNS_SINK6]:53" 2>/dev/null; do
+      ip6tables -t nat -D PREROUTING -i "$lan" -p udp --dport 53 -j DNAT --to-destination "[$DNS_SINK6]:53" 2>/dev/null || break
+    done
+  fi
   return 0
 }
 
@@ -200,6 +208,11 @@ cleanup_dns_takeover() {
 # TUN，由内置 DNS 内核按规则选解析器解析（境外域名经节点解析，避免被运营商
 # DNS 污染）。mDNS / SSDP 等组播发现不走单播 53，不受影响。
 # 只有 TUN 策略路由确实生效后才写入，否则查询会被主表默认路由带出 WAN 而丢包。
+#
+# **IPv6 也要接管**：Windows / 手机拿到路由器下发的 IPv6 DNS（链路本地地址）后
+# 会优先用它解析，那条路径不经过 IPv4 的 DNAT 规则 —— 客户端照样拿到代理域名的
+# AAAA，IPv6 流量直接走路由器原生 IPv6 出网，**整个绕开隧道**（实测到 Anthropic
+# 的 IPv6 出口是中国移动，而 IPv4 走的是节点）。所以 ipv6 on 时同时接管 IPv6 的 53。
 setup_dns_takeover() {
   cleanup_dns_takeover
   [ -e "$TUN_DEV" ] || return 0
@@ -217,6 +230,15 @@ setup_dns_takeover() {
     say "已接管 LAN DNS：$lan udp/53 → $DNS_SINK:53（经 TUN 内置 DNS 解析）"
   else
     say "警告：DNS 接管规则写入失败（iptables nat 表不可用？）"
+  fi
+  # IPv6 的 53 端口：仅在配置了 ipv6 on 且固件提供 ip6tables nat 表时接管。
+  if conf_enabled ipv6; then
+    if command -v ip6tables >/dev/null 2>&1 && \
+       ip6tables -t nat -I PREROUTING 1 -i "$lan" -p udp --dport 53 -j DNAT --to-destination "[$DNS_SINK6]:53" 2>/dev/null; then
+      say "已接管 LAN IPv6 DNS：$lan udp/53 → [$DNS_SINK6]:53（经 TUN 内置 DNS 解析）"
+    else
+      say "警告：IPv6 DNS 接管未生效（固件缺 ip6tables nat 表？）—— 客户端可能仍用 IPv6 DNS 解析，代理域名会拿到 AAAA 并绕开隧道"
+    fi
   fi
   return 0
 }

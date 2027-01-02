@@ -125,6 +125,33 @@ impl Value {
             _ => None,
         }
     }
+
+    /// 把值重新序列化成 JSON 文本（与 `parse` 互逆；数字按最短表示输出）。
+    pub fn to_json(&self) -> String {
+        match self {
+            Value::Null => "null".to_string(),
+            Value::Bool(value) => value.to_string(),
+            Value::Number(value) => {
+                if value.fract() == 0.0 && value.is_finite() {
+                    format!("{}", *value as i64)
+                } else {
+                    value.to_string()
+                }
+            }
+            Value::String(text) => string(text),
+            Value::Array(items) => {
+                let parts: Vec<String> = items.iter().map(Value::to_json).collect();
+                format!("[{}]", parts.join(","))
+            }
+            Value::Object(entries) => {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|(key, value)| format!("{}:{}", string(key), value.to_json()))
+                    .collect();
+                format!("{{{}}}", parts.join(","))
+            }
+        }
+    }
 }
 
 /// 最大嵌套深度。

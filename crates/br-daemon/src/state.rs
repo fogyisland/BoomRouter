@@ -13,7 +13,7 @@ use br_core::db::{self, Db};
 use br_core::dotenv::{self, EnvOverrides};
 use br_core::error::{Error, Result};
 use br_core::http_client;
-use br_core::router::Router;
+use br_core::router::{AddressForm, AiService, NodeSelector, Router};
 use br_core::stats::{ConnMetrics, Traffic};
 
 use crate::pool::{PoolSnapshot, PoolSupervisor};
@@ -96,6 +96,9 @@ pub struct AppState {
     extra_health: Mutex<HashMap<String, HashMap<String, NodeHealth>>>,
     /// 地区可用性探测结果（节点名 → 地区判定）。
     region_health: Mutex<HashMap<String, crate::region::RegionInfo>>,
+    /// 地区可用性评估结果的写入时刻（Unix 秒；0 表示还没有评估过）。
+    /// 结果保留一小时：超过一小时的快照视为过期，后台任务会重新评估。
+    region_updated_at: AtomicU64,
     /// 订阅来源 → 该来源提供的节点名（用于展示节点归属）。
     subscription_sources: Mutex<HashMap<String, Vec<String>>>,
     connections: Mutex<HashMap<u64, Arc<ConnectionEntry>>>,
@@ -126,6 +129,12 @@ pub const CHINA_DNS_SERVERS: [&str; 4] = ["223.5.5.5", "119.29.29.29", "114.114.
 
 /// 国际公共 DNS 的**内置默认**（代理解析用，用户未配置 `dns` 时生效）。
 pub const DEFAULT_INTERNATIONAL_DNS: [&str; 2] = ["8.8.4.4", "1.1.1.1"];
+
+/// 地区可用性评估结果的保留时长（秒）：一小时。
+///
+/// 评估结果只在这段时间内有效；超过后后台任务会重新评估一轮，
+/// 结果本身也会被清理（数据库里不累积）。
+pub const REGION_RESULTS_TTL_SECS: u64 = 3600;
 
 /// 挑出适合**直连解析**的 DNS 上游（国内 DNS）。
 ///
@@ -197,7 +206,7 @@ impl AppState {
         let db_handle = open_database(&config, &config_path);
         // 配置文件首部的 `# profile:` 注释（须在 config_path 被移动前读取）。
         let current_profile = read_profile_marker(&config_path);
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             config_path,
             runtime: RwLock::new(Arc::new(Runtime {
                 config,
@@ -211,6 +220,7 @@ impl AppState {
             health: Mutex::new(HashMap::new()),
             extra_health: Mutex::new(HashMap::new()),
             region_health: Mutex::new(HashMap::new()),
+            region_updated_at: AtomicU64::new(0),
             subscription_sources: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
             next_connection_id: AtomicU64::new(0),
@@ -223,7 +233,10 @@ impl AppState {
             current_profile: Mutex::new(current_profile),
             env: RwLock::new(env),
             launcher: crate::launcher::LauncherRegistry::default(),
-        }))
+        });
+        // 最近一小时内的地区评估结果直接复用（重启不用重新评估一遍）。
+        state.restore_region_results();
+        Ok(state)
     }
 
     /// 保存配置到 `BOOMRouter.conf`：端口类字段由 `.env` 管理，先还原原值再写回，
@@ -713,6 +726,79 @@ impl AppState {
         }
     }
 
+    /// 地区评估结果的写入时刻（Unix 秒；0 表示还没有评估过）。
+    pub fn region_updated_at(&self) -> u64 {
+        self.region_updated_at.load(Ordering::Relaxed)
+    }
+
+    /// 记录「一轮地区评估刚完成」：更新写入时刻并把**整轮结果写成一条记录**。
+    ///
+    /// 只保留最新一轮（数据库里一行记录，覆盖写入），不会按节点累积；
+    /// 节点太多时整轮 JSON 也只是一个字段。
+    pub fn mark_region_results(&self, ts: u64) {
+        self.region_updated_at.store(ts, Ordering::Relaxed);
+        let results = self.region_snapshot();
+        if results.is_empty() {
+            return;
+        }
+        if let Some(db) = &self.db {
+            let mut payload = String::from("{");
+            for (index, (node, info)) in results.iter().enumerate() {
+                if index > 0 {
+                    payload.push(',');
+                }
+                payload.push_str(&crate::json::string(node));
+                payload.push(':');
+                payload.push_str(&info.to_json());
+            }
+            payload.push('}');
+            if let Err(error) = db.save_region_snapshot(ts as i64, &payload) {
+                br_core::warn!("failed to persist region snapshot: {error}");
+            }
+        }
+    }
+
+    /// 启动时从数据库恢复最近一小时内的地区评估结果（超过一小时丢弃）。
+    pub fn restore_region_results(&self) {
+        let Some(db) = &self.db else {
+            return;
+        };
+        let (ts, payload) = match db.load_region_snapshot() {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return,
+            Err(error) => {
+                br_core::warn!("failed to load region snapshot: {error}");
+                return;
+            }
+        };
+        let now = db::now_secs();
+        // 超过一小时的结果视为过期：不恢复，让后台任务重新评估。
+        if ts <= 0 || now.saturating_sub(ts) > REGION_RESULTS_TTL_SECS as i64 {
+            return;
+        }
+        let Ok(value) = br_core::json::Value::parse(&payload) else {
+            br_core::warn!("region snapshot is not valid JSON; ignoring it");
+            return;
+        };
+        let mut restored = HashMap::new();
+        if let br_core::json::Value::Object(entries) = value {
+            for (node, info) in entries {
+                if let Some(parsed) = crate::region::RegionInfo::from_json(&info.to_json()) {
+                    restored.insert(node, parsed);
+                }
+            }
+        }
+        if restored.is_empty() {
+            return;
+        }
+        let count = restored.len();
+        if let Ok(mut guard) = self.region_health.lock() {
+            *guard = restored;
+        }
+        self.region_updated_at.store(ts as u64, Ordering::Relaxed);
+        br_core::info!("restored {count} region evaluation result(s) (ts {ts})");
+    }
+
     /// 取某个标签的旁路探测结果汇总。
     pub fn extra_probe_snapshot(&self, label: &str) -> ExtraProbeSnapshot {
         let extra = self.extra_health_lock();
@@ -753,6 +839,87 @@ impl AppState {
             }
         }
         config.selected.clone()
+    }
+
+    /// 按规则第四段的节点选择器（`node:`）挑一个候选节点。
+    ///
+    /// - `Fixed(name)`：固定节点；被 `exclude` 排除（刚失败过）时返回 `None`，
+    ///   不再换别的节点（调用方决定是否回退到全局选节点逻辑）；
+    /// - `Auto`：先挑「对该 AI 服务可用 + 健康 + 延迟最低」的节点
+    ///   （数据来自地区可用性评估与后台测速）；没有可用节点或没有服务归属时
+    ///   退回全局选节点逻辑（`pick_node`）。
+    ///
+    /// `service` 是目标域名所属的内置 AI 服务（[`br_core::router::AI_SERVICE_DOMAINS`]）；
+    /// 非 AI 域名传 `None`，`Auto` 等价于全局选节点。
+    pub fn pick_node_for_rule(
+        &self,
+        selector: Option<&NodeSelector>,
+        service: Option<AiService>,
+        exclude: &[&str],
+    ) -> Option<NodeConfig> {
+        let Some(selector) = selector else {
+            return self.pick_node(exclude);
+        };
+        match selector {
+            NodeSelector::Fixed(name) => {
+                if exclude.contains(&name.as_str()) {
+                    return None;
+                }
+                match self.runtime().config.find_node(name) {
+                    Some(node) => Some(node.clone()),
+                    // 规则指向的节点已不存在（被订阅刷新删掉等）：退回全局选节点。
+                    None => self.pick_node(exclude),
+                }
+            }
+            NodeSelector::Auto => {
+                if let Some(service) = service {
+                    if let Some(node) = self.best_service_node(service, exclude) {
+                        return Some(node);
+                    }
+                }
+                self.pick_node(exclude)
+            }
+        }
+    }
+
+    /// 为某个 AI 服务挑「可用且最快」的节点。
+    ///
+    /// 数据来源：`/probe/region` 的地区可用性结果（按节点 × 地址族）× 健康延迟。
+    /// 节点自身的出站地址族决定看哪一族的可用性结论（IPv6 出口用 `v6`）。
+    /// 没有任何对该服务可用的节点时返回 `None`（调用方退回全局选节点）。
+    fn best_service_node(&self, service: AiService, exclude: &[&str]) -> Option<NodeConfig> {
+        let runtime = self.runtime();
+        let regions = self.region_snapshot();
+        let health = self.health_snapshot();
+        let mut best: Option<(NodeConfig, f64)> = None;
+        for node in &runtime.config.nodes {
+            if exclude.contains(&node.name.as_str()) {
+                continue;
+            }
+            let Some(info) = regions.get(&node.name) else {
+                continue;
+            };
+            // 按节点生效的出站地址族选对应那一族的判定。
+            let want_v6 =
+                runtime.config.effective_egress_family(&node.name) == AddressForm::IPv6;
+            if !info.service_available(service, want_v6) {
+                continue;
+            }
+            // 健康节点优先；没有测速记录的排在后面（延迟记为最大值）。
+            let latency = health
+                .get(&node.name)
+                .filter(|entry| entry.ok && entry.fail_streak == 0)
+                .map(|entry| entry.latency_ms.unwrap_or(f64::MAX))
+                .unwrap_or(f64::MAX);
+            if best
+                .as_ref()
+                .map(|(_, value)| latency < *value)
+                .unwrap_or(true)
+            {
+                best = Some((node.clone(), latency));
+            }
+        }
+        best.map(|(node, _)| node)
     }
 
     fn best_healthy_node(
@@ -1113,6 +1280,8 @@ impl AppState {
         config.nodes = nodes;
         // 订阅刷新不冲掉手动节点。
         config.append_manual_nodes();
+        // 指向已消失节点的出站族覆盖项不再有意义，清掉避免写回配置文件。
+        config.prune_node_egress();
         config.validate()?;
         self.save_config(&config)?;
         let generation = self.next_generation();
@@ -1416,6 +1585,89 @@ mod tests {
         assert_eq!(state.pick_node(&[]).unwrap().name, "b");
     }
 
+    /// 规则第四段的节点选择器：`node:<节点名>` 固定节点，`node:auto` 按服务可用性 + 延迟挑。
+    #[test]
+    fn rule_node_selector_picks_fixed_and_auto_service_node() {
+        use br_core::router::{AiService, NodeSelector};
+        let state = state_with_nodes(&["a", "b"], Strategy::Manual);
+        // 手工健康状态 + 地区可用性：a 对 Claude 可用（延迟 80ms），b 可用但更快（20ms）。
+        state.set_health(
+            "a",
+            NodeHealth { latency_ms: Some(80.0), ok: true, ..NodeHealth::default() },
+        );
+        state.set_health(
+            "b",
+            NodeHealth { latency_ms: Some(20.0), ok: true, ..NodeHealth::default() },
+        );
+        state.record_region_result(
+            "a",
+            &crate::region::RegionInfo { claude: true, ..Default::default() },
+        );
+        state.record_region_result(
+            "b",
+            &crate::region::RegionInfo { claude: true, ..Default::default() },
+        );
+
+        // 固定节点：与全局选路无关，直接返回指定节点。
+        let fixed = NodeSelector::Fixed("b".to_string());
+        assert_eq!(
+            state.pick_node_for_rule(Some(&fixed), None, &[]).unwrap().name,
+            "b"
+        );
+        // 固定节点被 exclude（刚失败过）时返回 None，不换别的节点。
+        assert!(state.pick_node_for_rule(Some(&fixed), None, &["b"]).is_none());
+        // 固定节点不存在：退回全局选节点（当前选中 a）。
+        let missing = NodeSelector::Fixed("不存在".to_string());
+        assert_eq!(
+            state.pick_node_for_rule(Some(&missing), None, &[]).unwrap().name,
+            "a"
+        );
+
+        // Auto + AI 服务：在「可用」的节点里挑延迟最低的（b，20ms < a 80ms）。
+        assert_eq!(
+            state
+                .pick_node_for_rule(Some(&NodeSelector::Auto), Some(AiService::Claude), &[])
+                .unwrap()
+                .name,
+            "b"
+        );
+        // Auto + 对该服务不可用：退回全局选节点（当前选中 a）。
+        state.record_region_result(
+            "a",
+            &crate::region::RegionInfo {
+                gemini: false,
+                ..Default::default()
+            },
+        );
+        state.record_region_result(
+            "b",
+            &crate::region::RegionInfo {
+                gemini: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state
+                .pick_node_for_rule(Some(&NodeSelector::Auto), Some(AiService::Gemini), &[])
+                .unwrap()
+                .name,
+            "a"
+        );
+        // Auto + 非 AI 域名：等价于全局选节点。
+        assert_eq!(
+            state
+                .pick_node_for_rule(Some(&NodeSelector::Auto), None, &[])
+                .unwrap()
+                .name,
+            "a"
+        );
+        // 没有选择器：等价于全局选节点。
+        assert_eq!(
+            state.pick_node_for_rule(None, None, &[]).unwrap().name,
+            "a"
+        );
+    }
+
     #[test]
     fn probe_results_update_health_and_database() {
         let state = state_with_nodes(&["a"], Strategy::Manual);
@@ -1436,9 +1688,9 @@ mod tests {
         assert_eq!(health.fail_streak, 1);
         let db = state.db.as_ref().unwrap();
         let rows = db.query_latency(Some("a"), 0, 10).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].ok);
-        assert!(!rows[1].ok);
+        // 采样表只保留最近一轮：节点 a 只剩最新一次测速结果（失败那条）。
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].ok);
     }
 
     #[test]
@@ -1484,5 +1736,44 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(state.wait_for_shutdown());
+    }
+
+    /// 地区评估结果：记录写入时刻、整轮落库、重启后一小时内恢复。
+    #[test]
+    fn region_results_persist_and_restore_within_one_hour() {
+        let path = temp_path("region-persist");
+        let mut config = Config {
+            default_action: Action::Direct,
+            ..Config::default()
+        };
+        config.db_enabled = true;
+        config.save(&path).unwrap();
+        let state = AppState::new(path.clone()).unwrap();
+        assert!(state.db.is_some(), "database must be open for this test");
+        state.record_region_result(
+            "a",
+            &crate::region::RegionInfo {
+                region: Some("SG".to_string()),
+                gemini: true,
+                claude: true,
+                ..Default::default()
+            },
+        );
+        let now = db::now_secs() as u64;
+        state.mark_region_results(now);
+        assert_eq!(state.region_updated_at(), now);
+
+        // 重新打开（模拟重启）：一小时内 → 直接恢复，不需要重新评估。
+        let reopened = AppState::new(path.clone()).unwrap();
+        assert_eq!(reopened.region_updated_at(), now);
+        let restored = reopened.region_snapshot();
+        assert_eq!(restored.get("a").map(|info| info.region.clone()), Some(Some("SG".to_string())));
+        assert!(restored.get("a").unwrap().gemini);
+
+        // 过期（超过一小时）：不恢复。
+        reopened.mark_region_results(now.saturating_sub(REGION_RESULTS_TTL_SECS + 5));
+        let expired = AppState::new(path).unwrap();
+        assert!(expired.region_snapshot().is_empty());
+        assert_eq!(expired.region_updated_at(), 0);
     }
 }

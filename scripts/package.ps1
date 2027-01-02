@@ -139,6 +139,24 @@ foreach ($artifact in $artifacts) {
 
 Copy-Item (Join-Path $root 'README.md') -Destination (Join-Path $upDir 'README.md') -Force
 
+# 按系统 / 平台选产物的部署指南（deploy/README.md）。仓库里它的相对链接是相对 deploy/ 的，
+# 放进 Up/ 根目录后要按 Up/ 的布局改写（Linux/ · Android/ · RelayServer/）。
+$deployDoc = Join-Path $root 'deploy\README.md'
+if (Test-Path $deployDoc) {
+    $deployText = [System.IO.File]::ReadAllText($deployDoc, [System.Text.Encoding]::UTF8)
+    $deployText = $deployText.Replace('](../README.md)', '](README.md)')
+    $deployText = $deployText.Replace('](router/README.md)', '](Linux/README.md)')
+    $deployText = $deployText.Replace('](router/be6500pro/README.md)', '](Linux/be6500pro/README.md)')
+    $deployText = $deployText.Replace('](router/be6500/README.md)', '](Linux/be6500/README.md)')
+    $deployText = $deployText.Replace('](android/README.md)', '](Android/README.md)')
+    $deployText = $deployText.Replace('](relay-server/README.md)', '](RelayServer/README.md)')
+    [System.IO.File]::WriteAllText(
+        (Join-Path $upDir 'DEPLOY.md'),
+        $deployText,
+        (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host '[package] bundled DEPLOY.md (per-platform deployment guide)'
+}
+
 # TUN 透明代理需要 wintun.dll（<https://www.wintun.net/>）。如果仓库里放了
 # vendor\wintun.dll，就一起打包；否则提示使用者自行下载。
 $wintun = Join-Path $root 'vendor\wintun.dll'
@@ -164,6 +182,12 @@ api 127.0.0.1:49090
 default proxy
 strategy manual
 history_days 7
+# 落库日志保留时长（分钟，0 表示不自动清理，默认 10）
+log_retention_minutes 10
+# 历史数据库体积上限（MB，0 表示不限制，默认 0）
+max_db_mb 0
+# 采样表（流量 / 测速）只保留最近一轮，不需要也不能配置保留期：
+# 测速表每个节点一条（最近一次测速结果），流量表只留最新一秒。
 probe_target www.gstatic.com:80
 probe_interval 60
 probe_timeout 8
@@ -333,6 +357,17 @@ if (Test-Path $apkSource) {
 }
 else {
     Write-Warning '[package] dist\android\BOOMRouter.apk not found: build the APK to include it'
+}
+# Android 版说明（Up/Android/README.md），与 APK 放在一起便于分发。
+$androidDoc = Join-Path $root 'deploy\android\README.md'
+if (Test-Path $androidDoc) {
+    $androidText = [System.IO.File]::ReadAllText($androidDoc, [System.Text.Encoding]::UTF8)
+    $androidText = $androidText.Replace('](../README.md)', '](../DEPLOY.md)')
+    [System.IO.File]::WriteAllText(
+        (Join-Path $androidUp 'README.md'),
+        $androidText,
+        (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host '[package] bundled Android README.md'
 }
 
 # Windows 图形客户端整包（WPF 界面 + BOOMRouter-daemon / BOOMRouter-cli + 示例配置）。

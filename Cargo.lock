@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "br-android"
-version = "1.1.5"
+version = "1.1.7"
 dependencies = [
  "br-core",
  "br-daemon",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "br-cli"
-version = "1.1.5"
+version = "1.1.7"
 dependencies = [
  "br-core",
  "br-daemon",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "br-core"
-version = "1.1.5"
+version = "1.1.7"
 dependencies = [
  "aes",
  "base64",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "br-daemon"
-version = "1.1.5"
+version = "1.1.7"
 dependencies = [
  "br-core",
  "libc",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "br-desktop"
-version = "1.1.5"
+version = "1.1.7"
 dependencies = [
  "br-core",
  "eframe",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "br-relay"
-version = "1.1.5"
+version = "1.1.7"
 dependencies = [
  "base64",
  "br-core",

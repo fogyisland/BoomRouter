@@ -58,6 +58,10 @@ pub fn run(config_path: &Path) -> Result<()> {
                     Ok(text) => state.notice = format!("测速完成: {}", first_line(&text)),
                     Err(error) => state.notice = format!("测速失败: {error}"),
                 },
+                Some(Key::Char('g')) => match post_long(&config, "/probe/region") {
+                    Ok(text) => state.notice = format!("AI 评估完成: {}", first_line(&text)),
+                    Err(error) => state.notice = format!("AI 评估失败: {error}"),
+                },
                 Some(Key::Char('s')) => {
                     let enable = !state.system_proxy_enabled;
                     let path = if enable {
@@ -113,6 +117,8 @@ struct ViewState {
     nodes: Vec<NodeRow>,
     rules: Vec<String>,
     logs: Vec<String>,
+    /// AI 可用性判定结果（`/probe/region` 的纯文本，每个节点一行）。
+    region: Vec<String>,
     notice: String,
     selected: usize,
     system_proxy_enabled: bool,
@@ -155,6 +161,7 @@ fn refresh(config: &Config, state: &mut ViewState) {
     state.nodes.clear();
     state.rules.clear();
     state.logs.clear();
+    state.region.clear();
 
     if let Ok(text) = get(config, "/status") {
         for line in text.lines() {
@@ -233,6 +240,14 @@ fn refresh(config: &Config, state: &mut ViewState) {
             .map(|line| line.contains("true"))
             .unwrap_or(false);
     }
+    if let Ok(text) = get(config, "/probe/region") {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                state.region.push(trimmed.to_string());
+            }
+        }
+    }
 }
 
 fn get(config: &Config, path: &str) -> Result<String> {
@@ -248,8 +263,17 @@ fn get(config: &Config, path: &str) -> Result<String> {
 }
 
 fn post(config: &Config, path: &str) -> Result<String> {
+    post_with_timeout(config, path, Duration::from_secs(30))
+}
+
+/// 长耗时 POST（AI 可用性评估逐节点做真实 HTTPS 请求，147 个节点可能几分钟）。
+fn post_long(config: &Config, path: &str) -> Result<String> {
+    post_with_timeout(config, path, Duration::from_secs(360))
+}
+
+fn post_with_timeout(config: &Config, path: &str, timeout: Duration) -> Result<String> {
     let url = api_url(config, path);
-    let response = block_on(async { http_client::post(&url, Duration::from_secs(30)).await })??;
+    let response = block_on(async { http_client::post(&url, timeout).await })??;
     let text = response.body_text()?;
     if response.status != 200 {
         return Err(Error::protocol(format!(
@@ -517,6 +541,13 @@ impl Terminal {
             }
         }
 
+        if !state.region.is_empty() {
+            out.push_str("\n  AI 可用性（Gemini / Antigravity / ChatGPT / Claude / Grok）\n");
+            for line in state.region.iter().take(8) {
+                out.push_str(&format!("    {line}\n"));
+            }
+        }
+
         out.push_str("\n  日志\n");
         for line in state.logs.iter().take(8) {
             out.push_str(&format!("    {line}\n"));
@@ -526,7 +557,7 @@ impl Terminal {
         if !state.notice.is_empty() {
             out.push_str(&format!("  {}\n", state.notice));
         }
-        out.push_str("  ↑↓ 选择  Enter 切换  p 测速  s 系统代理  a 自启  r 重载  q 退出\n");
+        out.push_str("  ↑↓ 选择  Enter 切换  p 测速  g AI 评估  s 系统代理  a 自启  r 重载  q 退出\n");
 
         print!("{out}");
         let _ = std::io::stdout().flush();

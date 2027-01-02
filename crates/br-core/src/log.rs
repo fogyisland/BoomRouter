@@ -1,11 +1,17 @@
 //! 环形缓冲日志。
 //!
-//! 条数与字节数双上限，满了丢最旧记录；不落盘、不无限增长。
+//! 条数与字节数双上限，外加**时间窗**（默认只留最近一分钟），满了丢最旧记录；
+//! 不落盘、不无限增长。
 //! 这是"用得越久越卡"最常见的来源之一，所以这里把上限做死在结构里。
+//!
+//! 内存与落库是**两套过滤**：
+//! - 环形缓冲（内存）按 `BR_LOG_LEVEL` 收，DEBUG 也能进，只留最近一分钟；
+//! - 数据库（闪存）只收 INFO 及以上，明细日志永远不落盘 —— 路由器上每秒
+//!   上千条逐连接日志落库会把几十 MB 的闪存写满，挤掉系统日志、触发看门狗重启。
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -61,17 +67,19 @@ struct Inner {
 pub struct RingLog {
     capacity: usize,
     max_bytes: usize,
+    retention_ms: AtomicU64,
     min_level: AtomicUsize,
     inner: Mutex<Inner>,
 }
 
 impl RingLog {
-    pub fn new(capacity: usize, max_bytes: usize, min_level: Level) -> Self {
+    pub fn new(capacity: usize, max_bytes: usize, min_level: Level, retention_ms: u64) -> Self {
         let capacity = capacity.max(1);
         let max_bytes = max_bytes.max(1024);
         Self {
             capacity,
             max_bytes,
+            retention_ms: AtomicU64::new(retention_ms),
             min_level: AtomicUsize::new(min_level as usize),
             inner: Mutex::new(Inner {
                 records: VecDeque::with_capacity(capacity.min(4096)),
@@ -95,15 +103,39 @@ impl RingLog {
         }
     }
 
+    /// 保留时长（毫秒）：比这更早的记录会被丢弃。
+    pub fn retention_ms(&self) -> u64 {
+        self.retention_ms.load(Ordering::Relaxed)
+    }
+
+    /// 调整保留时长（毫秒）。
+    pub fn set_retention_ms(&self, millis: u64) {
+        self.retention_ms.store(millis, Ordering::Relaxed);
+    }
+
     pub fn push(&self, level: Level, target: &'static str, message: String) {
         if level > self.min_level() {
             return;
         }
         let now_ms = unix_millis();
+        let cutoff = now_ms.saturating_sub(self.retention_ms());
         let mut guard = match self.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        // 先按时间窗淘汰过期记录：环形缓冲只保留最近一段时间。
+        loop {
+            let expired = match guard.records.front() {
+                Some(old) => old.time_ms < cutoff,
+                None => false,
+            };
+            if !expired {
+                break;
+            }
+            if let Some(old) = guard.records.pop_front() {
+                guard.bytes = guard.bytes.saturating_sub(old.message.len());
+            }
+        }
         let seq = guard.next_seq;
         guard.next_seq += 1;
         guard.bytes += message.len();
@@ -116,14 +148,14 @@ impl RingLog {
         });
         while guard.records.len() > self.capacity || guard.bytes > self.max_bytes {
             match guard.records.pop_front() {
-                Some(old) => guard.bytes -= old.message.len(),
+                Some(old) => guard.bytes = guard.bytes.saturating_sub(old.message.len()),
                 None => break,
             }
         }
     }
 
     /// 返回序号大于 `since_seq` 的记录，最多 `limit` 条，按序号升序。
-    /// 记录过多时保留最新的 `limit` 条。
+    /// 记录过多时保留最新的 `limit` 条；超出保留期的记录不再返回。
     pub fn snapshot(&self, since_seq: u64, limit: usize) -> Vec<Record> {
         let guard = match self.inner.lock() {
             Ok(guard) => guard,
@@ -132,11 +164,16 @@ impl RingLog {
         if limit == 0 {
             return Vec::new();
         }
+        let cutoff = unix_millis().saturating_sub(self.retention_ms());
         // 序号单调递增：从尾部往前取满 limit 条即可，避免把整个环都克隆一遍。
         let mut out: Vec<Record> = Vec::with_capacity(limit.min(guard.records.len()));
         for record in guard.records.iter().rev() {
             if record.seq <= since_seq || out.len() >= limit {
                 break;
+            }
+            if record.time_ms < cutoff {
+                // 超出保留期：跳过（时钟回拨时更早的记录仍可能有效）。
+                continue;
             }
             out.push(record.clone());
         }
@@ -168,6 +205,8 @@ impl RingLog {
 pub struct LogConfig {
     pub capacity: usize,
     pub max_bytes: usize,
+    /// 环形缓冲的保留时长（毫秒）：超过这个时间的记录会被丢弃。
+    pub retention_ms: u64,
     pub min_level: Level,
     pub to_stderr: bool,
 }
@@ -177,6 +216,7 @@ impl Default for LogConfig {
         Self {
             capacity: 2000,
             max_bytes: 2 * 1024 * 1024,
+            retention_ms: DEFAULT_RING_RETENTION_MS,
             min_level: Level::Info,
             to_stderr: false,
         }
@@ -202,13 +242,27 @@ pub struct CapturedLog {
 /// 待落库缓冲上限：数据库长时间不可用时丢弃最旧记录，避免内存无限增长。
 const MAX_PENDING_LOGS: usize = 20_000;
 
+/// 环形缓冲默认保留时长（毫秒）：实时日志面板只留最近一分钟。
+pub const DEFAULT_RING_RETENTION_MS: u64 = 60_000;
+
+/// 落库的最高日志级别：DEBUG / TRACE 只进内存环形缓冲，**永不写数据库**。
+///
+/// 逐连接、逐 DNS 查询这类明细日志量极大（路由器上每秒上千条），
+/// 落库会把几十 MB 的闪存写满，挤掉系统日志、进而触发看门狗重启。
+pub const DB_CAPTURE_MAX_LEVEL: Level = Level::Info;
+
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
 
 /// 初始化全局日志。重复调用返回已存在的实例，不会重建。
 pub fn init(config: LogConfig) -> Arc<Hub> {
     HUB.get_or_init(|| {
         Arc::new(Hub {
-            ring: RingLog::new(config.capacity, config.max_bytes, config.min_level),
+            ring: RingLog::new(
+                config.capacity,
+                config.max_bytes,
+                config.min_level,
+                config.retention_ms,
+            ),
             to_stderr: AtomicBool::new(config.to_stderr),
             capture: AtomicBool::new(false),
             pending: Mutex::new(VecDeque::new()),
@@ -263,6 +317,10 @@ impl Hub {
     }
 
     fn capture_record(&self, level: Level, target: &'static str, message: &str) {
+        if level > DB_CAPTURE_MAX_LEVEL {
+            // 明细日志不落库：只留在内存环形缓冲里。
+            return;
+        }
         if !self.capture.load(Ordering::Relaxed) {
             return;
         }
@@ -283,15 +341,22 @@ impl Hub {
 }
 
 /// 写入一条日志；全局日志未初始化时静默丢弃。
+///
+/// 内存与落库各用一套过滤：
+/// - 环形缓冲按 `min_level` 收（`BR_LOG_LEVEL=debug` 时 DEBUG 也进内存，只留最近一分钟）；
+/// - 数据库只收 INFO 及以上，明细日志永远不落盘。
 pub fn emit(level: Level, target: &'static str, args: fmt::Arguments<'_>) {
     let Some(hub) = HUB.get() else {
         return;
     };
-    if level > hub.ring.min_level() {
+    let keep_in_ring = level <= hub.ring.min_level();
+    let keep_in_db = level <= DB_CAPTURE_MAX_LEVEL;
+    if !keep_in_ring && !keep_in_db {
+        // 两边都不收：连格式化都省掉。
         return;
     }
     let message = fmt::format(args);
-    if hub.to_stderr.load(Ordering::Relaxed) {
+    if keep_in_ring && hub.to_stderr.load(Ordering::Relaxed) {
         eprintln!(
             "{} {:<5} {} {}",
             format_time_local(unix_millis()),
@@ -300,8 +365,12 @@ pub fn emit(level: Level, target: &'static str, args: fmt::Arguments<'_>) {
             message
         );
     }
-    hub.capture_record(level, target, &message);
-    hub.ring.push(level, target, message);
+    if keep_in_db {
+        hub.capture_record(level, target, &message);
+    }
+    if keep_in_ring {
+        hub.ring.push(level, target, message);
+    }
 }
 
 fn unix_millis() -> u64 {
@@ -422,10 +491,11 @@ macro_rules! trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn ring_evicts_by_count() {
-        let log = RingLog::new(3, 1024 * 1024, Level::Trace);
+        let log = RingLog::new(3, 1024 * 1024, Level::Trace, 60_000);
         for index in 0..5 {
             log.push(Level::Info, "test", format!("message {index}"));
         }
@@ -438,7 +508,7 @@ mod tests {
 
     #[test]
     fn ring_evicts_by_bytes() {
-        let log = RingLog::new(1000, 2048, Level::Trace);
+        let log = RingLog::new(1000, 2048, Level::Trace, 60_000);
         for index in 0..100 {
             log.push(Level::Info, "test", "x".repeat(200) + &index.to_string());
         }
@@ -449,7 +519,7 @@ mod tests {
 
     #[test]
     fn level_filter_applies() {
-        let log = RingLog::new(10, 1024 * 1024, Level::Warn);
+        let log = RingLog::new(10, 1024 * 1024, Level::Warn, 60_000);
         log.push(Level::Info, "test", "dropped".to_string());
         log.push(Level::Error, "test", "kept".to_string());
         let records = log.snapshot(0, 10);
@@ -458,8 +528,64 @@ mod tests {
     }
 
     #[test]
+    fn ring_evicts_by_time_window() {
+        let log = RingLog::new(100, 1024 * 1024, Level::Trace, 60_000);
+        log.push(Level::Info, "test", "old".to_string());
+        std::thread::sleep(Duration::from_millis(5));
+        // 保留时长收到 0：写入下一条时，上一条已经过期。
+        log.set_retention_ms(0);
+        log.push(Level::Info, "test", "new".to_string());
+        let records = log.snapshot(0, 10);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].message, "new");
+    }
+
+    #[test]
+    fn snapshot_drops_expired_records() {
+        let log = RingLog::new(100, 1024 * 1024, Level::Trace, 60_000);
+        log.push(Level::Info, "test", "old".to_string());
+        std::thread::sleep(Duration::from_millis(5));
+        log.set_retention_ms(0);
+        assert!(log.snapshot(0, 10).is_empty());
+    }
+
+    #[test]
+    fn debug_records_never_reach_the_database() {
+        // 落库只收 INFO 及以上：逐连接明细日志永远不写闪存。
+        let hub = Hub {
+            ring: RingLog::new(10, 1024 * 1024, Level::Debug, 60_000),
+            to_stderr: AtomicBool::new(false),
+            capture: AtomicBool::new(true),
+            pending: Mutex::new(VecDeque::new()),
+        };
+        hub.capture_record(Level::Debug, "test", "detail");
+        hub.capture_record(Level::Trace, "test", "trace");
+        hub.capture_record(Level::Info, "test", "important");
+        let captured = hub.drain_captured(10);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].message, "important");
+    }
+
+    #[test]
+    fn emit_keeps_debug_out_of_the_database() {
+        let hub = init(LogConfig {
+            min_level: Level::Debug,
+            ..LogConfig::default()
+        });
+        hub.set_capture(true);
+        emit(Level::Debug, "test", format_args!("detail"));
+        emit(Level::Info, "test", format_args!("important"));
+        let captured = hub.drain_captured(100);
+        assert!(
+            captured.iter().all(|record| record.level <= Level::Info),
+            "落库队列里不应出现 DEBUG 记录"
+        );
+        assert!(captured.iter().any(|record| record.message == "important"));
+    }
+
+    #[test]
     fn snapshot_respects_since_and_limit() {
-        let log = RingLog::new(100, 1024 * 1024, Level::Trace);
+        let log = RingLog::new(100, 1024 * 1024, Level::Trace, 60_000);
         for index in 0..10 {
             log.push(Level::Info, "test", format!("m{index}"));
         }

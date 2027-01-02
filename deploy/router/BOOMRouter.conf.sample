@@ -8,6 +8,11 @@ api 0.0.0.0:49090
 default proxy
 strategy manual
 history_days 7
+# 落库日志保留时长（分钟，0 表示不自动清理，默认 10）
+log_retention_minutes 10
+# 历史数据库体积上限（MB，0 表示不限制）。闪存吃紧的设备建议 16~64。
+max_db_mb 64
+# 采样表（流量 / 测速）只保留最近一轮：测速表每个节点一条，流量表只留最新一秒。
 probe_target www.gstatic.com:80
 probe_interval 60
 probe_timeout 8
@@ -15,6 +20,18 @@ probe_timeout 8
 tun on
 # IPv6 双栈：开启后 TUN 额外接管 ::/0，IPv6 流量与 IPv4 一样分流（默认 off）
 # ipv6 on
+# 出站地址族（auto / ipv4 / ipv6，默认 auto）：交给节点的目标地址用哪个族，
+# 决定**出口 IP** 落在哪个地区；客户端侧不变（IPv4 局域网照常用 IPv4 连进来）。
+# egress_family ipv6
+# 按节点覆盖出站地址族（粒度比全局更细）：只给指定节点换族，其余节点跟随全局设置。
+# 写法是「族在前、节点名在后」，节点名可以带空格：
+#   node_egress ipv6 香港-01   ← 只有「香港-01」这个节点从 IPv6 出口出去
+#   node_egress auto  香港-01   ← 取消该节点的覆盖，回到全局设置
+# node_egress ipv6 香港-01
+# 内置默认 AI 规则（默认关闭，仅作默认规则库）：AI 域名走 proxy node:auto（自动挑「对服务可用且最快」的节点）；
+# 开启：ai_rules on（面板「规则」页的开关同效）
+# 规则页可逐条修改 / 删除内置 AI 规则（落盘为 ai_rule 行，默认 63 条）
+# ai_rules on
 # DNS 上游：TUN 模式下 53 端口查询由内核劫持并用这些上游解析（可多条，留空用内置默认）
 # dns 223.5.5.5
 # dns 119.29.29.29
@@ -22,3 +39,7 @@ tun on
 # node vless://uuid@host:443?encryption=none&security=tls&sni=example.com&type=tcp#示例节点
 # 规则示例：
 # rule domain:example.com direct
+# 节点选择器（第四段，可省略）：node:<节点名> 固定节点 / node:auto 自动挑可用最快节点
+# （必须写在最后，node: 之后的全部内容都算节点名 —— 节点名可以带空格）
+# rule domain:claude.ai proxy node:auto
+# rule domain:claude.ai proxy node:新加坡-01

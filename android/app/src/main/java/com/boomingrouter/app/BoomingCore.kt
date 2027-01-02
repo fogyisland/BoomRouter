@@ -60,6 +60,15 @@ object BoomingCore {
     external fun nativeLastError(): String
 
     /**
+     * 取微信赞赏收款码的 PNG 字节。
+     *
+     * 收款码以**密文**形式内嵌在动态库里，原生侧在进程内解密后返回；
+     * 因此不依赖控制接口的端口与令牌，安装包里也没有明文图片。
+     * 解密失败时返回 `null`。
+     */
+    external fun nativeDonateQr(): ByteArray?
+
+    /**
      * 把系统判定的 WiFi 状态注入内核。
      *
      * 节点池（跳板）只允许在 WiFi 下注册，Android 侧通过

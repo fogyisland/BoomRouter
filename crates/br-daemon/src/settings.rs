@@ -27,6 +27,11 @@ pub const HOT_FIELDS: &[&str] = &[
     "tun_bypass",
     "mode",
     "dns_proxy",
+    "log_retention_minutes",
+    "max_db_mb",
+    "egress_family",
+    "node_egress",
+    "ai_rules",
 ];
 
 /// 需要重启 daemon 才生效的字段名。
@@ -59,12 +64,23 @@ pub struct ConfigView {
     pub mode: String,
     /// DNS 是否走代理（auto / on / off）。
     pub dns_proxy: String,
+    /// 出站地址族（auto / ipv4 / ipv6）：交给节点的目标地址用哪个族，
+    /// 决定出口 IP 落在哪个地区（与客户端侧地址族解耦）。
+    pub egress_family: String,
+    /// 是否启用内置默认 AI 规则（**默认关闭**，`ai_rules on` 开启）。
+    pub ai_rules: bool,
+    /// 内置默认 AI 规则（文本形式；**默认规则库，始终返回**，与是否启用无关）。
+    pub builtin_ai_rules: Vec<String>,
     pub probe_target: String,
     pub probe_interval: u64,
     pub probe_timeout: u64,
     pub strategy: String,
     pub subscription: Option<String>,
     pub selected: Option<String>,
+    /// 日志保留时长（分钟，0 表示不自动清理）。
+    pub log_retention_minutes: u32,
+    /// 数据库体积上限（MB，0 表示不限制）。
+    pub max_db_mb: u32,
     pub rules: Vec<String>,
     pub process_rules: Vec<ProcessRule>,
     pub bypass: Vec<String>,
@@ -97,12 +113,21 @@ pub fn config_view(state: &AppState) -> ConfigView {
         ipv6: config.ipv6,
         mode: config.mode.as_str().to_string(),
         dns_proxy: config.dns_proxy.as_str().to_string(),
+        egress_family: config.egress_family.as_str().to_string(),
+        ai_rules: config.ai_rules,
+        builtin_ai_rules: config
+            .builtin_ai_rules()
+            .iter()
+            .map(|rule| rule.to_string())
+            .collect(),
         probe_target: config.probe_target.clone(),
         probe_interval: config.probe_interval,
         probe_timeout: config.probe_timeout,
         strategy: config.strategy.as_str().to_string(),
         subscription: config.subscription.clone(),
         selected: config.selected.clone(),
+        log_retention_minutes: config.log_retention_minutes,
+        max_db_mb: config.max_db_mb,
         rules: config.rules.iter().map(|rule| rule.to_string()).collect(),
         process_rules: extract_process_rules(&config.rules),
         bypass: config.bypass.clone(),
@@ -181,6 +206,28 @@ fn validate_hot_value(state: &AppState, key: &str, value: &str) -> Result<()> {
                 Error::config(format!("{key} {value:?} must be a non-negative integer"))
             })?;
         }
+        "log_retention_minutes" => {
+            let minutes = value.parse::<u32>().map_err(|_| {
+                Error::config(format!(
+                    "log_retention_minutes {value:?} must be a non-negative integer"
+                ))
+            })?;
+            if minutes > 10_080 {
+                return Err(Error::config(format!(
+                    "log_retention_minutes {minutes} is too large (max 10080, i.e. 7 days)"
+                )));
+            }
+        }
+        "max_db_mb" => {
+            let megabytes = value.parse::<u32>().map_err(|_| {
+                Error::config(format!("max_db_mb {value:?} must be a non-negative integer"))
+            })?;
+            if megabytes > 4096 {
+                return Err(Error::config(format!(
+                    "max_db_mb {megabytes} is too large (max 4096)"
+                )));
+            }
+        }
         "strategy" => {
             Strategy::parse(value)?;
         }
@@ -189,6 +236,25 @@ fn validate_hot_value(state: &AppState, key: &str, value: &str) -> Result<()> {
         }
         "dns_proxy" => {
             br_core::config::DnsProxy::parse(value)?;
+        }
+        "egress_family" => {
+            br_core::router::AddressForm::parse(value)?;
+        }
+        "node_egress" => {
+            // 按节点覆盖出站地址族：`<auto|ipv4|ipv6> <节点名>`，节点必须存在。
+            let (_, name) = parse_node_egress_value(value)?;
+            if state.runtime().config.find_node(&name).is_none() {
+                return Err(Error::not_found(format!("node {name:?} does not exist")));
+            }
+        }
+        "ai_rules" => {
+            // 内置默认 AI 规则开关：只接受 on / off（与其它布尔指令一致）。
+            if !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "on" | "off" | "true" | "false" | "1" | "0"
+            ) {
+                return Err(Error::config("ai_rules must be 'on' or 'off'"));
+            }
         }
         "tun" => {
             if !matches!(value.to_ascii_lowercase().as_str(), "on" | "off" | "true" | "false" | "1" | "0") {
@@ -260,12 +326,30 @@ fn parse_tun_bypass_list(value: &str) -> Result<Vec<String>> {
     Ok(entries)
 }
 
+/// 解析 `node_egress` 的取值：`<auto|ipv4|ipv6> <节点名>`。
+///
+/// 返回 `(族, 节点名)`：`auto` 表示**取消**该节点的覆盖（跟随全局设置）。
+/// 族写在前面、节点名写在后面 —— 节点名里可能带空格，这样才不会被截断。
+fn parse_node_egress_value(value: &str) -> Result<(br_core::router::AddressForm, String)> {
+    let (family, name) = value.split_once(char::is_whitespace).ok_or_else(|| {
+        Error::config("node_egress needs '<auto|ipv4|ipv6> <node name>'".to_string())
+    })?;
+    let family = br_core::router::AddressForm::parse(family.trim())?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::config("node_egress node name must not be empty".to_string()));
+    }
+    Ok((family, name.to_string()))
+}
+
 /// 把热生效字段写进配置对象。
 fn apply_hot_value(config: &mut Config, key: &str, value: &str) {
     match key {
         "probe_target" => config.probe_target = value.to_string(),
         "probe_interval" => config.probe_interval = value.parse().unwrap_or(0),
         "probe_timeout" => config.probe_timeout = value.parse().unwrap_or(0),
+        "log_retention_minutes" => config.log_retention_minutes = value.parse().unwrap_or(0),
+        "max_db_mb" => config.max_db_mb = value.parse().unwrap_or(0),
         "strategy" => {
             if let Ok(strategy) = Strategy::parse(value) {
                 config.strategy = strategy;
@@ -307,8 +391,154 @@ fn apply_hot_value(config: &mut Config, key: &str, value: &str) {
                 config.dns_proxy = dns_proxy;
             }
         }
+        "egress_family" => {
+            if let Ok(family) = br_core::router::AddressForm::parse(value) {
+                config.egress_family = family;
+            }
+        }
+        "node_egress" => {
+            if let Ok((family, name)) = parse_node_egress_value(value) {
+                if family == br_core::router::AddressForm::Auto {
+                    // auto = 取消覆盖，跟随全局 egress_family。
+                    config.node_egress.remove(&name);
+                } else {
+                    config.node_egress.insert(name, family);
+                }
+            }
+        }
+        "ai_rules" => {
+            config.ai_rules = matches!(
+                value.to_ascii_lowercase().as_str(),
+                "on" | "true" | "1"
+            );
+        }
         _ => {}
     }
+}
+
+/// 追加一条用户规则（热生效；写回配置并重载运行期路由表）。
+///
+/// 校验：规则本身由调用方解析；这里检查 `node:` 指定的固定节点必须存在
+/// （`node:auto` 不需要）；重复规则直接报错，避免越加越长。
+pub fn add_rule(state: &AppState, rule: Rule) -> Result<()> {
+    validate_rule_nodes(state, &rule)?;
+    let runtime_state = state.runtime();
+    if runtime_state
+        .config
+        .rules
+        .iter()
+        .any(|existing| existing.to_string() == rule.to_string())
+    {
+        return Err(Error::config(format!("rule {rule} already exists")));
+    }
+    drop(runtime_state);
+    state.update_config(|config| config.rules.push(rule))
+}
+
+/// 删除一条用户规则（`index` 为 1 起的序号）。返回被删掉的规则文本。
+pub fn remove_rule(state: &AppState, index: usize) -> Result<Rule> {
+    let count = state.runtime().config.rules.len();
+    if index == 0 || index > count {
+        return Err(Error::not_found(format!(
+            "rule index {index} is out of range (1..={count})"
+        )));
+    }
+    let mut removed: Option<Rule> = None;
+    state.update_config(|config| {
+        if index <= config.rules.len() {
+            removed = Some(config.rules.remove(index - 1));
+        }
+    })?;
+    removed.ok_or_else(|| Error::not_found(format!("rule index {index} disappeared")))
+}
+
+/// 修改一条用户规则（`index` 为 1 起的序号，热生效）。返回修改前的规则。
+pub fn update_rule(state: &AppState, index: usize, rule: Rule) -> Result<Rule> {
+    validate_rule_nodes(state, &rule)?;
+    let count = state.runtime().config.rules.len();
+    if index == 0 || index > count {
+        return Err(Error::not_found(format!(
+            "rule index {index} is out of range (1..={count})"
+        )));
+    }
+    let mut previous: Option<Rule> = None;
+    state.update_config(|config| {
+        if index <= config.rules.len() {
+            let old = config.rules[index - 1].clone();
+            if old != rule {
+                config.rules[index - 1] = rule.clone();
+                previous = Some(old);
+            }
+        }
+    })?;
+    previous.ok_or_else(|| Error::not_found(format!("rule index {index} disappeared")))
+}
+
+/// 追加一条内置 AI 规则（热生效；`ai_rule` 列表可逐条增删改）。
+pub fn add_ai_rule(state: &AppState, rule: Rule) -> Result<()> {
+    validate_rule_nodes(state, &rule)?;
+    let runtime_state = state.runtime();
+    if runtime_state
+        .config
+        .ai_rule_entries
+        .iter()
+        .any(|existing| existing.to_string() == rule.to_string())
+    {
+        return Err(Error::config(format!("ai rule {rule} already exists")));
+    }
+    drop(runtime_state);
+    state.update_config(|config| config.ai_rule_entries.push(rule))
+}
+
+/// 删除一条内置 AI 规则（`index` 为 1 起的序号）。返回被删掉的规则。
+pub fn remove_ai_rule(state: &AppState, index: usize) -> Result<Rule> {
+    let count = state.runtime().config.ai_rule_entries.len();
+    if index == 0 || index > count {
+        return Err(Error::not_found(format!(
+            "ai rule index {index} is out of range (1..={count})"
+        )));
+    }
+    let mut removed: Option<Rule> = None;
+    state.update_config(|config| {
+        if index <= config.ai_rule_entries.len() {
+            removed = Some(config.ai_rule_entries.remove(index - 1));
+        }
+    })?;
+    removed.ok_or_else(|| Error::not_found(format!("ai rule index {index} disappeared")))
+}
+
+/// 修改一条内置 AI 规则（`index` 为 1 起的序号，热生效）。返回修改前的规则。
+pub fn update_ai_rule(state: &AppState, index: usize, rule: Rule) -> Result<Rule> {
+    validate_rule_nodes(state, &rule)?;
+    let count = state.runtime().config.ai_rule_entries.len();
+    if index == 0 || index > count {
+        return Err(Error::not_found(format!(
+            "ai rule index {index} is out of range (1..={count})"
+        )));
+    }
+    let mut previous: Option<Rule> = None;
+    state.update_config(|config| {
+        if index <= config.ai_rule_entries.len() {
+            let old = config.ai_rule_entries[index - 1].clone();
+            if old != rule {
+                config.ai_rule_entries[index - 1] = rule.clone();
+                previous = Some(old);
+            }
+        }
+    })?;
+    previous.ok_or_else(|| Error::not_found(format!("ai rule index {index} disappeared")))
+}
+
+/// 校验规则里 `node:` 指定的固定节点必须存在（`node:auto` 不需要）。
+fn validate_rule_nodes(state: &AppState, rule: &Rule) -> Result<()> {
+    if let Some(br_core::router::NodeSelector::Fixed(name)) = &rule.node {
+        if state.runtime().config.find_node(name).is_none() {
+            return Err(Error::not_found(format!(
+                "node {name:?} specified by the rule does not exist"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// 从规则列表中提取按进程分流的规则。
@@ -563,10 +793,177 @@ mod tests {
         .is_err());
         assert!(validate_hot_value(&dummy_state(), "probe_interval", "abc").is_err());
         assert!(validate_hot_value(&dummy_state(), "strategy", "nope").is_err());
+        assert!(validate_hot_value(&dummy_state(), "egress_family", "nope").is_err());
+        assert!(validate_hot_value(&dummy_state(), "egress_family", "ipv6").is_ok());
+    }
+
+    /// 出站地址族是热生效字段：写进运行期配置后立即影响出站地址构造。
+    #[test]
+    fn egress_family_hot_value_is_applied() {
+        let mut config = br_core::config::Config::default();
+        apply_hot_value(&mut config, "egress_family", "ipv6");
+        assert_eq!(config.egress_family, br_core::router::AddressForm::IPv6);
+        // 非法值不生效（正常流程里先由 validate_hot_value 拦下）。
+        let mut config = br_core::config::Config::default();
+        apply_hot_value(&mut config, "egress_family", "nope");
+        assert_eq!(config.egress_family, br_core::router::AddressForm::Auto);
+    }
+
+    /// 按节点的出站地址族覆盖是热生效字段：写入表里，`auto` 取消覆盖。
+    #[test]
+    fn node_egress_hot_value_is_applied() {
+        let mut config = br_core::config::Config::default();
+        apply_hot_value(&mut config, "node_egress", "ipv6 香港 01");
+        assert_eq!(
+            config.node_egress.get("香港 01"),
+            Some(&br_core::router::AddressForm::IPv6)
+        );
+        // auto = 取消覆盖，跟随全局设置。
+        apply_hot_value(&mut config, "node_egress", "auto 香港 01");
+        assert!(config.node_egress.is_empty());
+        // 非法值不生效（正常流程里先由 validate_hot_value 拦下）。
+        let mut config = br_core::config::Config::default();
+        apply_hot_value(&mut config, "node_egress", "nope hk-01");
+        assert!(config.node_egress.is_empty());
+    }
+
+    /// `node_egress` 的取值格式：`<族> <节点名>`，缺一不可。
+    #[test]
+    fn node_egress_value_format_is_checked() {
+        assert!(parse_node_egress_value("ipv6 hk-01").is_ok());
+        assert!(parse_node_egress_value("ipv6 香港 01").is_ok());
+        assert!(parse_node_egress_value("ipv6").is_err());
+        assert!(parse_node_egress_value("ipv6   ").is_err());
+        assert!(parse_node_egress_value("nope hk-01").is_err());
+    }
+
+    /// 内置 AI 规则开关是热生效字段：`on` / `off` 都能生效，非法值被拦。
+    #[test]
+    fn ai_rules_hot_value_is_applied() {
+        let mut config = br_core::config::Config::default();
+        // 默认关闭（只是默认规则库，不参与路由）。
+        assert!(!config.ai_rules);
+        apply_hot_value(&mut config, "ai_rules", "on");
+        assert!(config.ai_rules);
+        apply_hot_value(&mut config, "ai_rules", "off");
+        assert!(!config.ai_rules);
+        // 非法值按关闭处理（正常流程里先由 validate_hot_value 拦下）。
+        apply_hot_value(&mut config, "ai_rules", "nope");
+        assert!(!config.ai_rules);
+        // 校验函数：只接受布尔开关写法。
+        let state = dummy_state();
+        assert!(validate_hot_value(&state, "ai_rules", "on").is_ok());
+        assert!(validate_hot_value(&state, "ai_rules", "off").is_ok());
+        assert!(validate_hot_value(&state, "ai_rules", "maybe").is_err());
+    }
+
+    /// 添加 / 删除用户规则：写入运行期配置并保留顺序，删除按 1 起序号。
+    #[test]
+    fn rules_are_added_and_removed_hot() {
+        let state = fresh_state("rules-hot");
+        let rule = Rule::parse("domain:claude.ai proxy node:auto").unwrap();
+        add_rule(&state, rule.clone()).expect("add rule");
+        assert_eq!(state.runtime().config.rules.len(), 1);
+        assert_eq!(state.runtime().config.rules[0].to_string(), rule.to_string());
+        // 重复添加报错。
+        assert!(add_rule(&state, rule.clone()).is_err());
+        // 越界删除报 NotFound。
+        assert!(remove_rule(&state, 2).is_err());
+        assert!(remove_rule(&state, 0).is_err());
+        // 删除成功并返回被删规则。
+        let removed = remove_rule(&state, 1).expect("remove rule");
+        assert_eq!(removed, rule);
+        assert!(state.runtime().config.rules.is_empty());
+    }
+
+    /// 规则里 `node:` 指定的固定节点必须存在（`node:auto` 不需要）。
+    #[test]
+    fn rule_with_unknown_fixed_node_is_rejected() {
+        let state = fresh_state("rules-fixed-node");
+        let rule = Rule::parse("domain:claude.ai proxy node:不存在的节点").unwrap();
+        assert!(add_rule(&state, rule).is_err());
+        // node:auto 不依赖节点存在。
+        let auto = Rule::parse("domain:claude.ai proxy node:auto").unwrap();
+        assert!(add_rule(&state, auto).is_ok());
+    }
+
+    /// 修改用户规则（按 1 起序号，热生效）。
+    #[test]
+    fn rules_can_be_updated_hot() {
+        let state = fresh_state("rules-update");
+        let first = Rule::parse("domain:claude.ai proxy node:auto").unwrap();
+        add_rule(&state, first.clone()).expect("add rule");
+        let replacement = Rule::parse("domain:claude.ai direct").unwrap();
+        let previous = update_rule(&state, 1, replacement.clone()).expect("update rule");
+        assert_eq!(previous, first);
+        assert_eq!(state.runtime().config.rules.len(), 1);
+        assert_eq!(state.runtime().config.rules[0], replacement);
+        // 越界 / 非法节点都要报错。
+        assert!(update_rule(&state, 2, replacement.clone()).is_err());
+        let bad = Rule::parse("domain:claude.ai proxy node:不存在的节点").unwrap();
+        assert!(update_rule(&state, 1, bad).is_err());
+    }
+
+    /// 内置 AI 规则可逐条增 / 改 / 删（热生效）。
+    #[test]
+    fn ai_rules_can_be_added_updated_and_removed_hot() {
+        let state = fresh_state("ai-rules-edit");
+        let initial = state.runtime().config.ai_rule_entries.len();
+        assert!(initial > 0, "默认应有一组内置 AI 规则");
+
+        // 删一条：列表变短，被删的规则文本返回出来。
+        let removed = remove_ai_rule(&state, 1).expect("remove ai rule");
+        assert_eq!(
+            removed.to_string(),
+            br_core::router::default_ai_rules()[0].to_string()
+        );
+        assert_eq!(
+            state.runtime().config.ai_rule_entries.len(),
+            initial - 1
+        );
+        assert!(remove_ai_rule(&state, 0).is_err());
+        assert!(remove_ai_rule(&state, 999).is_err());
+
+        // 改一条。
+        let replacement = Rule::parse("domain:claude.ai direct").unwrap();
+        let previous = update_ai_rule(&state, 1, replacement.clone()).expect("update ai rule");
+        assert_ne!(previous, replacement);
+        assert_eq!(state.runtime().config.ai_rule_entries[0], replacement);
+
+        // 增一条。
+        let extra = Rule::parse("domain:example.com proxy node:auto").unwrap();
+        add_ai_rule(&state, extra.clone()).expect("add ai rule");
+        assert_eq!(
+            state.runtime().config.ai_rule_entries.last(),
+            Some(&extra)
+        );
+        // 重复添加报错；固定节点不存在报错。
+        assert!(add_ai_rule(&state, extra).is_err());
+        let bad = Rule::parse("domain:example.com proxy node:不存在的节点").unwrap();
+        assert!(add_ai_rule(&state, bad).is_err());
+        // 被删光后列表为空，且不会补回默认。
+        let remaining = state.runtime().config.ai_rule_entries.len();
+        for index in (1..=remaining).rev() {
+            remove_ai_rule(&state, index).expect("remove ai rule");
+        }
+        assert!(state.runtime().config.ai_rule_entries.is_empty());
     }
 
     /// 构造一个仅用于校验函数的空状态（不触碰运行时配置）。
     fn dummy_state() -> std::sync::Arc<AppState> {
         AppState::new(std::env::temp_dir().join("br-settings-test.conf")).expect("state")
+    }
+
+    /// 构造一份干净、独立的测试状态（每个测试一个独立配置文件，互不干扰）。
+    fn fresh_state(name: &str) -> std::sync::Arc<AppState> {
+        static COUNTER: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "br-settings-{name}-{}-{unique}.conf",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        AppState::new(path).expect("state")
     }
 }

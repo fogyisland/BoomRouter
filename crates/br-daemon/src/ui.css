@@ -178,7 +178,9 @@ nav button.active kbd { color: var(--accent); border-color: var(--border-strong)
 }
 .token-bar.show { display: flex; }
 
-main { padding: 20px 24px 48px; max-width: 1320px; width: 100%; }
+/* 内容铺满可用宽度：路由器面板在 1920 宽的屏幕上左右到边，
+   节点表格才有足够空间把「协议 / 传输 / 安全」排在一行（不再竖排换行）。 */
+main { padding: 20px 24px 48px; width: 100%; }
 .view { display: none; }
 .view.active { display: block; animation: fade .18s ease; }
 @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
@@ -282,6 +284,11 @@ main { padding: 20px 24px 48px; max-width: 1320px; width: 100%; }
   width: 220px; height: 220px; object-fit: contain; flex: 0 0 auto;
   border-radius: 10px; background: #fff; padding: 6px;
 }
+/* 收款码由脚本带令牌取回后才有 src，取回前先占位避免布局跳动 */
+.about-donate > .donate-qr-box { flex: 0 0 auto; width: 220px; max-width: 100%; }
+.donate-qr-box img { display: block; }
+.donate-qr-box img:not([src]) { visibility: hidden; }
+.donate-qr-box p { margin: 8px 0 0; font-size: 12px; text-align: center; }
 .about-donate > div { flex: 1 1 220px; min-width: 0; }
 .about-donate strong { font-size: 15px; color: #07c160; }
 .about-donate p { margin: 6px 0 0; line-height: 1.7; }
@@ -300,6 +307,20 @@ th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: normal
 tbody tr:last-child td { border-bottom: none; }
 tbody tr:hover td { background: var(--panel-2); }
 td.mono, .mono { font-family: var(--mono); font-size: 12px; }
+/* 协议列：给一个下限宽度，避免被挤成「协议 / 传输 / 安全」逐项竖排。 */
+td.proto { min-width: 172px; }
+/* 出口地址族下拉：节点表里紧凑显示，不撑宽表格。 */
+.egress-select { padding: 3px 6px; font-size: 12px; border-radius: 6px; max-width: 96px; }
+/* 规则页的添加表单：匹配条件输入框独占一行，其余控件并排（节点筛选框与节点下拉同排）。 */
+#view-rules .bypass-add { align-items: center; }
+#view-rules .bypass-add #rule-matcher-input { flex: 1 1 100%; }
+#view-rules .bypass-add #rule-node-filter { flex: 1 1 140px; max-width: 200px; }
+#view-rules .bypass-add select { flex: 1 1 160px; min-width: 0; }
+#view-rules .bypass-add button { flex: none; }
+/* 规则编辑行里的节点选择器：筛选框 + 下拉竖排，紧凑不撑破表格。 */
+.rule-node-picker { display: flex; flex-direction: column; gap: 4px; min-width: 150px; max-width: 220px; }
+.rule-node-picker input { width: 100%; padding: 3px 6px; font-size: 12px; border-radius: 6px; }
+.rule-node-picker select { width: 100%; padding: 3px 6px; font-size: 12px; border-radius: 6px; min-width: 0; }
 td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 td.err { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 td.empty { text-align: center; color: var(--muted); padding: 22px; }

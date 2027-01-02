@@ -42,6 +42,11 @@ if command -v iptables >/dev/null 2>&1; then
   done
 fi
 if command -v ip6tables >/dev/null 2>&1; then
+  for lan in br-lan br0; do
+    while ip6tables -t nat -C PREROUTING -i "$lan" -p udp --dport 53 -j DNAT --to-destination "[2001:db8::53]:53" 2>/dev/null; do
+      ip6tables -t nat -D PREROUTING -i "$lan" -p udp --dport 53 -j DNAT --to-destination "[2001:db8::53]:53" 2>/dev/null || break
+    done
+  done
   while ip6tables -C FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null; do
     ip6tables -D FORWARD -i BOOMRouter -j ACCEPT 2>/dev/null || break
   done

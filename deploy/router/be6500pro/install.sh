@@ -105,6 +105,41 @@ mkdir -p "$BASE" "$RUN_DIR" "$RUN_DIR/tmp"
 chmod 700 "$RUN_DIR" 2>/dev/null || true
 stop_old
 
+# ---------- 2.5 闪存空间预检 ----------
+# /data/other 只有约 125MB。旧版数据库（BOOMRouter.db + -wal）与历史日志会把闪存吃满，
+# 空间不够时 cp 会中途失败（"No space left on device"）并留下半截二进制 ——
+# 这里先算好可用空间，不足就明确告诉用户该删什么，不进入复制阶段。
+free_kb() {
+  # busybox 的 df 在设备名较长时会换行，`df -Pk` 是 POSIX 格式不会折行；
+  # 取最后一行第 4 列（Available）最稳，取不到就输出空串。
+  (df -Pk "$BASE" 2>/dev/null || df -k "$BASE" 2>/dev/null) | awk 'END {print $4}' | tr -dc '0-9'
+}
+file_kb() {
+  # 文件大小（KB）；文件不存在时输出 0。
+  if [ -f "$1" ]; then
+    echo $(( $(wc -c < "$1") / 1024 ))
+  else
+    echo 0
+  fi
+}
+daemon_kb=$(file_kb "$SRC_DIR/BOOMRouter-daemon")
+cli_kb=$(file_kb "$SRC_DIR/BOOMRouter-cli")
+# 二进制 + 脚本 + 配置，留 1MB 余量
+need_kb=$(( daemon_kb + cli_kb + 1024 ))
+free_now=$(free_kb || true)
+if [ -n "${free_now:-}" ] && [ "$free_now" -lt "$need_kb" ]; then
+  echo "[install] 闪存空间不足：$BASE 剩余 ${free_now}KB，本次安装需要约 ${need_kb}KB" >&2
+  echo "[install] 先释放空间（任选其一，都不影响节点配置）：" >&2
+  echo "[install]   1) 删旧数据库（下次启动自动重建）：" >&2
+  echo "[install]      sh $BASE/start.sh stop; rm -f $BASE/BOOMRouter.db*" >&2
+  echo "[install]   2) 删旧日志：rm -f $BASE/daemon.log*" >&2
+  echo "[install]   3) 删小米自己的历史日志（如果 /data/usr 占满）：" >&2
+  echo "[install]      ls -lh /data/usr/log/ ; rm -f /data/usr/log/messages.*" >&2
+  echo "[install] 然后重新执行 install.sh" >&2
+  exit 1
+fi
+echo "[install] 可用空间：${free_now:-未知}KB（需要约 ${need_kb}KB）"
+
 # ---------- 3. 复制二进制与脚本（先写临时文件再原子替换，避免 Text file busy） ----------
 cp -f "$SRC_DIR/BOOMRouter-daemon" "$BASE/BOOMRouter-daemon.new"
 cp -f "$SRC_DIR/BOOMRouter-cli" "$BASE/BOOMRouter-cli.new"
@@ -152,13 +187,21 @@ api 0.0.0.0:49090
 api_token $token
 default proxy
 strategy manual
-history_days 7
+history_days 1
+# 落库日志保留 10 分钟；数据库上限 16MB —— /data/other 闪存只有约 125MB，
+# 不设上限的话落库日志会把它写满，路由器随之异常重启。
+# 采样表（流量 / 测速）只保留最近一轮，体积是常数级的，不需要额外设置。
+log_retention_minutes 10
+max_db_mb 16
 probe_target www.gstatic.com:80
 probe_interval 60
 probe_timeout 8
 # 透明代理：若设备不支持 /dev/net/tun，守护进程会打印警告并自动跳过 TUN，
 # 此时仅使用上面的本地代理端口，不影响其它功能
 tun on
+# IPv6 双栈：开启后 TUN 额外接管 ::/0（并在 start.sh 里把 LAN 的 IPv6 DNS 也接管），
+# 否则客户端拿到的 AAAA 会走路由器原生 IPv6 出网、绕开隧道。
+ipv6 on
 # 保留网段与内置中国 IP 直连（绕过大陆模式，配合 sh $BASE/br 随时切换）
 rule ip:0.0.0.0/8 direct
 rule ip:10.0.0.0/8 direct

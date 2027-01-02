@@ -3,15 +3,16 @@
 //! 端点：
 //!
 //! - `GET /`：帮助文本
-//! - `GET /ui`、`/ui.css`、`/ui.js`、`/ui/wechat-pay.png`：内嵌 Web 管理面板与关于页赞赏码（带 ETag，可 304 复用缓存）
+//! - `GET /ui`、`/ui.css`、`/ui.js`：内嵌 Web 管理面板（带 ETag，可 304 复用缓存）
+//! - `GET /ui/wechat-pay.png`：关于页赞赏码（**需要令牌**；图片只以密文内嵌，运行时解密）
 //! - `GET /status`：进程、配置与策略概况
 //! - `GET /stats`：流量与连接统计
 //! - `GET /nodes`：节点列表、选中项与健康状态
 //! - `GET /connections`：活跃 TCP 连接（目标、路由、进程、实时字节数）
 //! - `GET /logs?since=<seq>&limit=<n>`：环形日志（实时）
 //! - `GET /history/logs?level=<level>&since_ms=<ms>&limit=<n>`：历史日志（数据库）
-//! - `GET /history/traffic?since_secs=<sec>&until_secs=<sec>&limit=<n>`：流量采样
-//! - `GET /history/latency?node=<name>&since_ms=<ms>&limit=<n>`：测速历史
+//! - `GET /history/traffic?since_secs=<sec>&until_secs=<sec>&limit=<n>`：流量采样（只保留最新一轮）
+//! - `GET /history/latency?node=<name>&since_ms=<ms>&limit=<n>`：测速结果（每个节点只留最近一次）
 //! - `GET /config/raw`、`POST /config/raw`：读写配置文件原文（面板的原始配置编辑器）
 //! - `POST /reload`：重新读取配置文件
 //! - `POST /select?name=<node>`：切换选中节点并写回配置
@@ -59,8 +60,13 @@ const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(30);
 const UI_HTML: &str = include_str!("ui.html");
 const UI_CSS: &str = include_str!("ui.css");
 const UI_JS: &str = include_str!("ui.js");
-/// 关于页的微信赞赏收款码（与桌面端内嵌资源同一张图）。
-const UI_QR_PNG: &[u8] = include_bytes!("../assets/wechat-pay.png");
+
+/// 关于页的微信赞赏收款码：**只以密文形式内嵌**，由 `br_core::donate` 在进程内解密。
+///
+/// 明文 PNG 不随二进制分发，磁盘上不存在可被替换 / 可被直接拷走的图片。
+fn ui_qr_png() -> std::result::Result<&'static [u8], br_core::donate::DonateError> {
+    br_core::donate::qr_png()
+}
 
 static HTML_ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static CSS_ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -74,7 +80,7 @@ GET  /nodes\n\
 GET  /connections                active tcp connections\n\
 GET  /ui                         web management panel\n\
 GET  /ui.css  /ui.js             panel assets (etag cached)\n\
-GET  /ui/wechat-pay.png          donate qr image (etag cached)\n\
+GET  /ui/wechat-pay.png          donate qr image (needs api token, etag cached)\n\
 GET  /logs?since=<seq>&limit=<n>\n\
 GET  /history/logs?level=<level>&since_ms=<ms>&limit=<n>\n\
 GET  /history/traffic?since_secs=<sec>&until_secs=<sec>&limit=<n>\n\
@@ -99,6 +105,9 @@ POST /system-proxy/disable\n\
 GET  /proxy-bypass                proxy bypass entries (always DIRECT)\n\
 POST /proxy-bypass/set?items=a.com,ip:10.0.0.0/8\n\
 GET  /config                      editable configuration snapshot\n\
+GET  /rules                       route rules (user rules + builtin AI rules)\n\
+POST /rules/add?text=<rule>       add a user rule (e.g. domain:claude.ai proxy node:auto)\n\
+POST /rules/remove?index=<n>      remove a user rule by 1-based index\n\
 GET  /config/raw                  raw configuration file text\n\
 POST /config/raw                  overwrite configuration file (body = text)\n\
 POST /config/set?key=<field>&value=<value>\n\
@@ -346,11 +355,9 @@ async fn handle_api(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> {
             return Ok(());
         }
         // /pac 是浏览器的 AutoConfigURL，无法携带 token；api 只监听回环地址，脚本仅含分流规则。
-        // /ui/wechat-pay.png 由 `<img src>` 直接加载，同样无法携带 token，且只是公开赞赏码图片。
-        let is_public = matches!(
-            request.path.as_str(),
-            "/" | "/ui" | "/ui.css" | "/ui.js" | "/ui/wechat-pay.png" | "/pac"
-        );
+        // /ui/wechat-pay.png 不在公开名单里：赞赏码由面板脚本带 Authorization 头拉取，
+        // 需要令牌才能取到，避免任何能访问控制端口的人直接拷走收款码。
+        let is_public = is_public_path(&request.path);
         let response = if !is_public && !is_authorized(&state, &request) {
             Response::error(401, "Unauthorized", "missing or invalid api token")
         } else {
@@ -362,6 +369,14 @@ async fn handle_api(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+/// 无需令牌即可访问的路径（静态面板资源与 PAC 脚本）。
+///
+/// 赞赏码 `/ui/wechat-pay.png` **不在**名单里：它由面板脚本带 `Authorization`
+/// 头拉取，需要令牌才能取到，避免任何能访问控制端口的人直接拷走收款码。
+fn is_public_path(path: &str) -> bool {
+    matches!(path, "/" | "/ui" | "/ui.css" | "/ui.js" | "/pac")
 }
 
 /// 校验控制接口令牌；未配置令牌时一律放行（仅建议监听回环地址）。
@@ -686,12 +701,14 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
             UI_JS,
             &JS_ETAG,
         ),
-        ("GET", "/ui/wechat-pay.png") => binary_asset_response(
-            request,
-            "image/png",
-            UI_QR_PNG,
-            &QR_ETAG,
-        ),
+        ("GET", "/ui/wechat-pay.png") => match ui_qr_png() {
+            Ok(png) => binary_asset_response(request, "image/png", png, &QR_ETAG),
+            Err(error) => Response::error(
+                500,
+                "Internal Server Error",
+                &format!("donate qr unavailable: {error}"),
+            ),
+        },
         ("GET", "/status") => status_response(state, wants_text),
         ("GET", "/stats") => stats_response(state, wants_text),
         ("GET", "/pool") => pool_response(state, wants_text),
@@ -730,6 +747,13 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
         ("GET", "/proxy-bypass") => proxy_bypass_response(state, wants_text),
         ("POST", "/proxy-bypass/set") => proxy_bypass_set_response(state, request, wants_text),
         ("GET", "/config") => config_response(state, wants_text),
+        ("GET", "/rules") => rules_response(state, wants_text),
+        ("POST", "/rules/add") => rule_add_response(state, request, wants_text),
+        ("POST", "/rules/update") => rule_update_response(state, request, wants_text),
+        ("POST", "/rules/remove") => rule_remove_response(state, request, wants_text),
+        ("POST", "/rules/ai/add") => ai_rule_add_response(state, request, wants_text),
+        ("POST", "/rules/ai/update") => ai_rule_update_response(state, request, wants_text),
+        ("POST", "/rules/ai/remove") => ai_rule_remove_response(state, request, wants_text),
         ("GET", "/config/raw") => config_raw_response(state, wants_text),
         ("POST", "/config/raw") => config_raw_write_response(state, request, wants_text),
         ("POST", "/config/set") => config_set_response(state, request, wants_text),
@@ -793,6 +817,13 @@ async fn route_request(state: &Arc<AppState>, request: &Request, wants_text: boo
             | "/listen"
             | "/listen/set"
             | "/config"
+            | "/rules"
+            | "/rules/add"
+            | "/rules/update"
+            | "/rules/remove"
+            | "/rules/ai/add"
+            | "/rules/ai/update"
+            | "/rules/ai/remove"
             | "/config/raw"
             | "/config/set"
             | "/config/process-rules"
@@ -1014,7 +1045,8 @@ fn system_proxy_disable_response(wants_text: bool) -> Response {
 
 /// 地区可用性探测（`POST /probe/region`）：逐节点模拟建连、做真实 HTTPS 判定。
 ///
-/// 响应带 gemini / antigravity / chatgpt / claude / grok 可用节点数，供前端直接提示。
+/// 响应带 gemini / antigravity / chatgpt / claude / grok 可用节点数（IPv4 出口），
+/// 以及 IPv6 出口的对应计数（`v6_nodes` 个节点有 IPv6 出口）。
 async fn region_probe_response(state: &Arc<AppState>, wants_text: bool) -> Response {
     match crate::tasks::run_region_probe_round(state).await {
         Ok(total) => {
@@ -1024,9 +1056,32 @@ async fn region_probe_response(state: &Arc<AppState>, wants_text: bool) -> Respo
             let chatgpt = results.values().filter(|info| info.chatgpt).count();
             let claude = results.values().filter(|info| info.claude).count();
             let grok = results.values().filter(|info| info.grok).count();
+            let v6_nodes = results.values().filter(|info| info.v6.is_some()).count();
+            let v6_gemini = results
+                .values()
+                .filter(|info| info.v6.as_ref().is_some_and(|v6| v6.gemini))
+                .count();
+            let v6_antigravity = results
+                .values()
+                .filter(|info| info.v6.as_ref().is_some_and(|v6| v6.antigravity))
+                .count();
+            let v6_chatgpt = results
+                .values()
+                .filter(|info| info.v6.as_ref().is_some_and(|v6| v6.chatgpt))
+                .count();
+            let v6_claude = results
+                .values()
+                .filter(|info| info.v6.as_ref().is_some_and(|v6| v6.claude))
+                .count();
+            let v6_grok = results
+                .values()
+                .filter(|info| info.v6.as_ref().is_some_and(|v6| v6.grok))
+                .count();
+            let family_diff = results.values().filter(|info| info.has_family_difference()).count();
             br_core::info!(
                 "region probe completed: gemini {gemini}/{total}, antigravity {antigravity}/{total}, \
-chatgpt {chatgpt}/{total}, claude {claude}/{total}, grok {grok}/{total} node(s) usable"
+chatgpt {chatgpt}/{total}, claude {claude}/{total}, grok {grok}/{total} node(s) usable; \
+v6 egress {v6_nodes}/{total} node(s), family differences {family_diff}"
             );
             if wants_text {
                 Response::text(
@@ -1035,7 +1090,10 @@ chatgpt {chatgpt}/{total}, claude {claude}/{total}, grok {grok}/{total} node(s) 
                     format!(
                         "region probe finished: {total} node(s), gemini {gemini}/{total}, \
 antigravity {antigravity}/{total}, chatgpt {chatgpt}/{total}, claude {claude}/{total}, \
-grok {grok}/{total}\n"
+grok {grok}/{total}; ipv6 egress {v6_nodes}/{total}, \
+gemini {v6_gemini}/{v6_nodes}, antigravity {v6_antigravity}/{v6_nodes}, \
+chatgpt {v6_chatgpt}/{v6_nodes}, claude {v6_claude}/{v6_nodes}, grok {v6_grok}/{v6_nodes}; \
+family differences {family_diff}\n"
                     ),
                 )
             } else {
@@ -1044,7 +1102,9 @@ grok {grok}/{total}\n"
                     "OK",
                     format!(
                         "{{\"ok\":true,\"nodes\":{total},\"gemini\":{gemini},\"antigravity\":{antigravity},\
-\"chatgpt\":{chatgpt},\"claude\":{claude},\"grok\":{grok}}}"
+\"chatgpt\":{chatgpt},\"claude\":{claude},\"grok\":{grok},\"v6_nodes\":{v6_nodes},\
+\"v6_gemini\":{v6_gemini},\"v6_antigravity\":{v6_antigravity},\"v6_chatgpt\":{v6_chatgpt},\
+\"v6_claude\":{v6_claude},\"v6_grok\":{v6_grok},\"family_diff\":{family_diff}}}"
                     ),
                 )
             }
@@ -1054,10 +1114,16 @@ grok {grok}/{total}\n"
 }
 
 /// 地区可用性探测结果（`GET /probe/region`）。
+///
+/// 除节点列表外还返回 `updated_at`（最近一轮评估的 Unix 秒，0 = 还没评估过）
+/// 与 `ttl_secs`（结果保留时长，默认 3600 秒）：前端据此判断结果是否过期。
 fn region_probe_list_response(state: &AppState, wants_text: bool) -> Response {
     let results = state.region_snapshot();
+    let updated_at = state.region_updated_at();
+    let ttl_secs = crate::state::REGION_RESULTS_TTL_SECS;
     if wants_text {
         let mut text = String::new();
+        text.push_str(&format!("updated_at: {updated_at}\nttl_secs: {ttl_secs}\n"));
         for (node, info) in &results {
             text.push_str(&format!(
                 "{node}: {} ({})\n",
@@ -1069,9 +1135,24 @@ fn region_probe_list_response(state: &AppState, wants_text: bool) -> Response {
     }
     let mut entries: Vec<String> = Vec::new();
     for (node, info) in &results {
+        // IPv6 出口：节点没有 IPv6 出口时为 null（与「IPv6 出口存在但不可用」区分开）。
+        let v6 = match &info.v6 {
+            Some(v6) => format!(
+                "{{\"region\":{},\"gemini\":{},\"antigravity\":{},\"chatgpt\":{},\"claude\":{},\
+\"grok\":{},\"detail\":{}}}",
+                json::opt_string(v6.region.as_deref()),
+                v6.gemini,
+                v6.antigravity,
+                v6.chatgpt,
+                v6.claude,
+                v6.grok,
+                json::string(&v6.detail)
+            ),
+            None => "null".to_string(),
+        };
         entries.push(format!(
             "{{\"node\":{},\"region\":{},\"gemini\":{},\"antigravity\":{},\"chatgpt\":{},\"claude\":{},\
-\"grok\":{},\"available\":{},\"detail\":{}}}",
+\"grok\":{},\"available\":{},\"detail\":{},\"v6\":{},\"family_diff\":{}}}",
             json::string(node),
             json::opt_string(info.region.as_deref()),
             info.gemini,
@@ -1080,13 +1161,18 @@ fn region_probe_list_response(state: &AppState, wants_text: bool) -> Response {
             info.claude,
             info.grok,
             info.available,
-            json::string(&info.detail)
+            json::string(&info.detail),
+            v6,
+            info.has_family_difference()
         ));
     }
     Response::json(
         200,
         "OK",
-        format!("{{\"nodes\":[{}]}}", entries.join(",")),
+        format!(
+            "{{\"updated_at\":{updated_at},\"ttl_secs\":{ttl_secs},\"nodes\":[{}]}}",
+            entries.join(",")
+        ),
     )
 }
 
@@ -1110,11 +1196,21 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
             view.selected.as_deref().unwrap_or("(none)")
         ));
         text.push_str(&format!("tun_bypass: {}\n", view.tun_bypass.join(",")));
+        text.push_str(&format!(
+            "log_retention_minutes: {}\n",
+            view.log_retention_minutes
+        ));
+        text.push_str(&format!("max_db_mb: {}\n", view.max_db_mb));
         text.push_str(&format!("config_path: {}\n", view.config_path));
         text.push_str(&format!("current_profile: {}\n", view.current_profile));
         return Response::text(200, "OK", text);
     }
     let rules: Vec<String> = view.rules.iter().map(|rule| json::string(rule)).collect();
+    let builtin_ai_rules: Vec<String> = view
+        .builtin_ai_rules
+        .iter()
+        .map(|rule| json::string(rule))
+        .collect();
     let process_rules: Vec<String> = view
         .process_rules
         .iter()
@@ -1148,8 +1244,9 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         .map(|name| json::string(name))
         .collect();
     let body = format!(
-        "{{\"listen\":{},\"api\":{},\"tun\":{},\"ipv6\":{},\"mode\":{},\"dns_proxy\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\
-\"strategy\":{},\"subscription\":{},\"selected\":{},\"rules\":[{}],\"process_rules\":[{}],\
+        "{{\"listen\":{},\"api\":{},\"tun\":{},\"ipv6\":{},\"mode\":{},\"dns_proxy\":{},\"egress_family\":{},\"ai_rules\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\
+\"strategy\":{},\"subscription\":{},\"selected\":{},\"log_retention_minutes\":{},\"max_db_mb\":{},\
+\"rules\":[{}],\"builtin_ai_rules\":[{}],\"process_rules\":[{}],\
 \"bypass\":[{}],\"tun_bypass\":[{}],\"dns_servers\":[{}],\"dns_domestic\":[{}],\"config_path\":{},\"current_profile\":{},\"profiles\":[{}]}}",
         json::string(&view.listen),
         json::string(&view.api),
@@ -1157,13 +1254,18 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         view.ipv6,
         json::string(&view.mode),
         json::string(&view.dns_proxy),
+        json::string(&view.egress_family),
+        view.ai_rules,
         json::string(&view.probe_target),
         view.probe_interval,
         view.probe_timeout,
         json::string(&view.strategy),
         json::opt_string(view.subscription.as_deref()),
         json::opt_string(view.selected.as_deref()),
+        view.log_retention_minutes,
+        view.max_db_mb,
         rules.join(","),
+        builtin_ai_rules.join(","),
         process_rules.join(","),
         bypass.join(","),
         tun_bypass.join(","),
@@ -1174,6 +1276,193 @@ fn config_response(state: &AppState, wants_text: bool) -> Response {
         profiles.join(","),
     );
     Response::json(200, "OK", body)
+}
+
+/// 规则列表（`GET /rules`）：用户规则 + 内置默认 AI 规则。
+///
+/// 返回里有 `rules`（用户规则文本）与 `builtin_ai_rules`（内置 AI 规则文本）
+/// —— 内置规则**默认只是默认规则库**（`ai_rules` 默认关闭，不参与路由），
+/// 但可在规则页逐条修改 / 删除（`/rules/ai/*`）。
+fn rules_response(state: &AppState, wants_text: bool) -> Response {
+    let view = crate::settings::config_view(state);
+    if wants_text {
+        let mut text = String::new();
+        text.push_str(&format!("ai_rules: {}\n", if view.ai_rules { "on" } else { "off" }));
+        text.push_str("user rules:\n");
+        for (index, rule) in view.rules.iter().enumerate() {
+            text.push_str(&format!("  {}: {rule}\n", index + 1));
+        }
+        text.push_str("builtin ai rules:\n");
+        for (index, rule) in view.builtin_ai_rules.iter().enumerate() {
+            text.push_str(&format!("  {}: {rule}\n", index + 1));
+        }
+        return Response::text(200, "OK", text);
+    }
+    let rules: Vec<String> = view.rules.iter().map(|rule| json::string(rule)).collect();
+    let builtin: Vec<String> = view
+        .builtin_ai_rules
+        .iter()
+        .map(|rule| json::string(rule))
+        .collect();
+    Response::json(
+        200,
+        "OK",
+        format!(
+            "{{\"ai_rules\":{},\"rules\":[{}],\"builtin_ai_rules\":[{}]}}",
+            view.ai_rules,
+            rules.join(","),
+            builtin.join(",")
+        ),
+    )
+}
+
+/// 解析规则接口的 `text` 查询参数为一条规则（400 错误直接返回 Response）。
+fn parse_rule_text(request: &Request) -> std::result::Result<br_core::router::Rule, Response> {
+    let text = match query_param(&request.query, "text") {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => {
+            return Err(Response::error(
+                400,
+                "Bad Request",
+                "missing non-empty 'text' query parameter",
+            ));
+        }
+    };
+    br_core::router::Rule::parse(&text)
+        .map_err(|error| Response::error(400, "Bad Request", &error.to_string()))
+}
+
+/// 解析规则接口的 `index` 查询参数（1 起序号）。
+fn parse_rule_index(request: &Request) -> std::result::Result<usize, Response> {
+    let index_text = match query_param(&request.query, "index") {
+        Some(value) if !value.trim().is_empty() => value,
+        _ => return Err(Response::error(400, "Bad Request", "missing 'index' query parameter")),
+    };
+    index_text.trim().parse::<usize>().map_err(|_| {
+        Response::error(400, "Bad Request", &format!("invalid rule index {index_text:?}"))
+    })
+}
+
+/// 把 settings 层的规则错误映射成 HTTP 响应。
+///
+/// 越界序号 / 不存在的节点 → 404（资源不存在）；规则文本 / 配置非法 → 400。
+fn rule_error_response(error: Error) -> Response {
+    match error {
+        Error::NotFound(_) => Response::error(404, "Not Found", &error.to_string()),
+        Error::Config(_) | Error::Unsupported(_) => {
+            Response::error(400, "Bad Request", &error.to_string())
+        }
+        other => Response::error(500, "Internal Server Error", &other.to_string()),
+    }
+}
+
+/// 规则变更成功后的统一响应（JSON 里带回变更后的规则文本）。
+fn rule_ok_response(ok: bool, key: &str, rule: &str, wants_text: bool) -> Response {
+    if wants_text {
+        let verb = if ok { "ok" } else { "removed" };
+        return Response::text(200, "OK", format!("{verb}: {rule}\n"));
+    }
+    Response::json(
+        200,
+        "OK",
+        format!("{{\"ok\":true,\"{key}\":{}}}", json::string(rule)),
+    )
+}
+
+/// 新增一条规则（`POST /rules/add?text=<matcher> <action> [address_form] [node:<name|auto>]`）。
+///
+/// 规则文本整体经 URL 编码传入（含空格与中文节点名）；校验不通过返回 400。
+fn rule_add_response(state: &Arc<AppState>, request: &Request, wants_text: bool) -> Response {
+    let rule = match parse_rule_text(request) {
+        Ok(rule) => rule,
+        Err(response) => return response,
+    };
+    if let Err(error) = crate::settings::add_rule(state, rule.clone()) {
+        return rule_error_response(error);
+    }
+    br_core::info!("route rule added via api: {rule}");
+    rule_ok_response(true, "rule", &rule.to_string(), wants_text)
+}
+
+/// 修改一条用户规则（`POST /rules/update?index=<1 起序号>&text=<规则文本>`）。
+fn rule_update_response(state: &Arc<AppState>, request: &Request, wants_text: bool) -> Response {
+    let index = match parse_rule_index(request) {
+        Ok(index) => index,
+        Err(response) => return response,
+    };
+    let rule = match parse_rule_text(request) {
+        Ok(rule) => rule,
+        Err(response) => return response,
+    };
+    match crate::settings::update_rule(state, index, rule.clone()) {
+        Ok(previous) => {
+            br_core::info!("route rule {index} updated via api: {previous} -> {rule}");
+            rule_ok_response(true, "rule", &rule.to_string(), wants_text)
+        }
+        Err(error) => rule_error_response(error),
+    }
+}
+
+/// 删除一条用户规则（`POST /rules/remove?index=<1 起序号>`）。
+fn rule_remove_response(state: &Arc<AppState>, request: &Request, wants_text: bool) -> Response {
+    let index = match parse_rule_index(request) {
+        Ok(index) => index,
+        Err(response) => return response,
+    };
+    match crate::settings::remove_rule(state, index) {
+        Ok(removed) => {
+            br_core::info!("route rule {index} removed via api: {removed}");
+            rule_ok_response(false, "removed", &removed.to_string(), wants_text)
+        }
+        Err(error) => rule_error_response(error),
+    }
+}
+
+/// 新增一条内置 AI 规则（`POST /rules/ai/add?text=<规则文本>`）。
+fn ai_rule_add_response(state: &Arc<AppState>, request: &Request, wants_text: bool) -> Response {
+    let rule = match parse_rule_text(request) {
+        Ok(rule) => rule,
+        Err(response) => return response,
+    };
+    if let Err(error) = crate::settings::add_ai_rule(state, rule.clone()) {
+        return rule_error_response(error);
+    }
+    br_core::info!("builtin ai rule added via api: {rule}");
+    rule_ok_response(true, "rule", &rule.to_string(), wants_text)
+}
+
+/// 修改一条内置 AI 规则（`POST /rules/ai/update?index=<1 起序号>&text=<规则文本>`）。
+fn ai_rule_update_response(state: &Arc<AppState>, request: &Request, wants_text: bool) -> Response {
+    let index = match parse_rule_index(request) {
+        Ok(index) => index,
+        Err(response) => return response,
+    };
+    let rule = match parse_rule_text(request) {
+        Ok(rule) => rule,
+        Err(response) => return response,
+    };
+    match crate::settings::update_ai_rule(state, index, rule.clone()) {
+        Ok(previous) => {
+            br_core::info!("builtin ai rule {index} updated via api: {previous} -> {rule}");
+            rule_ok_response(true, "rule", &rule.to_string(), wants_text)
+        }
+        Err(error) => rule_error_response(error),
+    }
+}
+
+/// 删除一条内置 AI 规则（`POST /rules/ai/remove?index=<1 起序号>`）。
+fn ai_rule_remove_response(state: &Arc<AppState>, request: &Request, wants_text: bool) -> Response {
+    let index = match parse_rule_index(request) {
+        Ok(index) => index,
+        Err(response) => return response,
+    };
+    match crate::settings::remove_ai_rule(state, index) {
+        Ok(removed) => {
+            br_core::info!("builtin ai rule {index} removed via api: {removed}");
+            rule_ok_response(false, "removed", &removed.to_string(), wants_text)
+        }
+        Err(error) => rule_error_response(error),
+    }
 }
 
 /// 读取原始配置文件文本（`GET /config/raw`）。
@@ -1971,13 +2260,14 @@ fn status_response(state: &AppState, wants_text: bool) -> Response {
     let effective = state.effective_selected_name(&runtime);
     let uptime = state.started_at.elapsed().as_secs();
     let db_path = state.db.as_ref().map(|db| db.path().to_string_lossy().to_string());
+    let db_bytes = state.db.as_ref().and_then(|db| db.file_bytes().ok());
     let token_enabled = config.api_token.is_some();
     let pool_enabled = config.pool_enabled;
     let pool_url = config.pool_url.as_deref();
     let pool_name = config.pool_name.as_deref();
     if wants_text {
         let text = format!(
-            "version: {}\nplatform: {}\nmode: {}\nconfig: {}\nlisten: {}\napi: {}\nselected: {}\neffective: {}\nstrategy: {}\nnodes: {}\nrules: {}\ndefault: {}\ngeneration: {}\nuptime_secs: {}\ndb: {}\nhistory_days: {}\nprobe_target: {}\nprobe_interval: {}\nsub_interval: {}\napi_token: {}\npool_enabled: {}\npool_url: {}\npool_name: {}\n",
+            "version: {}\nplatform: {}\nmode: {}\nconfig: {}\nlisten: {}\napi: {}\nselected: {}\neffective: {}\nstrategy: {}\nnodes: {}\nrules: {}\ndefault: {}\ngeneration: {}\nuptime_secs: {}\ndb: {}\ndb_bytes: {}\nhistory_days: {}\nlog_retention_minutes: {}\nmax_db_mb: {}\nprobe_target: {}\nprobe_interval: {}\nsub_interval: {}\napi_token: {}\npool_enabled: {}\npool_url: {}\npool_name: {}\n",
             env!("CARGO_PKG_VERSION"),
             platform_name(),
             config.mode.as_str(),
@@ -1993,7 +2283,10 @@ fn status_response(state: &AppState, wants_text: bool) -> Response {
             runtime.generation,
             uptime,
             db_path.as_deref().unwrap_or("(disabled)"),
+            db_bytes.map(|bytes| bytes.to_string()).unwrap_or_else(|| "-".to_string()),
             config.history_days,
+            config.log_retention_minutes,
+            config.max_db_mb,
             config.probe_target,
             config.probe_interval,
             config.sub_interval,
@@ -2005,7 +2298,7 @@ fn status_response(state: &AppState, wants_text: bool) -> Response {
         return Response::text(200, "OK", text);
     }
     let body = format!(
-        "{{\"version\":{},\"platform\":{},\"mode\":{},\"config\":{},\"listen\":{},\"api\":{},\"selected\":{},\"effective\":{},\"strategy\":{},\"nodes\":{},\"rules\":{},\"default\":{},\"generation\":{},\"uptime_secs\":{},\"db\":{},\"history_days\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\"sub_interval\":{},\"subscription\":{},\"api_token\":{},\"pool_enabled\":{},\"pool_url\":{},\"pool_name\":{}}}",
+        "{{\"version\":{},\"platform\":{},\"mode\":{},\"config\":{},\"listen\":{},\"api\":{},\"selected\":{},\"effective\":{},\"strategy\":{},\"nodes\":{},\"rules\":{},\"default\":{},\"generation\":{},\"uptime_secs\":{},\"db\":{},\"db_bytes\":{},\"history_days\":{},\"log_retention_minutes\":{},\"max_db_mb\":{},\"probe_target\":{},\"probe_interval\":{},\"probe_timeout\":{},\"sub_interval\":{},\"subscription\":{},\"api_token\":{},\"pool_enabled\":{},\"pool_url\":{},\"pool_name\":{}}}",
         json::string(env!("CARGO_PKG_VERSION")),
         json::string(platform_name()),
         json::string(config.mode.as_str()),
@@ -2021,7 +2314,10 @@ fn status_response(state: &AppState, wants_text: bool) -> Response {
         runtime.generation,
         uptime,
         json::opt_string(db_path.as_deref()),
+        json::opt_number(db_bytes),
         config.history_days,
+        config.log_retention_minutes,
+        config.max_db_mb,
         json::string(&config.probe_target),
         config.probe_interval,
         config.probe_timeout,
@@ -2206,7 +2502,7 @@ fn nodes_response(state: &AppState, wants_text: bool) -> Response {
                 _ => "unknown".to_string(),
             };
             out.push_str(&format!(
-                "{mark} {} {}:{} {}/{}/{} flow={} health={} fails={}\n",
+                "{mark} {} {}:{} {}/{}/{} flow={} health={} fails={} egress={}\n",
                 node.name,
                 node.server,
                 node.port,
@@ -2215,7 +2511,8 @@ fn nodes_response(state: &AppState, wants_text: bool) -> Response {
                 node.security.as_str(),
                 node.flow().unwrap_or("-"),
                 latency,
-                health.fail_streak
+                health.fail_streak,
+                config.effective_egress_family(&node.name).as_str()
             ));
         }
         if config.nodes.is_empty() {
@@ -2229,7 +2526,7 @@ fn nodes_response(state: &AppState, wants_text: bool) -> Response {
         .map(|node| {
             let health = state.node_health(&node.name);
             format!(
-                "{{\"name\":{},\"server\":{},\"port\":{},\"protocol\":{},\"transport\":{},\"security\":{},\"flow\":{},\"source\":{},\"latency_ms\":{},\"ok\":{},\"fail_streak\":{},\"last_error\":{},\"effective\":{}}}",
+                "{{\"name\":{},\"server\":{},\"port\":{},\"protocol\":{},\"transport\":{},\"security\":{},\"flow\":{},\"source\":{},\"latency_ms\":{},\"ok\":{},\"fail_streak\":{},\"last_error\":{},\"effective\":{},\"egress\":{},\"egress_set\":{}}}",
                 json::string(&node.name),
                 json::string(&node.server),
                 node.port,
@@ -2242,7 +2539,9 @@ fn nodes_response(state: &AppState, wants_text: bool) -> Response {
                 health.ok,
                 health.fail_streak,
                 json::opt_string(health.last_error.as_deref()),
-                Some(node.name.as_str()) == effective.as_deref()
+                Some(node.name.as_str()) == effective.as_deref(),
+                json::string(config.effective_egress_family(&node.name).as_str()),
+                json::string(config.node_egress_family(&node.name).as_str())
             )
         })
         .collect();
@@ -3470,6 +3769,131 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// 规则接口：`GET /rules` 返回内置 AI 规则（默认关闭，只作默认规则库）；
+    /// `POST /rules/add` / `remove` 热生效。
+    #[test]
+    fn rules_endpoints_list_add_and_remove_hot() {
+        let state = temp_state("rules-api");
+        // GET /rules：默认关闭（只是默认规则库），内置规则仍然列出。
+        let response = rules_response(&state, false);
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("\"ai_rules\":false"));
+        assert!(response.body.contains("\"builtin_ai_rules\":["));
+        assert!(response.body.contains("domain:claude.ai proxy node:auto"));
+        // 默认不参与路由：生效规则里没有任何 node: 规则。
+        assert!(state
+            .runtime()
+            .config
+            .effective_rules()
+            .iter()
+            .all(|rule| rule.node.is_none()));
+
+        // POST /rules/add：热生效，规则进运行期配置。
+        let text = "domain:claude.ai proxy node:auto";
+        let encoded = br_core::config::percent_encode(text);
+        let response = rule_add_response(
+            &state,
+            &request(&format!("/rules/add?text={encoded}")),
+            false,
+        );
+        assert_eq!(response.status, 200, "body: {}", response.body);
+        assert_eq!(state.runtime().config.rules.len(), 1);
+        // 用户规则立即进入生效规则（带 node:auto）。
+        assert!(state
+            .runtime()
+            .config
+            .effective_rules()
+            .iter()
+            .any(|rule| rule.node == Some(br_core::router::NodeSelector::Auto)));
+
+        // 重复添加被拒。
+        let response = rule_add_response(
+            &state,
+            &request(&format!("/rules/add?text={encoded}")),
+            false,
+        );
+        assert_eq!(response.status, 400);
+
+        // POST /rules/remove：按 1 起序号删除。
+        let response = rule_remove_response(&state, &request("/rules/remove?index=1"), false);
+        assert_eq!(response.status, 200);
+        assert!(state.runtime().config.rules.is_empty());
+        // 越界序号报 404。
+        let response = rule_remove_response(&state, &request("/rules/remove?index=9"), false);
+        assert_eq!(response.status, 404);
+    }
+
+    /// 规则修改 / 内置 AI 规则增删改：全部热生效。
+    #[test]
+    fn rules_and_builtin_ai_rules_can_be_edited_hot() {
+        let state = temp_state("rules-edit-api");
+        // 用户规则：加一条 → 改 → 删。
+        let add = br_core::config::percent_encode("domain:claude.ai proxy node:auto");
+        let response = rule_add_response(
+            &state,
+            &request(&format!("/rules/add?text={add}")),
+            false,
+        );
+        assert_eq!(response.status, 200);
+        let update = br_core::config::percent_encode("domain:claude.ai direct");
+        let response = rule_update_response(
+            &state,
+            &request(&format!("/rules/update?index=1&text={update}")),
+            false,
+        );
+        assert_eq!(response.status, 200, "body: {}", response.body);
+        assert_eq!(
+            state.runtime().config.rules[0].to_string(),
+            "domain:claude.ai direct"
+        );
+        // 越界序号报 404，非法规则文本报 400。
+        let response = rule_update_response(
+            &state,
+            &request(&format!("/rules/update?index=9&text={update}")),
+            false,
+        );
+        assert_eq!(response.status, 404);
+        let bad = br_core::config::percent_encode("domain:claude.ai bounce");
+        let response = rule_update_response(
+            &state,
+            &request(&format!("/rules/update?index=1&text={bad}")),
+            false,
+        );
+        assert_eq!(response.status, 400);
+        let response = rule_remove_response(&state, &request("/rules/remove?index=1"), false);
+        assert_eq!(response.status, 200);
+
+        // 内置 AI 规则：默认 63 条 → 改第 1 条 → 删第 1 条 → 增一条。
+        let initial = state.runtime().config.ai_rule_entries.len();
+        assert_eq!(initial, br_core::router::default_ai_rules().len());
+        let ai_update = br_core::config::percent_encode("domain:gemini.google.com direct");
+        let response = ai_rule_update_response(
+            &state,
+            &request(&format!("/rules/ai/update?index=1&text={ai_update}")),
+            false,
+        );
+        assert_eq!(response.status, 200, "body: {}", response.body);
+        assert_eq!(
+            state.runtime().config.ai_rule_entries[0].to_string(),
+            "domain:gemini.google.com direct"
+        );
+        let response = ai_rule_remove_response(&state, &request("/rules/ai/remove?index=1"), false);
+        assert_eq!(response.status, 200);
+        assert_eq!(state.runtime().config.ai_rule_entries.len(), initial - 1);
+        let ai_add = br_core::config::percent_encode("domain:example.com proxy node:auto");
+        let response = ai_rule_add_response(
+            &state,
+            &request(&format!("/rules/ai/add?text={ai_add}")),
+            false,
+        );
+        assert_eq!(response.status, 200, "body: {}", response.body);
+        assert_eq!(state.runtime().config.ai_rule_entries.len(), initial);
+        // 越界删除报 404。
+        let response =
+            ai_rule_remove_response(&state, &request("/rules/ai/remove?index=999"), false);
+        assert_eq!(response.status, 404);
+    }
+
     #[test]
     fn pac_maps_wildcard_listen_to_loopback() {
         let dir = std::env::temp_dir().join(format!("br-pac-wildcard-{}", std::process::id()));
@@ -3613,15 +4037,16 @@ mod tests {
 
     #[test]
     fn donate_qr_asset_serves_png_bytes_with_etag_reuse() {
-        // 内嵌资源必须是合法 PNG（魔数 89 50 4E 47）。
-        assert!(UI_QR_PNG.len() > 1024);
-        assert_eq!(&UI_QR_PNG[..4], b"\x89PNG");
+        // 赞赏码只以密文内嵌，运行期解密后才拿到 PNG（魔数 89 50 4E 47）。
+        let png = ui_qr_png().expect("赞赏码应能解密");
+        assert!(png.len() > 1024);
+        assert_eq!(&png[..4], b"\x89PNG");
 
         let request = parse_request("GET /ui/wechat-pay.png HTTP/1.1").unwrap();
-        let response = binary_asset_response(&request, "image/png", UI_QR_PNG, &QR_ETAG);
+        let response = binary_asset_response(&request, "image/png", png, &QR_ETAG);
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type, "image/png");
-        assert_eq!(response_payload(&response), UI_QR_PNG);
+        assert_eq!(response_payload(&response), png);
         let etag = response.etag.expect("etag should be set");
 
         // 带 If-None-Match 再请求：返回 304 且不带响应体。
@@ -3629,12 +4054,22 @@ mod tests {
         cached
             .headers
             .push(("if-none-match".to_string(), etag.to_string()));
-        let not_modified = binary_asset_response(&cached, "image/png", UI_QR_PNG, &QR_ETAG);
+        let not_modified = binary_asset_response(&cached, "image/png", png, &QR_ETAG);
         assert_eq!(not_modified.status, 304);
         assert!(response_payload(&not_modified).is_empty());
 
         // 文本响应（含二进制字段为 None）仍走原文本正文。
         let text = Response::text(200, "OK", "hello".to_string());
         assert_eq!(response_payload(&text), b"hello");
+    }
+
+    #[test]
+    fn donate_qr_endpoint_requires_token() {
+        // 赞赏码不在公开名单里：没有令牌时必须 401，避免被人直接拷走收款码。
+        for path in ["/", "/ui", "/ui.css", "/ui.js", "/pac"] {
+            assert!(is_public_path(path), "{path} 应属于公开路径");
+        }
+        assert!(!is_public_path("/ui/wechat-pay.png"));
+        assert!(!is_public_path("/status"));
     }
 }

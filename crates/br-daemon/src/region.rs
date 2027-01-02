@@ -39,15 +39,57 @@
 //!
 //! Gemini 网页版不支持名单（2 位 ISO-3166）：`CN`/`RU`/`BY`/`IR`/`KP`/`SY`/`CU`
 //! 以及 `HK`/`MO`（港澳实测仍返回「不支持你所在的地区」）；
-//! Antigravity 兜底名单不含港澳（其后端位置检查为准）。
+//! Antigravity 同样含港澳：`aicode` 位置检查在港澳可能放行，但 Antigravity CLI
+//! 实际后端（`daily-cloudcode-pa.googleapis.com`）在港澳被拒（实测 2027-01）。
+//!
+//! **IPv4 / IPv6 两个出口分开探测**：同一节点的两族出口常在不同地区
+//! （实测某 HK 节点的 IPv6 出口在 JP/SG/US 间漂移），按出口 IP 判定的服务
+//! 会给出不同结论。探测目标先按**指定地址族**解析（经节点做 DNS），再用
+//! **地址**连节点 —— 交给节点自己解析的话它会按自己的偏好挑族，结论就无法
+//! 归因到 IPv4 还是 IPv6。IPv6 全部请求失败即视为「该节点没有 IPv6 出口」。
 
+use std::net::IpAddr;
 use std::time::Duration;
 
+use br_core::dns::{DnsResolver, DnsTransport};
 use br_core::node::NodeConfig;
 use br_core::outbound;
 use br_core::protocol::address::Address;
 use br_core::tls::{self, TlsConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::json;
+
+/// 地区探测用的国际 DNS（经节点在境外解析，与节点自己解析同源）。
+const PROBE_DNS_SERVERS: [&str; 2] = ["8.8.4.4", "1.1.1.1"];
+
+/// 探测用的地址族：显式指定，避免节点自己挑族导致结论无法归因到 IPv4 / IPv6。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    fn label(self) -> &'static str {
+        match self {
+            Family::V4 => "IPv4",
+            Family::V6 => "IPv6",
+        }
+    }
+
+    fn wants_v6(self) -> bool {
+        matches!(self, Family::V6)
+    }
+}
+
+/// 经节点解析目标域名的指定地址族地址；没有该族记录时返回 `None`。
+async fn resolve_family(resolver: &DnsResolver, host: &str, family: Family) -> Option<IpAddr> {
+    let records = resolver.resolve(host).await.ok()?;
+    records
+        .into_iter()
+        .find(|address| address.is_ipv6() == family.wants_v6())
+}
 
 /// Gemini 网页端域名。
 pub const GEMINI_HOST: &str = "gemini.google.com";
@@ -86,8 +128,14 @@ const REGION_MARKER: &str = ",2,1,200,\"";
 pub const GEMINI_UNSUPPORTED_REGIONS: [&str; 9] = [
     "CN", "RU", "BY", "IR", "KP", "SY", "CU", "HK", "MO",
 ];
-/// Antigravity 后端位置检查不可用时的兜底黑名单（不含港澳，以其后端位置检查为准）。
-pub const ANTIGRAVITY_UNSUPPORTED_REGIONS: [&str; 7] = ["CN", "RU", "BY", "IR", "KP", "SY", "CU"];
+/// Antigravity 不支持的地区（2 位 ISO-3166）。
+///
+/// 实测（2027-01）Antigravity CLI 的 cloudcode 后端在港澳同样被拒
+/// （`User location is not supported for the API use`），所以港澳一并列入黑名单 ——
+/// 之前只靠「后端位置检查」推断，港澳节点被误判为可用，`node:auto` 会把流量挑过去。
+pub const ANTIGRAVITY_UNSUPPORTED_REGIONS: [&str; 9] = [
+    "CN", "RU", "BY", "IR", "KP", "SY", "CU", "HK", "MO",
+];
 /// ChatGPT / OpenAI 不支持的地区（2 位 ISO-3166，官方支持列表之外的主要地区）。
 /// 仅在 API 未给出明确结论时作为兜底；API 明确返回地区拒绝时以 API 为准。
 pub const CHATGPT_UNSUPPORTED_REGIONS: [&str; 9] = [
@@ -197,6 +245,7 @@ pub enum ServiceProbe {
 #[derive(Debug, Clone, Default)]
 pub struct RegionInfo {
     /// 出口国家码（2 位 ISO-3166，如 `SG`）；未能解析时为空。
+    /// 以下字段描述 **IPv4 出口**（与旧版语义一致）。
     pub region: Option<String>,
     /// 是否可用于 Gemini（网页版）。
     pub gemini: bool,
@@ -212,10 +261,45 @@ pub struct RegionInfo {
     pub available: bool,
     /// 中文说明（失败原因与各项判定依据）。
     pub detail: String,
+    /// **IPv6 出口**的判定结果：节点没有 IPv6 出口（全部探测失败）时为 `None`。
+    ///
+    /// 同一节点的 IPv4 与 IPv6 出口常常落在不同地区（例如 IPv4 走 HK、IPv6 走 JP），
+    /// 按出口 IP 判定的 AI 服务会给出**不同结论** —— 必须分开看。
+    pub v6: Option<FamilyOutcome>,
 }
 
-impl RegionInfo {
-    /// 供 UI 展示的一行摘要。
+/// 某个地址族出口的判定结果（IPv6 用；IPv4 直接展开在 [`RegionInfo`] 顶层）。
+#[derive(Debug, Clone, Default)]
+pub struct FamilyOutcome {
+    /// 出口国家码（2 位 ISO-3166）。
+    pub region: Option<String>,
+    /// 是否可用于 Gemini（网页版）。
+    pub gemini: bool,
+    /// 是否可用于 Google Antigravity。
+    pub antigravity: bool,
+    /// 是否可用于 ChatGPT / OpenAI。
+    pub chatgpt: bool,
+    /// 是否可用于 Claude / Anthropic。
+    pub claude: bool,
+    /// 是否可用于 Grok / xAI。
+    pub grok: bool,
+    /// 中文说明。
+    pub detail: String,
+}
+
+impl FamilyOutcome {
+    /// 该出口是否对某个内置 AI 服务可用。
+    pub fn service_available(&self, service: br_core::router::AiService) -> bool {
+        match service {
+            br_core::router::AiService::Gemini => self.gemini,
+            br_core::router::AiService::Antigravity => self.antigravity,
+            br_core::router::AiService::ChatGpt => self.chatgpt,
+            br_core::router::AiService::Claude => self.claude,
+            br_core::router::AiService::Grok => self.grok,
+        }
+    }
+
+    /// 摘要里的一行：`SG Gemini✓ AG✓ GPT✓ Claude✗ Grok✓`。
     pub fn summary(&self) -> String {
         let region = self.region.clone().unwrap_or_else(|| "??".to_string());
         let mark = |ok: bool| if ok { "✓" } else { "✗" };
@@ -228,25 +312,199 @@ impl RegionInfo {
             mark(self.grok)
         )
     }
+
+    /// 是否与另一族结论完全一致（五项服务 + 地区码）。
+    pub fn same_as(&self, region: &Option<String>, other: (bool, bool, bool, bool, bool)) -> bool {
+        self.region == *region
+            && (self.gemini, self.antigravity, self.chatgpt, self.claude, self.grok) == other
+    }
+}
+
+impl RegionInfo {
+    /// 该节点（IPv4 出口）是否对某个内置 AI 服务可用。
+    ///
+    /// IPv6 出口另有一份结论（[`RegionInfo::v6`]），需要时单独传入判定。
+    pub fn service_available(&self, service: br_core::router::AiService, want_ipv6: bool) -> bool {
+        if want_ipv6 {
+            return self
+                .v6
+                .as_ref()
+                .is_some_and(|v6| v6.service_available(service));
+        }
+        match service {
+            br_core::router::AiService::Gemini => self.gemini,
+            br_core::router::AiService::Antigravity => self.antigravity,
+            br_core::router::AiService::ChatGpt => self.chatgpt,
+            br_core::router::AiService::Claude => self.claude,
+            br_core::router::AiService::Grok => self.grok,
+        }
+    }
+
+    /// 供 UI 展示的一行摘要（含 IPv6 出口，若存在）。
+    pub fn summary(&self) -> String {
+        let v4 = FamilyOutcome {
+            region: self.region.clone(),
+            gemini: self.gemini,
+            antigravity: self.antigravity,
+            chatgpt: self.chatgpt,
+            claude: self.claude,
+            grok: self.grok,
+            detail: String::new(),
+        }
+        .summary();
+        match &self.v6 {
+            Some(v6) => format!("v4 {v4} | v6 {}", v6.summary()),
+            None => v4,
+        }
+    }
+
+    /// IPv4 与 IPv6 两族结论是否有差异（用于 UI 上打标记）。
+    pub fn has_family_difference(&self) -> bool {
+        match &self.v6 {
+            Some(v6) => !v6.same_as(
+                &self.region,
+                (self.gemini, self.antigravity, self.chatgpt, self.claude, self.grok),
+            ),
+            None => false,
+        }
+    }
+
+    /// 序列化为 JSON 文本（写入数据库用；字段与 `GET /probe/region` 一致）。
+    pub fn to_json(&self) -> String {
+        let v6 = match &self.v6 {
+            Some(v6) => format!(
+                "{{\"region\":{},\"gemini\":{},\"antigravity\":{},\"chatgpt\":{},\"claude\":{},\"grok\":{},\"detail\":{}}}",
+                json::opt_string(v6.region.as_deref()),
+                v6.gemini,
+                v6.antigravity,
+                v6.chatgpt,
+                v6.claude,
+                v6.grok,
+                json::string(&v6.detail)
+            ),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"region\":{},\"gemini\":{},\"antigravity\":{},\"chatgpt\":{},\"claude\":{},\
+\"grok\":{},\"available\":{},\"detail\":{},\"v6\":{},\"family_diff\":{}}}",
+            json::opt_string(self.region.as_deref()),
+            self.gemini,
+            self.antigravity,
+            self.chatgpt,
+            self.claude,
+            self.grok,
+            self.available,
+            json::string(&self.detail),
+            v6,
+            self.has_family_difference()
+        )
+    }
+
+    /// 从 JSON 文本还原（数据库持久化用；格式不合法返回 `None`，不抛错）。
+    pub fn from_json(text: &str) -> Option<Self> {
+        let value = br_core::json::Value::parse(text).ok()?;
+        let v6 = match value.get("v6") {
+            Some(br_core::json::Value::Null) | None => None,
+            Some(node) => Some(FamilyOutcome {
+                region: node.get("region").and_then(|v| v.as_str()).map(str::to_string),
+                gemini: node.get("gemini").and_then(|v| v.as_bool()).unwrap_or(false),
+                antigravity: node.get("antigravity").and_then(|v| v.as_bool()).unwrap_or(false),
+                chatgpt: node.get("chatgpt").and_then(|v| v.as_bool()).unwrap_or(false),
+                claude: node.get("claude").and_then(|v| v.as_bool()).unwrap_or(false),
+                grok: node.get("grok").and_then(|v| v.as_bool()).unwrap_or(false),
+                detail: node.get("detail").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            }),
+        };
+        Some(Self {
+            region: value.get("region").and_then(|v| v.as_str()).map(str::to_string),
+            gemini: value.get("gemini").and_then(|v| v.as_bool()).unwrap_or(false),
+            antigravity: value.get("antigravity").and_then(|v| v.as_bool()).unwrap_or(false),
+            chatgpt: value.get("chatgpt").and_then(|v| v.as_bool()).unwrap_or(false),
+            claude: value.get("claude").and_then(|v| v.as_bool()).unwrap_or(false),
+            grok: value.get("grok").and_then(|v| v.as_bool()).unwrap_or(false),
+            available: value.get("available").and_then(|v| v.as_bool()).unwrap_or(false),
+            detail: value.get("detail").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            v6,
+        })
+    }
 }
 
 /// 探测单个节点：并发执行 Google 三条请求与 ChatGPT / Claude / Grok 的
-/// trace + API 请求。
+/// trace + API 请求，**IPv4 与 IPv6 两个出口各测一轮**。
 ///
+/// 同一节点的 IPv4 / IPv6 出口常常落在不同地区（实测某 HK 节点的 IPv6 出口
+/// 会在 JP/SG/US 间漂移），按出口 IP 判定的 AI 服务会给出不同结论 ——
+/// 所以两族分开测，UI 上也分开显示。
+///
+/// 探测目标一律先按**指定地址族**解析，再用**地址**连节点：
+/// 交给节点自己解析的话它会按自己的偏好挑族，结论就无法归因到 IPv4 / IPv6。
 /// 明文 HTTP 已足以完成「出口在香港/澳门」的判定；国家码与 Antigravity
 /// 检查需要 TLS，若自研 TLS 与目标不兼容则按「信号未知」处理，不误杀。
 pub async fn probe_node(node: &NodeConfig, timeout: Duration) -> RegionInfo {
+    let resolver = DnsResolver::with_transport(
+        PROBE_DNS_SERVERS.iter().map(|server| server.to_string()).collect(),
+        DnsTransport::Proxy(Box::new(node.clone())),
+    );
+    let (v4, v6) = tokio::join!(
+        probe_family(node, &resolver, Family::V4, timeout),
+        probe_family(node, &resolver, Family::V6, timeout),
+    );
+    let v4_outcome = match v4 {
+        Some(outcome) => outcome,
+        None => FamilyOutcome {
+            detail: "所有探测目标均无法连通".to_string(),
+            ..FamilyOutcome::default()
+        },
+    };
+    let v6_outcome = v6;
+    let mut detail = v4_outcome.detail.clone();
+    if let Some(v6) = &v6_outcome {
+        if !detail.is_empty() {
+            detail.push('；');
+        }
+        detail.push_str(&format!("IPv6 出口：{}", v6.detail));
+    } else {
+        if !detail.is_empty() {
+            detail.push('；');
+        }
+        detail.push_str("无 IPv6 出口（AAAA 解析失败或不可达）");
+    }
+    RegionInfo {
+        region: v4_outcome.region.clone(),
+        gemini: v4_outcome.gemini,
+        antigravity: v4_outcome.antigravity,
+        available: v4_outcome.gemini && v4_outcome.antigravity,
+        chatgpt: v4_outcome.chatgpt,
+        claude: v4_outcome.claude,
+        grok: v4_outcome.grok,
+        detail,
+        v6: v6_outcome,
+    }
+}
+
+/// 按指定地址族探测一个出口：解析 → 并发请求 → 评估。
+///
+/// 返回 `None` 表示该族**完全不可用**（连解析都失败或全部请求失败）——
+/// 对 IPv6 来说就是「这个节点没有 IPv6 出口」。
+async fn probe_family(
+    node: &NodeConfig,
+    resolver: &DnsResolver,
+    family: Family,
+    timeout: Duration,
+) -> Option<FamilyOutcome> {
     let (google_res, gemini_res, ag_res) = tokio::join!(
-        http_get(node, GOOGLE_HOST, 80, false, "/", timeout, 0),
-        http_get(node, GEMINI_HOST, 443, true, "/", timeout, MAX_BODY),
-        http_get(
+        http_get_family(node, resolver, GOOGLE_HOST, 80, false, "/", timeout, 0, family),
+        http_get_family(node, resolver, GEMINI_HOST, 443, true, "/", timeout, MAX_BODY, family),
+        http_get_family(
             node,
+            resolver,
             AICODE_HOST,
             443,
             true,
             AICODE_PATH,
             timeout,
-            MAX_AICODE_BODY
+            MAX_AICODE_BODY,
+            family
         ),
     );
     let (
@@ -258,44 +516,52 @@ pub async fn probe_node(node: &NodeConfig, timeout: Duration) -> RegionInfo {
         grok_trace,
         grok_api,
     ) = tokio::join!(
-        probe_cf_loc(node, CHATGPT_TRACE_HOST, timeout),
-        http_get(
+        probe_cf_loc_family(node, resolver, CHATGPT_TRACE_HOST, timeout, family),
+        http_get_family(
             node,
+            resolver,
             CHATGPT_API_HOST,
             443,
             true,
             CHATGPT_API_PATH,
             timeout,
-            MAX_SERVICE_BODY
+            MAX_SERVICE_BODY,
+            family
         ),
-        http_get(
+        http_get_family(
             node,
+            resolver,
             CHATGPT_STATUS_HOST,
             443,
             true,
             CHATGPT_STATUS_PATH,
             timeout,
-            MAX_SERVICE_BODY
+            MAX_SERVICE_BODY,
+            family
         ),
-        probe_cf_loc(node, CLAUDE_TRACE_HOST, timeout),
-        http_get(
+        probe_cf_loc_family(node, resolver, CLAUDE_TRACE_HOST, timeout, family),
+        http_get_family(
             node,
+            resolver,
             CLAUDE_API_HOST,
             443,
             true,
             CLAUDE_API_PATH,
             timeout,
-            MAX_SERVICE_BODY
+            MAX_SERVICE_BODY,
+            family
         ),
-        probe_cf_loc(node, GROK_TRACE_HOST, timeout),
-        http_get(
+        probe_cf_loc_family(node, resolver, GROK_TRACE_HOST, timeout, family),
+        http_get_family(
             node,
+            resolver,
             GROK_API_HOST,
             443,
             true,
             GROK_API_PATH,
             timeout,
-            MAX_SERVICE_BODY
+            MAX_SERVICE_BODY,
+            family
         ),
     );
     let all_failed = google_res.is_err()
@@ -309,15 +575,7 @@ pub async fn probe_node(node: &NodeConfig, timeout: Duration) -> RegionInfo {
         && grok_trace.is_err()
         && grok_api.is_err();
     if all_failed {
-        let first_error = google_res
-            .as_ref()
-            .err()
-            .cloned()
-            .unwrap_or_else(|| "未知错误".to_string());
-        return RegionInfo {
-            detail: format!("所有探测目标均无法连通: {first_error}"),
-            ..RegionInfo::default()
-        };
+        return None;
     }
     let hk_redirect = google_res.as_ref().is_ok_and(is_hk_redirect);
     let gemini_reachable = gemini_res.is_ok();
@@ -384,21 +642,27 @@ pub async fn probe_node(node: &NodeConfig, timeout: Duration) -> RegionInfo {
             detail.push_str(&extra);
         }
     }
-    RegionInfo {
+    Some(FamilyOutcome {
         region: effective_region,
         gemini,
         antigravity,
-        available: gemini && antigravity,
         chatgpt,
         claude,
         grok,
         detail,
-    }
+    })
 }
 
 /// 经节点请求 Cloudflare trace，解析 `loc=` 给出的出口国家码。
-async fn probe_cf_loc(node: &NodeConfig, host: &str, timeout: Duration) -> Result<String, String> {
-    let reply = http_get(node, host, 443, true, "/cdn-cgi/trace", timeout, 4096).await?;
+async fn probe_cf_loc_family(
+    node: &NodeConfig,
+    resolver: &DnsResolver,
+    host: &str,
+    timeout: Duration,
+    family: Family,
+) -> Result<String, String> {
+    let reply = http_get_family(node, resolver, host, 443, true, "/cdn-cgi/trace", timeout, 4096, family)
+        .await?;
     extract_cf_loc(&reply.body).ok_or_else(|| format!("{host} trace 缺少 loc"))
 }
 
@@ -511,8 +775,10 @@ fn evaluate_service(
 /// - Gemini：页面出现「地区不支持」提示（会话被拒）→ 不可用；国家码在 Gemini 黑名单
 ///   （含港/澳）→ 不可用；有码不在黑名单 → 可用；无码但被降级到香港（google.com.hk）
 ///   → 出口在港/澳 → 不可用；其余未知情况保持不误杀。
-/// - Antigravity：后端位置检查的结果优先（Google 权威判定）；
-///   检查不可用时按国家码/重定向推断，未知不误杀。
+/// - Antigravity：后端位置检查的结果优先（Google 权威判定）；但**黑名单地区一律不可用** ——
+///   `aicode` 位置检查通过只代表那一个接口放行，Antigravity CLI 实际用的
+///   `daily-cloudcode-pa` 后端在港澳会被拒（实测 2027-01）；
+///   检查不可用时按国家码推断，未知不误杀。
 pub fn evaluate(
     region: Option<&str>,
     blocked_page: bool,
@@ -520,10 +786,21 @@ pub fn evaluate(
     ag: &AgProbe,
 ) -> (bool, bool, String) {
     let mut details: Vec<String> = Vec::new();
+    let region_blocked = region.is_some_and(is_ag_unsupported_region);
     let antigravity = match ag {
         AgProbe::Available => {
-            details.push("Antigravity 后端位置检查通过".to_string());
-            true
+            if region_blocked {
+                // 位置检查放行，但出口在 Antigravity 不支持的地区（港澳等）——
+                // CLI 实际后端会拒，这里按黑名单判不可用。
+                details.push(format!(
+                    "出口地区 {} 不支持 Antigravity（后端位置检查虽放行）",
+                    region.unwrap_or("??")
+                ));
+                false
+            } else {
+                details.push("Antigravity 后端位置检查通过".to_string());
+                true
+            }
         }
         AgProbe::Denied(code) => {
             details.push(format!(
@@ -533,8 +810,7 @@ pub fn evaluate(
             false
         }
         AgProbe::Unknown => {
-            let blocked = region.is_some_and(is_ag_unsupported_region);
-            if blocked {
+            if region_blocked {
                 details.push(format!(
                     "出口地区 {} 不支持 Antigravity",
                     region.unwrap_or("??")
@@ -542,7 +818,7 @@ pub fn evaluate(
             } else {
                 details.push("Antigravity 位置检查不可用（按地区名单推断）".to_string());
             }
-            !blocked
+            !region_blocked
         }
     };
     let gemini = if blocked_page {
@@ -672,35 +948,56 @@ struct HttpReply {
 
 /// 经节点发起一次 HTTP(S) GET 并读取响应（整段操作受 `timeout` 约束）。
 ///
+/// 目标域名先按**指定地址族**解析（经节点做 DNS），再用**地址**连节点 ——
+/// 交给节点自己解析的话它会按自己的偏好挑族，结论就无法归因到 IPv4 / IPv6。
 /// `use_tls` 为真时先做 TLS 握手；探测用途不校验证书链（只读取公开接口）。
 /// `max_body == 0` 表示仅读取响应头（拿到 `\r\n\r\n` 即结束）。
-async fn http_get(
+#[allow(clippy::too_many_arguments)]
+async fn http_get_family(
     node: &NodeConfig,
+    resolver: &DnsResolver,
     host: &str,
     port: u16,
     use_tls: bool,
     path: &str,
     timeout: Duration,
     max_body: usize,
+    family: Family,
 ) -> Result<HttpReply, String> {
     tokio::time::timeout(
         timeout,
-        http_request_inner(node, host, port, use_tls, path, timeout, max_body),
+        http_request_inner(
+            node,
+            resolver,
+            host,
+            port,
+            use_tls,
+            path,
+            timeout,
+            max_body,
+            family,
+        ),
     )
     .await
     .map_err(|_| format!("请求超时（>{}s）", timeout.as_secs()))?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn http_request_inner(
     node: &NodeConfig,
+    resolver: &DnsResolver,
     host: &str,
     port: u16,
     use_tls: bool,
     path: &str,
     timeout: Duration,
     max_body: usize,
+    family: Family,
 ) -> Result<HttpReply, String> {
-    let address = Address::Domain(host.to_string());
+    let address = match resolve_family(resolver, host, family).await {
+        Some(address) => Address::Ip(address),
+        None => return Err(format!("{host} 没有 {} 记录", family.label())),
+    };
     let stream = outbound::connect(node, &address, port, timeout)
         .await
         .map_err(|error| error.to_string())?;
@@ -906,6 +1203,22 @@ mod tests {
         assert!(gemini);
         assert!(antigravity);
         assert!(detail.contains("位置检查通过"));
+    }
+
+    /// 港澳出口即使 `aicode` 位置检查放行，Antigravity 也判不可用
+    /// （CLI 实际后端 daily-cloudcode-pa 在港澳被拒，实测 2027-01）。
+    #[test]
+    fn hong_kong_is_blocked_for_antigravity_even_if_probe_passes() {
+        let (_, antigravity, detail) =
+            evaluate(Some("HK"), false, false, &AgProbe::Available);
+        assert!(!antigravity);
+        assert!(detail.contains("不支持 Antigravity"));
+        // 澳门同理。
+        let (_, antigravity, _) = evaluate(Some("MO"), false, false, &AgProbe::Available);
+        assert!(!antigravity);
+        // 非黑名单地区 + 位置检查通过 → 仍可用。
+        let (_, antigravity, _) = evaluate(Some("JP"), false, false, &AgProbe::Available);
+        assert!(antigravity);
     }
 
     #[test]
@@ -1177,7 +1490,38 @@ mod tests {
             grok: true,
             available: true,
             detail: String::new(),
+            v6: None,
         };
         assert_eq!(info.summary(), "SG Gemini✓ AG✓ GPT✓ Claude✗ Grok✓");
+        // IPv6 出口不同地区时，摘要与差异标记都要体现出来。
+        let dual = RegionInfo {
+            v6: Some(FamilyOutcome {
+                region: Some("JP".to_string()),
+                gemini: true,
+                antigravity: true,
+                chatgpt: true,
+                claude: true,
+                grok: true,
+                detail: String::new(),
+            }),
+            ..info.clone()
+        };
+        assert!(dual.summary().contains("v4 SG"));
+        assert!(dual.summary().contains("v6 JP"));
+        assert!(dual.has_family_difference());
+        // 两族完全一致时不算差异。
+        let same = RegionInfo {
+            v6: Some(FamilyOutcome {
+                region: Some("SG".to_string()),
+                gemini: true,
+                antigravity: true,
+                chatgpt: true,
+                claude: false,
+                grok: true,
+                detail: String::new(),
+            }),
+            ..info.clone()
+        };
+        assert!(!same.has_family_difference());
     }
 }

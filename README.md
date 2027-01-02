@@ -17,6 +17,9 @@
 - **Android 版**：`BOOMRouter.apk`（`VpnService` + JNI 嵌入守护进程 + WebView 面板），
   见 `deploy/android/README.md`。
 
+**按系统 / 平台选产物的部署指南见 [`deploy/README.md`](deploy/README.md)**
+（Windows 桌面 / Android / OpenWrt / 小米 BE6500 Pro / 小米 BE6500 / 公网服务器，含前置条件与排查表）。
+
 ## 功能总览
 
 ### 协议与传输
@@ -49,9 +52,61 @@
 ### 平台管理
 
 - 本地 **SQLite** 历史库：日志、流量采样、测速结果、订阅历史，按保留期自动清理。
+  两张采样表**只保留最近一轮**（测速表每个节点一条、流量表只留最新一秒），
+  体积是常数级的，设备存储不会被采样数据撑满。
 - **分流规则**：`domain:` / `full:` / `keyword:` / `ip:<cidr>` / `geoip:cn`（内置中国 IPv4
   地址段，数据随二进制发布）/ `port:` / `process:<exe>`，
   动作为 `direct | proxy | block`，首条命中优先。
+  规则可带第三段**出站地址形态**：`auto`（默认，保留客户端选定的地址族）/
+  `ipv4` / `ipv6`，例如 `rule domain:antigravity.google.com proxy ipv4`。
+  规则还可带第四段**节点选择器**：`node:<节点名>`（固定走该节点）或
+  `node:auto`（自动挑选对该服务可用且延迟最低的节点）。第四段必须写在最后 ——
+  节点名里可能带空格，`node:` 之后的全部内容都算节点名。例如
+  `rule domain:claude.ai proxy node:新加坡-01` 或 `rule domain:claude.ai proxy node:auto`。
+  没写第四段的规则照旧按全局选节点（当前节点 / 自动选择策略）。
+  ```text
+  rule domain:claude.ai proxy node:auto            # 自动挑「Claude 可用 + 最快」的节点
+  rule domain:chatgpt.com proxy node:新加坡 B01     # 固定走某个节点
+  rule domain:claude.ai proxy ipv6 node:新加坡 B01  # 第三段与第四段可以同时写
+  ```
+  节点收到域名会自行解析并按自己的偏好挑地址族（多半是 AAAA），
+  客户端选的 IPv4 可能被改写成 IPv6、出口 IP 随之漂移 —— 这一段就是用来钉死它的。
+  该形态**只作用于出站**（交给节点的目标地址），不影响客户端侧的 DNS 应答：
+  客户端是 IPv4-only 也能写 `ipv6` —— 守护进程把目标换成该域名的 IPv6 地址，
+  节点从自己的 IPv6 出口连出去（出口 IP 的地区随之改变）。
+  换族时用的是 **DNS 应答时记下的另一族地址**（境外解析、未污染），
+  记不下才退回域名交给节点在境外解析 —— 所以「某些网站走 IPv4、某些网站转 IPv6」
+  可以逐条定，例如：
+  ```text
+  rule domain:claude.ai proxy ipv6     # 这个站点的流量从节点的 IPv6 出口出去
+  rule domain:chatgpt.com proxy ipv6   # 同上
+  rule domain:github.com proxy ipv4    # 这个站点保持 IPv4 出口
+  ```
+  注意：**纯 IP 字面量**的目标（客户端直接连 `1.2.3.4`）无法换族 ——
+  IPv4 地址没有对应的 IPv6 地址，真要凭空转换需要 NAT64（RFC 6146/6147）。
+- **出口地址族**（全局 `egress_family auto|ipv4|ipv6`，默认 `auto`）：
+  把「客户端侧地址族」与「出口侧地址族」**解耦**。客户端照样用 IPv4 连进来，
+  这里决定**节点用什么族去连目标** —— 也就是出口 IP 落在哪个地区。
+  同一个节点 IPv4 出口在坏区、IPv6 出口在支持区时，用 `ipv6` 把流量从 IPv6 出口送出去。
+  还可以**按节点**单独设置（`node_egress ipv6 <节点名>`，面板节点表的「出口」列）：
+  只给指定节点换族，其余节点保持默认不转换。
+  **优先级**：规则第三段 > 按节点设置 > 全局设置。
+- **内置默认 AI 规则**（配置项 `ai_rules on|off`，**默认关闭**）：当前这些 AI 服务的域名
+  在规则页里有一组默认规则库（`proxy node:auto` —— 自动落到对该服务可用且最快的节点上）：
+  Gemini（`gemini.google.com` / `aistudio.google.com` / `generativelanguage.googleapis.com` /
+  `ai.google.dev` / `geller-pa.googleapis.com` 等 25 个）、
+  Antigravity（`antigravity.google.com` / `aicode.googleapis.com` /
+  `daily-cloudcode-pa.googleapis.com` / `cloudcode-pa.googleapis.com` /
+  `cloudaicompanion.googleapis.com` 等 12 个 —— 含 Antigravity CLI 实际调用的后端）、
+  ChatGPT（`chatgpt.com` / `openai.com` / `chat.com` / `oaistatic.com` / `oaiusercontent.com` 等 9 个）、
+  Claude（`claude.ai` / `anthropic.com` / `claude.com` / `claudeusercontent.com` 等 12 个）、
+  Grok（`grok.com` / `x.ai` / `grok.x.com` 等 5 个），共 63 个域名。
+  **默认不启用**（不参与路由，流量照旧走当前节点）；
+  打开 `ai_rules on`（或面板「规则」页的开关）后才生效，且排在用户规则之后 ——
+  自己写的同名规则优先。`node:auto` 的「可用」数据来自「AI 可用性评估」
+  （`POST /probe/region`），没有评估结果时退回全局选节点（当前节点）。
+  面板「规则」页可以看默认规则库、增删用户规则、逐条修改 / 删除内置 AI 规则、
+  切换 `ai_rules` 开关（全部热生效）。
 - **按应用代理**：识别发起连接的本地进程（`GetExtendedTcpTable` + PID 反查），
   例如 `rule process:chrome.exe direct`。
 - 节点导入与**订阅**（明文或整体 Base64 链接列表、Clash / Clash Meta YAML），支持**定时自动更新**。
@@ -214,6 +269,13 @@ rule process:chrome.exe direct
 - `api_token <token>`：控制接口访问令牌（留空表示不校验，仅接受回环连接）。
 - `db off` / `db <路径>`：关闭历史库或指定 SQLite 文件路径。
 - `history_days <天>`：历史保留天数（`0` 表示不自动清理）。
+  采样表只保留最近一轮，这项主要作用于落库日志与旧版本遗留的历史采样行。
+- `log_retention_minutes <分钟>`：落库日志的保留时长（默认 `10`，`0` 表示不自动清理）。
+  逐连接、逐 DNS 查询这类明细日志只在 `debug` 级别记录（`BR_LOG_LEVEL=debug`），
+  只进内存环形缓冲（默认保留一分钟）、**不落库**，否则几小时就能把设备存储写满。
+- `max_db_mb <MB>`：历史数据库体积上限（默认 `0` 表示不限制）。超出上限时按
+  「占用最多的表先删最旧记录」回收，保证数据库文件不再继续增长。
+  两项都可在网页「日志与存储」里直接改（热生效）。
 - `strategy auto|manual`：节点选择策略（`auto` 按延迟与健康度自动选优）。
 - `probe_target <host:port>`、`probe_interval <秒>`、`probe_timeout <秒>`：测速参数。
 - `tray on`：显示系统托盘图标。
@@ -226,6 +288,36 @@ rule process:chrome.exe direct
   `fd00:4242:4242::1/64` ULA 地址与 `::/0` 默认路由（Windows / Linux / Android 一致），
   IPv6 流量与 IPv4 一样走 TUN 分流；上游物理网络没有 IPv6 时自动降级为仅 IPv4。
   该项需重启守护进程生效。
+- `egress_family auto|ipv4|ipv6`：**出站地址族**（默认 `auto`），只作用于交给节点的
+  目标地址，不影响客户端侧。`auto` 保留客户端选定的地址族；`ipv6` 时即使客户端连的是
+  IPv4，也把目标换成该域名的 IPv6 地址交给节点 —— 流量从节点的 **IPv6 出口**出去，
+  出口 IP 的归属地随之改变（同一个节点 IPv4 出口在坏区、IPv6 出口在支持区时用这个）。
+  目标域名没有 IPv6 地址、或客户端用了自己的解析结果时无法换族，退回由节点在境外解析。
+  该项支持热更新（`POST /config/set?key=egress_family&value=ipv6`），对新连接立即生效。
+- `node_egress <auto|ipv4|ipv6> <节点名>`：**按节点**覆盖出站地址族，粒度比全局更细。
+  只有列出的节点换族，其余节点照旧（跟随全局 `egress_family`）——
+  典型场景是「只有个别节点的 IPv6 出口落在支持区」，就只给这几个节点写
+  `node_egress ipv6 香港-01`，其余节点默认不转换。写 `auto` 即取消该节点的覆盖。
+  族写在前面、节点名写在后面（节点名可以带空格）。同样支持热更新：
+  `POST /config/set?key=node_egress&value=ipv6 香港-01`（面板节点表的「出口」列同效）。
+- `ai_rules on|off`：**内置默认 AI 规则**开关（**默认 `off`**）。这组规则只是
+  **默认规则库**（规则页可见，默认不参与路由）；写 `ai_rules on` 开启后这些 AI 服务的域名
+  命中 `proxy node:auto`（自动挑「对该服务可用且最快」的节点）：
+  Gemini（`gemini.google.com` / `aistudio.google.com` / `generativelanguage.googleapis.com` /
+  `ai.google.dev` / `geller-pa.googleapis.com` 等 25 个）、
+  Antigravity（`antigravity.google.com` / `aicode.googleapis.com` /
+  `daily-cloudcode-pa.googleapis.com` / `cloudcode-pa.googleapis.com` /
+  `cloudaicompanion.googleapis.com` 等 12 个 —— 含 Antigravity CLI 实际调用的后端）、
+  ChatGPT（`chatgpt.com` / `openai.com` / `chat.com` / `oaistatic.com` / `oaiusercontent.com` 等 9 个）、
+  Claude（`claude.ai` / `anthropic.com` / `claude.com` / `claudeusercontent.com` 等 12 个）、
+  Grok（`grok.com` / `x.ai` / `grok.x.com` 等 5 个），共 63 个域名。
+  内置规则排在用户规则之后，自己写的同名规则优先；
+  只在 `rules` / `geo` 模式生效（直连 / 全局模式本来就不做分流）。
+  支持热更新（`POST /config/set?key=ai_rules&value=on`）。
+- `ai_rule <matcher> <action> [address_form] [node:<name|auto>]`：内置 AI 规则库的**一条**。
+  规则页里逐条修改 / 删除内置 AI 规则时，改的就是这组 `ai_rule` 行
+  （配置文件里没有 `ai_rule` 行时按默认 63 条补齐；`ai_rule off` 表示内置规则被删空）。
+  例如 `ai_rule domain:claude.ai proxy node:auto`。
 - `pool on|off`：是否允许作为跳板节点注册到云端节点池（默认 `off`，需同时配置 `pool_url` 与 `pool_token`）。
   跳板出口不可信、稳定性不可靠，仅适合应急/补充用途，长期使用请优先选择通用机场（商业节点）；
   云端接口契约见 `docs/pool-api.md`。配套指令：
@@ -321,6 +413,8 @@ BOOMRouter-cli [--config <path>] <command> [args]
   logs [--since N] [--limit N] [--json]
   history logs|traffic|latency|clear
   probe                      立即测速
+  region [show] [--json]     查看上一次 AI 可用性（地区）评估结果
+  region probe               逐节点评估 Gemini / Antigravity / ChatGPT / Claude / Grok 可用性
   pool [show|status|enable --ack|disable]
                               节点池（跳板）开关与状态（enable 需 --ack 确认风险）
   strategy [auto|manual]     切换节点选择策略
@@ -352,10 +446,17 @@ BOOMRouter-cli [--config <path>] <command> [args]
 | POST | `/listen/set` | 切换入站监听地址（`?address=0.0.0.0:10808&lan=1`，**热生效**；`lan=1` 同时尝试放行防火墙） |
 | GET | `/logs` | 环形日志（`?since=&limit=`） |
 | GET | `/history/logs` | 历史日志（`?level=&since_ms=&limit=`） |
-| GET | `/history/traffic` | 流量采样（`?since_secs=&until_secs=&limit=`） |
-| GET | `/history/latency` | 测速历史（`?node=&since_ms=&limit=`） |
+| GET | `/history/traffic` | 流量采样（`?since_secs=&until_secs=&limit=`，只保留最新一轮） |
+| GET | `/history/latency` | 测速结果（`?node=&since_ms=&limit=`，每个节点只留最近一次） |
 | POST | `/reload` | 重新读取配置文件 |
 | GET | `/config` | 可编辑的配置快照（监听、控制接口、策略、代理模式、DNS、TUN 等） |
+| GET | `/rules` | 规则列表：用户规则 + 内置 AI 规则（默认规则库）+ `ai_rules` 开关状态 |
+| POST | `/rules/add` | 新增一条用户规则（`?text=<matcher> <action> [address_form] [node:<name|auto>]`，**热生效**） |
+| POST | `/rules/update` | 修改一条用户规则（`?index=<1 起序号>&text=<规则文本>`，**热生效**） |
+| POST | `/rules/remove` | 删除一条用户规则（`?index=<1 起序号>`，**热生效**） |
+| POST | `/rules/ai/add` | 新增一条内置 AI 规则（`?text=`，**热生效**） |
+| POST | `/rules/ai/update` | 修改一条内置 AI 规则（`?index=&text=`，**热生效**） |
+| POST | `/rules/ai/remove` | 删除一条内置 AI 规则（`?index=`，**热生效**） |
 | GET | `/config/raw` | 配置文件原文（保留注释与排版） |
 | POST | `/config/raw` | 覆盖写入配置文件（正文为配置文本；**先校验再落盘**，校验不通过返回 400 且不写文件） |
 | POST | `/config/set` | 修改单个配置字段（`?key=&value=`，如 `key=tun&value=on`） |
@@ -365,6 +466,7 @@ BOOMRouter-cli [--config <path>] <command> [args]
 | POST | `/pool/enable` | 启用跳板（必须带 `?ack=1`，表示用户已确认风险） |
 | POST | `/pool/disable` | 停用跳板 |
 | POST | `/probe` | 立即测速 |
+| GET/POST | `/probe/region` | AI 可用性（地区）评估：逐节点按 **IPv4 与 IPv6 两个出口分别**判定 Gemini / Antigravity / ChatGPT / Claude / Grok（`POST` 跑一轮，`GET` 取上次结果） |
 | POST | `/subscription/update` | 立即更新订阅 |
 | POST | `/prune` | 清理过期历史 |
 | POST | `/history/clear` | 清空历史 |
@@ -417,7 +519,7 @@ Android 客户端按屏幕形态给出两种界面（`smallestScreenWidthDp` 600
 
 | 形态 | 界面 | 说明 |
 | --- | --- | --- |
-| 手机（< 600dp） | **原生界面**（Kotlin，无 WebView） | 状态 / 节点 / 日志 / 设置 四个页面，数据来自内置守护进程的控制接口，**不加载任何网页** |
+| 手机（< 600dp） | **原生界面**（Kotlin，无 WebView） | 状态 / 节点 / 日志 / 设置 / 关于 五个页面，数据来自内置守护进程的控制接口，**不加载任何网页**；状态页含实时吞吐曲线与五项 AI 可用性（Gemini / Antigravity / ChatGPT / Claude / Grok，IPv4 与 IPv6 出口分开计数），节点行同样显示 AI 判定 |
 | 平板与桌面（≥ 600dp） | **Web 面板**（WebView） | 复用守护进程内置面板 `http://127.0.0.1:<api>/ui`，按宽度自适应 |
 
 面板的三档布局：
@@ -472,6 +574,16 @@ bash scripts/build-router.sh
 # 路由器：只做 Linux 目标的 cargo check（修改了 Linux 条件代码后验证）
 bash scripts/check-router.sh armv7-unknown-linux-musleabihf
 ```
+
+```powershell
+# 路由器：把 Up\Linux 的部署包 scp 到小米路由器并安装（密码交互输入）
+.\scripts\deploy-router.ps1                       # BE6500 Pro（aarch64，端口 22）
+.\scripts\deploy-router.ps1 -Model be6500         # BE6500（armv7，端口 2222 + ssh-rsa）
+```
+
+脚本用系统自带的 OpenSSH：`scp -O` 传包到 `/tmp`（小米固件的 dropbear 没有 SFTP 子系统，
+必须用传统 SCP 协议）→ `ssh` 解压并执行 `install.sh`（保留已有配置）→ 打印运行状态与日志末尾。
+小米路由器的 `/etc` 是 ramfs，重启后会换主机密钥，届时先 `ssh-keygen -R 192.168.31.1` 再重连。
 
 ```powershell
 # Windows 图形客户端：发布 WPF 并合并 BOOMRouter-daemon / BOOMRouter-cli，产出 dist\wpf\app 与 zip

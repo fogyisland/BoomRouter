@@ -185,6 +185,24 @@ object UiKit {
         orientation = LinearLayout.VERTICAL
     }
 
+    /**
+     * 分组面（iOS inset grouped list）：16dp 圆角、1C1C1E 底色、无内边距，
+     * 里面直接放「自带内边距的行」，行与行之间用 [hairline] 分隔。
+     *
+     * 与 [card] 的区别：卡片是「一块内容」（图表、表单），分组面是「一组同类条目」
+     * （节点列表、订阅来源）。一屏里只有少数几块内容用卡片，列表用分组面，
+     * 层级才不会糊成一片。
+     */
+    fun surface(context: Context, radiusDp: Int = 16): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(context, GROUPED, null, radiusDp)
+        clipToOutline = true
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(context, 8) }
+    }
+
     /** 水平容器（垂直居中）。 */
     fun row(context: Context): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -260,6 +278,23 @@ object UiKit {
             setPadding(dp(context, 9), dp(context, 4), dp(context, 9), dp(context, 4))
         }
 
+    /**
+     * 分组标题：卡片外的小字标签（分组列表的 section header）。
+     *
+     * 与卡片内那种「13f MUTED」的说明文字不同，它标的是**这一组是什么**，
+     * 放在卡片外面，让一屏里出现多个分组时结构一眼可辨。
+     */
+    fun sectionLabel(context: Context, value: String): TextView =
+        text(context, value, 12f, MUTED, bold = true).apply {
+            setPadding(dp(context, 4), dp(context, 14), dp(context, 4), dp(context, 2))
+        }
+
+    /** 状态圆点（连接状态指示）。 */
+    fun dot(context: Context, color: Int, sizeDp: Int = 8): View = View(context).apply {
+        background = rounded(context, color, null, 999)
+        layoutParams = LinearLayout.LayoutParams(dp(context, sizeDp), dp(context, sizeDp))
+    }
+
     /** 发丝分隔线。 */
     fun divider(context: Context): View = View(context).apply {
         setBackgroundColor(BORDER)
@@ -267,6 +302,15 @@ object UiKit {
             LinearLayout.LayoutParams.MATCH_PARENT,
             maxOf(1, (dp(context, 1) * 0.5f).toInt()),
         ).apply { topMargin = dp(context, 12); bottomMargin = dp(context, 12) }
+    }
+
+    /** 卡片内行间的发丝分隔线（无外边距，用于密集列表）。 */
+    fun hairline(context: Context): View = View(context).apply {
+        setBackgroundColor(BORDER)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            maxOf(1, (dp(context, 1) * 0.5f).toInt()),
+        )
     }
 
     /** 输入框：填充式圆角框（iOS 表单样式），不带描边。 */

@@ -40,3 +40,9 @@ console/config.json
 
 # 本地数据库（daemon 在仓库根目录误建时产生）
 /BOOMRouter.db*
+
+# 赞赏收款码的明文原图（只在本机保留，用于重新打包密文，禁止入库）
+/assets-src/
+
+# 节点池 Web 控制台本地环境文件（含 SESSION_SECRET / CSRF_SECRET，禁止入库）
+/.env

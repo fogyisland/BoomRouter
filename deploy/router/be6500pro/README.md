@@ -33,14 +33,36 @@ mkdir -p /data/other/boomingrouter && touch /data/other/boomingrouter/.w && rm /
 
 ## 2. 上传并安装
 
+### 一键发布（推荐）
+
+在仓库目录执行（走系统自带的 OpenSSH `scp` / `ssh`，密码交互输入）：
+
+```powershell
+.\scripts\deploy-router.ps1
+```
+
+脚本会 `scp` 把 `Up\Linux\boomingrouter-be6500pro.tar.gz` 传到 `/tmp`，
+`ssh` 解压并执行 `install.sh`（保留已有配置），最后打印运行状态与日志末尾。
+BE6500（armv7 / 2222 端口）用 `.\scripts\deploy-router.ps1 -Model be6500`。
+
+### 手动上传
+
 把 `boomingrouter-be6500pro.tar.gz` 上传到路由器 `/tmp` 并解压（`/tmp` 是内存盘，不会占闪存）：
 
 ```sh
+# 在电脑上（OpenSSH 9+ 默认走 SFTP，小米固件的 dropbear 没有 SFTP，必须加 -O 用传统协议）
+scp -O Up/Linux/boomingrouter-be6500pro.tar.gz root@192.168.31.1:/tmp/
+
+# 在路由器上（ssh 登录后）
 cd /tmp
 tar -xzf boomingrouter-be6500pro.tar.gz
 cd boomingrouter-be6500pro
 sh install.sh
 ```
+
+> 小米路由器的 `/etc` 是 ramfs，**重启后会换一把新的 SSH 主机密钥**，`ssh` / `scp` 会报
+> `REMOTE HOST IDENTIFICATION HAS CHANGED`。确认是自己的路由器后执行
+> `ssh-keygen -R 192.168.31.1` 删掉旧指纹再重连。
 
 安装脚本会：
 
@@ -92,6 +114,13 @@ Web 面板「设置 → 配置与维护 → **重启核心**」会调用 `start.
 - 非 A/AAAA 查询（HTTPS/SVCB、MX、TXT 等）转发到国内直连上游；解析失败回 SERVFAIL；
 - mDNS / SSDP 等组播发现不受影响；`dnsmasq` 里的本地主机名（`/etc/hosts`、DHCP 租约名）
   不再被 LAN 查询使用，需要时按下面命令删除该 DNAT 规则即可。
+- **IPv6 DNS 也接管**（`ipv6 on` 时）：客户端会拿到路由器下发的 IPv6 DNS（链路本地地址）
+  并优先用它解析，那条路径不经过 IPv4 的 DNAT —— 不接管的话代理域名照样拿到 AAAA，
+  IPv6 流量走路由器原生 IPv6 出网、**绕开隧道**（实测 IPv6 出口是中国移动，IPv4 出口才是节点）。
+  接管规则：`ip6tables -t nat -I PREROUTING 1 -i br-lan -p udp --dport 53 -j DNAT --to-destination [2001:db8::53]:53`
+  （汇地址不能用 ULA `fd00::`：那是 `fc00::/7` LAN 直通规则 2020 查 main 的网段，会绕过 TUN）。
+  固件缺 `ip6tables nat` 时 `start.sh` 会打印警告，此时需在路由器 Web 管理页关掉 IPv6 DNS 下发
+  （或 `ipv6 off`）作为兜底。
 
 验证（在电脑上）：
 
@@ -207,6 +236,104 @@ grep -E '^rule ' /data/other/boomingrouter/BOOMRouter.conf | head -30
 - 运行日志落在 `/tmp/boomingrouter/daemon.log`（tmpfs，不写闪存）；
 - 超过 1MB 自动轮转为 `daemon.log.1`，只保留一份，避免撑爆 `/tmp` 内存盘；
 - 重启路由器后 `/tmp` 自动清空，`auto_ssh.sh` 延时 10s 重新拉起。
+
+### 历史数据库也占闪存（务必设上限）
+
+`/data/other` 只有约 125MB 闪存，历史数据库是除二进制外最大的占用者：
+
+| 表 | 内容 | 增速 |
+| --- | --- | --- |
+| `logs` | 落库日志（逐连接 / 逐 DNS 查询明细） | 极高，几小时可写满 |
+| `latency_samples` | 各节点测速结果 | 不增长：只保留最近一轮（每节点一条） |
+| `traffic_samples` | 每秒上下行流量 | 不增长：只保留最新一秒 |
+
+采样表只保留最近一轮：写入新采样时同事务删掉旧采样，
+所以 147 个节点的测速表也只有 147 行、流量表只有 1 行，体积是常数级的。
+
+对策（配置默认值已包含，可在 Web 面板「日志与存储」里改）：
+
+```text
+history_days 1          # 历史保留期（作用在落库日志与旧版本遗留数据上）
+log_retention_minutes 10 # 落库日志只留 10 分钟
+max_db_mb 16            # 数据库总体积上限 16MB
+```
+
+逐连接明细日志只在 `debug` 级别记录（`BR_LOG_LEVEL=debug`），只进内存环形缓冲、
+**永不落库**；落库日志只到 `INFO` 及以上。
+
+注意：SQLite 删除记录**不会缩小文件**，上限只能阻止继续增长。要收回已经占掉的空间，
+必须停机后删库（下次启动自动重建）：
+
+```sh
+sh /data/other/boomingrouter/start.sh stop
+rm -f /data/other/boomingrouter/BOOMRouter.db*
+sh /data/other/boomingrouter/start.sh start
+```
+
+## 8.5 闪存空间不足时怎么腾空间
+
+`/data/other` 只有约 125MB，装不下两个版本（`cp` 中途会报
+`No space left on device`，并留下半截 `.new` 文件）。升级前先看一眼剩余空间，
+不够就按下面顺序清。
+
+### 1. 先看谁在占地方
+
+```sh
+df -h /data/other /data/usr          # 分区剩余
+du -sh /data/other/boomingrouter/*   # 本程序占用（按文件）
+ls -lh /data/other/boomingrouter/BOOMRouter.db*
+ls -lh /data/usr/log/                # 小米自己的日志卷
+```
+
+### 2. 按收益从大到小清理（都不影响节点配置）
+
+```sh
+# ① 历史数据库（最大头，通常是几十 MB）
+#    删了下次启动自动重建空库；节点/规则都在 BOOMRouter.conf 里，不受影响
+sh /data/other/boomingrouter/start.sh stop
+rm -f /data/other/boomingrouter/BOOMRouter.db*
+sh /data/other/boomingrouter/start.sh start
+
+# ② 小米自己的历史 syslog（/data/usr 是独立卷，满了会拖累整机）
+rm -f /data/usr/log/messages.0 /data/usr/log/messages.1 /data/usr/log/messages.2
+#    注意：不要删 /data/usr/log/messages（当前会话正在写）
+
+# ③ 旧日志（运行层在 /tmp，一般不占闪存，但 /data/boomingrouter 下可能有）
+rm -f /tmp/boomingrouter/daemon.log.1
+ls -lh /data/other/boomingrouter/ | grep -i '\.log'   # 有的话再删
+
+# ④ 残留的临时文件（上次安装中断留下的半截二进制）
+rm -f /data/other/boomingrouter/*.new
+rm -rf /tmp/boomingrouter-be6500pro /tmp/boomingrouter-be6500pro.tar.gz
+```
+
+### 3. 还不够：查有没有别的程序在占
+
+```sh
+du -sh /data/other/* 2>/dev/null | sort -h | tail -10   # /data/other 下的大户
+du -sh /data/usr/*   2>/dev/null | sort -h | tail -10   # /data/usr 下的大户
+```
+
+### 4. 腾完再装
+
+`install.sh` 现在会在复制前先算可用空间（需要约「两个二进制 + 1MB」），
+不够就直接打印剩余 / 需要的 KB 与上面这几条清理命令并退出，不会写坏旧版本：
+
+```
+[install] 闪存空间不足：/data/other/boomingrouter 剩余 2048KB，本次安装需要约 21456KB
+[install] 先释放空间（任选其一，都不影响节点配置）：
+[install]   1) 删旧数据库（下次启动自动重建）：
+[install]      sh /data/other/boomingrouter/start.sh stop; rm -f /data/other/boomingrouter/BOOMRouter.db*
+...
+```
+
+清完重新执行 `.\scripts\deploy-router.ps1`（或手动 `sh install.sh`）即可。
+
+### 5. 预防
+
+- 配置里保持 `max_db_mb 16` + `log_retention_minutes 10`（`install.sh` 生成默认配置时已带上）；
+- 采样表已经改成只保留最近一轮，不再按天增长；
+- 定期（比如每月）跑一次上面的 ① ② 两条。
 
 ## 9. 卸载
 

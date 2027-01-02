@@ -197,12 +197,15 @@ fn start_destination(
         Address::Domain(domain) => (Some(domain.as_str()), None),
         Address::Ip(ip) => (None, Some(*ip)),
     };
-    let action = runtime.router.route(&Target {
+    let decision = runtime.router.route_decision(&Target {
         host,
         ip,
         port,
         process: None,
     });
+    let action = decision.action;
+    // 目标域名所属的内置 AI 服务（规则 `node:auto` 按它对节点做可用性筛选）。
+    let ai_service = host.and_then(br_core::router::ai_service_for_host);
     let has_nodes = !runtime.config.nodes.is_empty();
     drop(runtime);
 
@@ -231,6 +234,8 @@ fn start_destination(
                 client.clone(),
                 address.clone(),
                 port,
+                decision.node.clone(),
+                ai_service,
             ))
         }
     }
@@ -302,10 +307,20 @@ fn spawn_proxy_upstream(
     client: Arc<Mutex<Option<SocketAddr>>>,
     address: Address,
     port: u16,
+    selector: Option<br_core::router::NodeSelector>,
+    service: Option<br_core::router::AiService>,
 ) -> mpsc::Sender<Vec<u8>> {
     let (sender, mut receiver) = mpsc::channel::<Vec<u8>>(UPSTREAM_QUEUE);
     tokio::spawn(async move {
-        let (node_name, mut upstream) = match connect_proxy_udp(&state, &address, port).await {
+        let (node_name, mut upstream) = match connect_proxy_udp(
+            &state,
+            &address,
+            port,
+            selector.as_ref(),
+            service,
+        )
+        .await
+        {
             Ok(value) => value,
             Err(error) => {
                 br_core::warn!(
@@ -408,13 +423,16 @@ async fn connect_proxy_udp(
     state: &Arc<AppState>,
     address: &Address,
     port: u16,
+    selector: Option<&br_core::router::NodeSelector>,
+    service: Option<br_core::router::AiService>,
 ) -> Result<(String, UdpStream)> {
     let max_attempts = state.runtime().config.nodes.len();
     let mut exclude: Vec<String> = Vec::new();
     let mut last_error: Option<Error> = None;
     while exclude.len() < max_attempts {
         let exclude_refs: Vec<&str> = exclude.iter().map(String::as_str).collect();
-        let Some(node) = state.pick_node(&exclude_refs) else {
+        // 规则第四段指定了节点选择器就按规则挑；否则沿用全局选节点逻辑。
+        let Some(node) = state.pick_node_for_rule(selector, service, &exclude_refs) else {
             break;
         };
         match outbound::connect_udp(&node, address, port, CONNECT_TIMEOUT).await {

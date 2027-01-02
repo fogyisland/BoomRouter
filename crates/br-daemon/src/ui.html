@@ -18,11 +18,12 @@
       <div class="nav-label">导航</div>
       <button type="button" data-view="overview" class="active"><i aria-hidden="true">◈</i>总览<kbd aria-hidden="true">1</kbd></button>
       <button type="button" data-view="nodes"><i aria-hidden="true">☰</i>节点<kbd aria-hidden="true">2</kbd></button>
-      <button type="button" data-view="connections"><i aria-hidden="true">⇄</i>连接<kbd aria-hidden="true">3</kbd></button>
-      <button type="button" data-view="logs"><i aria-hidden="true">≡</i>日志<kbd aria-hidden="true">4</kbd></button>
-      <button type="button" data-view="settings"><i aria-hidden="true">⚙</i>设置<kbd aria-hidden="true">5</kbd></button>
-      <button type="button" data-view="help"><i aria-hidden="true">?</i>帮助<kbd aria-hidden="true">6</kbd></button>
-      <button type="button" data-view="about"><i aria-hidden="true">ℹ</i>关于<kbd aria-hidden="true">7</kbd></button>
+      <button type="button" data-view="rules"><i aria-hidden="true">⇢</i>规则<kbd aria-hidden="true">3</kbd></button>
+      <button type="button" data-view="connections"><i aria-hidden="true">⇄</i>连接<kbd aria-hidden="true">4</kbd></button>
+      <button type="button" data-view="logs"><i aria-hidden="true">≡</i>日志<kbd aria-hidden="true">5</kbd></button>
+      <button type="button" data-view="settings"><i aria-hidden="true">⚙</i>设置<kbd aria-hidden="true">6</kbd></button>
+      <button type="button" data-view="help"><i aria-hidden="true">?</i>帮助<kbd aria-hidden="true">7</kbd></button>
+      <button type="button" data-view="about"><i aria-hidden="true">ℹ</i>关于<kbd aria-hidden="true">8</kbd></button>
     </nav>
     <div class="side-foot">
       <div class="side-line"><span class="dot" id="health-dot"></span><span id="side-status">连接中…</span></div>
@@ -134,9 +135,58 @@
         <div class="panel table-wrap">
           <table>
             <thead>
-              <tr><th>名称</th><th>地址</th><th>协议 / 传输 / 安全</th><th>延迟</th><th>Gemini / AG</th><th>ChatGPT</th><th>Claude</th><th>Grok</th><th>状态</th><th>最近错误</th><th></th></tr>
+              <tr><th>名称</th><th>地址</th><th>协议 / 传输 / 安全</th><th>延迟</th><th>Gemini / AG</th><th>ChatGPT</th><th>Claude</th><th>Grok</th><th>状态</th><th>最近错误</th><th>出口</th><th></th></tr>
             </thead>
-            <tbody id="nodes-body"><tr><td colspan="11" class="empty">加载中…</td></tr></tbody>
+            <tbody id="nodes-body"><tr><td colspan="12" class="empty">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="view" id="view-rules">
+        <div class="toolbar">
+          <span class="muted" id="rules-count"></span>
+          <span class="grow"></span>
+          <label class="check"><input type="checkbox" id="ai-rules-toggle"> 启用内置 AI 规则（AI 域名按可用性自动选节点，默认关闭）</label>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>添加规则</h2></div>
+          <p class="muted">未命中任何规则的流量走全局当前节点；命中规则的按规则的动作、出口地址族与节点选择器走。节点选「自动」时按「对该 AI 服务可用 + 延迟最低」挑节点，非 AI 域名退回全局选节点；没做可用性评估时退回全局选节点。</p>
+          <div class="bypass-add">
+            <input type="text" id="rule-matcher-input" placeholder="匹配条件：domain:claude.ai / full:a.com / ip:10.0.0.0/8 / geoip:cn / port:443" autocomplete="off">
+            <select id="rule-action-select" aria-label="动作">
+              <option value="proxy">proxy（走代理）</option>
+              <option value="direct">direct（直连）</option>
+              <option value="block">block（拦截）</option>
+            </select>
+            <select id="rule-family-select" aria-label="出口地址族">
+              <option value="auto">自动（保留客户端地址族）</option>
+              <option value="ipv4">IPv4</option>
+              <option value="ipv6">IPv6</option>
+            </select>
+            <input type="text" id="rule-node-filter" placeholder="筛选节点（输入名称子串）…" autocomplete="off">
+            <select id="rule-node-select" aria-label="节点选择器">
+              <option value="">跟随全局当前节点</option>
+              <option value="node:auto">自动挑可用最快节点</option>
+            </select>
+            <button type="button" class="primary" data-action="rule-add">添加规则</button>
+          </div>
+        </div>
+        <div class="panel table-wrap">
+          <div class="panel-head"><h2>用户规则 <span class="muted">（按顺序匹配，第一条命中生效）</span></h2></div>
+          <table>
+            <thead>
+              <tr><th>#</th><th>匹配</th><th>动作</th><th>出口</th><th>节点</th><th></th></tr>
+            </thead>
+            <tbody id="rules-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="panel table-wrap">
+          <div class="panel-head"><h2>内置 AI 规则 <span class="muted">（默认规则库，默认不启用：AI 域名 → 代理 + 自动挑可用最快节点；打开上方开关后才参与路由；可逐条修改 / 删除）</span></h2></div>
+          <table>
+            <thead>
+              <tr><th>#</th><th>匹配</th><th>动作</th><th>出口</th><th>节点</th><th></th></tr>
+            </thead>
+            <tbody id="builtin-rules-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
           </table>
         </div>
       </section>
@@ -233,6 +283,16 @@
                 <button type="button" data-action="cfg-dns-proxy" data-value="auto">自动</button>
                 <button type="button" data-action="cfg-dns-proxy" data-value="on">走代理</button>
                 <button type="button" data-action="cfg-dns-proxy" data-value="off">直连</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting">
+            <div><strong>出口地址族</strong><small>交给节点的目标地址用哪个地址族 —— 决定<strong>出口 IP</strong>落在哪个地区。客户端侧不变（IPv4 局域网照常用 IPv4 连进来）；选 IPv6 后流量从节点的 IPv6 出口出去（同一节点 IPv4 出口在坏区、IPv6 出口在支持区时用这个）</small></div>
+            <div class="actions">
+              <div class="seg" id="cfg-egress-family">
+                <button type="button" data-action="cfg-egress-family" data-value="auto">自动</button>
+                <button type="button" data-action="cfg-egress-family" data-value="ipv4">IPv4</button>
+                <button type="button" data-action="cfg-egress-family" data-value="ipv6">IPv6</button>
               </div>
             </div>
           </div>
@@ -379,6 +439,22 @@
         </div>
 
         <div class="panel">
+          <div class="panel-head"><h2>日志与存储</h2></div>
+          <p class="muted">采样表（流量 / 测速）只保留最近一轮：测速表每个节点一条（最近一次测速结果），流量表只留最新一秒，体积不会随运行时长增长。</p>
+          <div class="setting">
+            <div><strong>日志保留时长（分钟）</strong><small>落库日志只保留最近这段时间（0 表示不自动清理）。逐连接、逐 DNS 查询这类明细日志只在 debug 级别记录，不落库</small></div>
+            <div class="actions"><input id="cfg-log-retention" type="number" min="0" max="10080" step="1" placeholder="10" /></div>
+          </div>
+          <div class="setting">
+            <div><strong>数据库体积上限（MB）</strong><small id="db-size-state">-</small>；超出上限时按「占用最多的表先删最旧记录」回收，保证文件不再继续增长（0 表示不限制）</small></div>
+            <div class="actions"><input id="cfg-max-db-mb" type="number" min="0" max="4096" step="1" placeholder="0" /></div>
+          </div>
+          <div class="actions row-end">
+            <button type="button" class="primary" data-action="log-save">保存存储设置</button>
+          </div>
+        </div>
+
+        <div class="panel">
           <div class="panel-head"><h2>配置与维护</h2></div>
           <div class="setting">
             <div><strong>重启核心</strong><small>执行 start.sh restart 重启守护进程并重新应用 TUN / 路由规则（仅路由器部署可用，重启期间网络短暂中断）</small></div>
@@ -389,7 +465,7 @@
             <div class="actions"><button type="button" data-action="reload">重载</button></div>
           </div>
           <div class="setting">
-            <div><strong>清理过期历史</strong><small>按 history_days 保留期删除数据库旧记录</small></div>
+            <div><strong>清理过期历史</strong><small>按 history_days 保留期删除数据库旧记录（采样表本来就只保留最近一轮，这里主要清理落库日志与旧版本遗留数据）</small></div>
             <div class="actions"><button type="button" data-action="prune">清理</button></div>
           </div>
           <div class="setting">
@@ -588,7 +664,10 @@
             <a class="about-star" href="https://github.com/fogyisland/BoomRouter" target="_blank" rel="noopener">★ 请帮我们去 GitHub Star 下项目</a>
           </p>
           <div class="about-donate">
-            <img src="/ui/wechat-pay.png" alt="微信赞赏收款码" width="220" height="220" loading="lazy">
+            <div class="donate-qr-box">
+              <img id="donate-qr" alt="微信赞赏收款码" width="220" height="220">
+              <p id="donate-qr-hint" class="muted">正在加载收款码…</p>
+            </div>
             <div>
               <strong>微信赞赏 · 小额收款</strong>
               <p class="muted">感谢支持开源维护，金额随意，心意最重要。微信扫一扫左侧收款码即可。</p>

@@ -13,7 +13,7 @@ use br_core::error::{Error, Result};
 use br_core::http_client;
 use br_core::outbound;
 use br_core::protocol::address::Address;
-use br_core::router::{Action, Rule};
+use br_core::router::{Action, AddressForm, Rule};
 use br_core::socks5;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -54,6 +54,7 @@ fn real_main() -> Result<()> {
         "logs" => cmd_logs(&config_path, rest),
         "history" => cmd_history(&config_path, rest),
         "probe" => cmd_post_text(&config_path, "/probe", "probe"),
+        "region" => cmd_region(&config_path, rest),
         "pool" => cmd_pool(&config_path, rest),
         "strategy" => cmd_strategy(&config_path, rest),
         "system-proxy" => cmd_system_proxy(&config_path, rest),
@@ -103,6 +104,12 @@ fn print_help() {
     println!("  nodes remove <name>        remove a node and save config");
     println!("  rules [list]               list routing rules");
     println!("  rules add <matcher> <act>  add a rule (act: direct|proxy|block)");
+    println!("  rules add <matcher> <act> <family>");
+    println!("                           add a rule with an egress address family");
+    println!("                           (family: auto|ipv4|ipv6, e.g. ipv6 = 该站点走 IPv6 出口)");
+    println!("  rules add <matcher> <act> [family] node:<name|auto>");
+    println!("                           add a rule with a node selector (node:<节点名> 固定节点，");
+    println!("                           node:auto 自动挑「对该服务可用且最快」的节点)");
     println!("  rules del <index>          delete a rule by 1-based index");
     println!("  rules default <act>        set the default action");
     println!("  rules clear                remove all rules");
@@ -121,6 +128,8 @@ fn print_help() {
     println!("  history latency [--node NAME] [--since-ms N] [--limit N] [--json]");
     println!("  history clear              clear persisted history in daemon database");
     println!("  probe                      ask daemon to probe all nodes now");
+    println!("  region [show] [--json]     show the last AI availability (region) results");
+    println!("  region probe               probe every node for Gemini / Antigravity / ChatGPT / Claude / Grok");
     println!("  pool [show]                show the node pool (relay) settings");
     println!("  pool status                query the daemon for the relay state");
     println!("  pool enable --ack          enable the relay (--ack accepts the risks)");
@@ -279,13 +288,40 @@ fn cmd_rules(config_path: &Path, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("add") => {
-            let matcher = args
-                .get(1)
-                .ok_or_else(|| Error::config("usage: BOOMRouter-cli rules add <matcher> <action>"))?;
-            let action = args
-                .get(2)
-                .ok_or_else(|| Error::config("usage: BOOMRouter-cli rules add <matcher> <action>"))?;
-            let rule = Rule::parse(&format!("{matcher} {action}"))?;
+            let matcher = args.get(1).ok_or_else(|| {
+                Error::config(
+                    "usage: BOOMRouter-cli rules add <matcher> <action> [address_form] [node:<name|auto>]",
+                )
+            })?;
+            let action = args.get(2).ok_or_else(|| {
+                Error::config(
+                    "usage: BOOMRouter-cli rules add <matcher> <action> [address_form] [node:<name|auto>]",
+                )
+            })?;
+            // 第三段可选：出站地址族（auto / ipv4 / ipv6），
+            // 用来规定「这个站点走 IPv4 出口」还是「转成 IPv6 出口」。
+            // 第四段可选：节点选择器（node:<节点名> 固定节点 / node:auto 自动挑可用最快节点），
+            // 必须放在最后 —— 节点名里可能带空格，`node:` 之后的全部参数都算节点名。
+            let mut text = format!("{matcher} {action}");
+            let mut rest: Vec<&str> = args.iter().skip(3).map(String::as_str).collect();
+            if !rest.is_empty() && !rest[0].to_ascii_lowercase().starts_with("node:") {
+                let form = AddressForm::parse(rest.remove(0))?;
+                if form != AddressForm::Auto {
+                    text.push(' ');
+                    text.push_str(form.as_str());
+                }
+            }
+            if !rest.is_empty() {
+                let joined = rest.join(" ");
+                if !joined.trim().to_ascii_lowercase().starts_with("node:") {
+                    return Err(Error::config(format!(
+                        "unexpected rule arguments {joined:?} (expected node:<name|auto>)"
+                    )));
+                }
+                text.push(' ');
+                text.push_str(joined.trim());
+            }
+            let rule = Rule::parse(&text)?;
             let mut config = Config::load_or_default(config_path)?;
             config.rules.push(rule.clone());
             config.save(config_path)?;
@@ -524,11 +560,32 @@ fn api_url(config: &Config, path: &str, query: &str, wants_json: bool) -> String
 
 /// 调用控制接口，返回响应正文；非 200 状态转为错误。
 fn api_call(config: &Config, method: &str, path: &str, query: &str, wants_json: bool) -> Result<String> {
+    api_call_with_timeout(
+        config,
+        method,
+        path,
+        query,
+        wants_json,
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    )
+}
+
+/// 同上，但显式指定 GET / POST 的超时（长耗时操作如地区评估要用）。
+fn api_call_with_timeout(
+    config: &Config,
+    method: &str,
+    path: &str,
+    query: &str,
+    wants_json: bool,
+    get_timeout: Duration,
+    post_timeout: Duration,
+) -> Result<String> {
     let url = api_url(config, path, query, wants_json);
     let response = block_on(async {
         match method {
-            "GET" => http_client::get(&url, Duration::from_secs(30)).await,
-            "POST" => http_client::post(&url, Duration::from_secs(60)).await,
+            "GET" => http_client::get(&url, get_timeout).await,
+            "POST" => http_client::post(&url, post_timeout).await,
             other => Err(Error::internal(format!("unsupported api method {other}"))),
         }
     })??;
@@ -579,6 +636,41 @@ fn cmd_post_text(config_path: &Path, path: &str, label: &str) -> Result<()> {
     print_api_text(&text);
     let _ = label;
     Ok(())
+}
+
+/// AI 可用性（地区）评估：`region [show]` 看上次结果，`region probe` 跑一轮。
+///
+/// 与 Web 面板 / 手机端同一套端点：`GET /probe/region` 取结果，
+/// `POST /probe/region` 逐节点模拟连接做真实 HTTPS 判定（147 个节点可能几分钟）。
+fn cmd_region(config_path: &Path, args: &[String]) -> Result<()> {
+    let config = Config::load_or_default(config_path)?;
+    match args.first().map(String::as_str) {
+        None | Some("show") => {
+            let wants_json = args.iter().any(|arg| arg == "--json");
+            let text = api_call(&config, "GET", "/probe/region", "", wants_json)?;
+            print_api_text(&text);
+            Ok(())
+        }
+        Some("probe") => {
+            // 长耗时：内核用 16 路并发逐节点做真实 HTTPS 请求，给 6 分钟上限。
+            let summary = api_call_with_timeout(
+                &config,
+                "POST",
+                "/probe/region",
+                "",
+                false,
+                Duration::from_secs(30),
+                Duration::from_secs(360),
+            )?;
+            print_api_text(&summary);
+            let text = api_call(&config, "GET", "/probe/region", "", false)?;
+            print_api_text(&text);
+            Ok(())
+        }
+        Some(other) => Err(Error::config(format!(
+            "unknown region subcommand {other:?} (expected show|probe)"
+        ))),
+    }
 }
 
 /// 系统代理开关。

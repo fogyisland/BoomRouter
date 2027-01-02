@@ -163,6 +163,8 @@ async fn run_inner(
     let _traffic_task =
         tasks::spawn_supervised("traffic sampler", state.clone(), tasks::sample_traffic);
     let _probe_task = tasks::spawn_supervised("probe loop", state.clone(), tasks::probe_loop);
+    let _region_task =
+        tasks::spawn_supervised("region probe loop", state.clone(), tasks::region_probe_loop);
     let _sub_task = tasks::spawn_supervised(
         "subscription loop",
         state.clone(),
@@ -360,6 +362,28 @@ async fn start_tun(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> 
     }
     let adapter = runtime.config.tun_adapter.clone();
     let ipv6 = runtime.config.ipv6;
+    // 规则强制 IPv6 但 TUN 只有 IPv4：该域名的 IPv6 流量会走物理网卡出去，
+    // 整个绕开隧道 —— 启动时就说清楚，别等排障时才发现。
+    if !ipv6 {
+        let forced = runtime
+            .config
+            .rules
+            .iter()
+            .filter(|rule| rule.address_form == br_core::router::AddressForm::IPv6)
+            .map(|rule| rule.to_string())
+            .collect::<Vec<_>>();
+        if !forced.is_empty() {
+            br_core::warn!(
+                "tun is ipv4-only but {} rule(s) force ipv6 ({}): ipv6 traffic will bypass the tunnel",
+                forced.len(),
+                forced.join(", ")
+            );
+        }
+        br_core::info!(
+            "tun is ipv4-only: proxied domains are answered with A records only, \
+             so client ipv6 traffic cannot bypass the tunnel"
+        );
+    }
     drop(runtime);
 
     let device = match tun::device::open_tun(&adapter) {

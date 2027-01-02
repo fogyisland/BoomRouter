@@ -390,7 +390,7 @@ class MainActivity : Activity() {
         fun lastError(): String = BoomingVpnService.lastError
 
         @JavascriptInterface
-        fun version(): String = "1.1.5"
+        fun version(): String = "1.1.7"
 
         @JavascriptInterface
         fun startVpn(): String {

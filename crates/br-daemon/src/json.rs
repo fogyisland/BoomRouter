@@ -34,6 +34,14 @@ pub fn opt_string(value: Option<&str>) -> String {
     }
 }
 
+/// 可选整数：`Some` 输出 JSON 数字，`None` 输出 `null`。
+pub fn opt_number(value: Option<i64>) -> String {
+    match value {
+        Some(number) => number.to_string(),
+        None => "null".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,5 +60,7 @@ mod tests {
         assert_eq!(string("hi"), "\"hi\"");
         assert_eq!(opt_string(Some("x")), "\"x\"");
         assert_eq!(opt_string(None), "null");
+        assert_eq!(opt_number(Some(42)), "42");
+        assert_eq!(opt_number(None), "null");
     }
 }

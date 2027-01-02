@@ -24,6 +24,10 @@ type JniEnv = *const *const *const c_void;
 const JNI_NEW_STRING_UTF: usize = 167;
 const JNI_GET_STRING_UTF_CHARS: usize = 169;
 const JNI_RELEASE_STRING_UTF_CHARS: usize = 170;
+/// `NewByteArray`：创建 `byte[]`。
+const JNI_NEW_BYTE_ARRAY: usize = 176;
+/// `SetByteArrayRegion`：把内存里的字节写进 `byte[]`。
+const JNI_SET_BYTE_ARRAY_REGION: usize = 208;
 
 /// 一次运行中的守护进程。
 struct Running {
@@ -427,6 +431,44 @@ pub unsafe extern "system" fn Java_com_boomingrouter_app_BoomingCore_nativeLastE
 ) -> *mut c_void {
     let message = lock_state().last_error.clone();
     unsafe { jni_new_string(env, &message) }
+}
+
+/// `nativeDonateQr()`：返回微信赞赏收款码的 PNG 字节（`byte[]`）。
+///
+/// 收款码只以**密文**形式内嵌在动态库里，这里在进程内解密后交给 Kotlin 渲染：
+/// * 不依赖守护进程的控制端口，也就不受端口 / 令牌配置影响；
+/// * 安装包里没有任何明文图片，运行时也不落盘；
+/// * 解密失败（资源被篡改）时返回 `null`，界面显示占位提示而不是错误图片。
+///
+/// # Safety
+///
+/// `env` 必须是当前 JVM 线程有效的 `JNIEnv*`（本函数会解引用它）。
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_boomingrouter_app_BoomingCore_nativeDonateQr(
+    env: JniEnv,
+    _class: *mut c_void,
+) -> *mut c_void {
+    let Ok(png) = br_core::donate::qr_png() else {
+        eprintln!("br-android: failed to decrypt the donate qr image");
+        return std::ptr::null_mut();
+    };
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let table = *env;
+    if table.is_null() {
+        return std::ptr::null_mut();
+    }
+    let new_byte_array: extern "system" fn(JniEnv, i32) -> *mut c_void =
+        std::mem::transmute(*table.add(JNI_NEW_BYTE_ARRAY));
+    let set_region: extern "system" fn(JniEnv, *mut c_void, i32, i32, *const u8) =
+        std::mem::transmute(*table.add(JNI_SET_BYTE_ARRAY_REGION));
+    let array = new_byte_array(env, png.len() as i32);
+    if array.is_null() {
+        return std::ptr::null_mut();
+    }
+    set_region(env, array, 0, png.len() as i32, png.as_ptr());
+    array
 }
 
 /// `nativeSetWifiConnected(connected)`：把系统判定的 WiFi 状态注入内核。

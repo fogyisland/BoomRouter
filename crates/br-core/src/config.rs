@@ -15,6 +15,7 @@
 //! rule domain:cn direct
 //! ```
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::net::IpAddr;
@@ -24,7 +25,7 @@ use base64::Engine;
 
 use crate::error::{Error, Result};
 
-use crate::router::{Action, Rule};
+use crate::router::{Action, AddressForm, Rule};
 
 // 节点模型与 URI 工具已拆分到 `node` 模块，这里保留兼容导出。
 pub use crate::node::uri::{parse_host_port, percent_decode, percent_encode, preview};
@@ -375,6 +376,15 @@ pub struct Config {
     pub db_path: Option<String>,
     /// 历史数据保留天数（0 表示不自动清理）
     pub history_days: u32,
+    /// 日志保留时长（分钟，0 表示不自动清理）。
+    ///
+    /// 与 `history_days` 分开：日志是秒级产生的明细，保留期必须按分钟计，
+    /// 否则落库日志会在几分钟内把设备存储写满。
+    pub log_retention_minutes: u32,
+    /// 数据库体积上限（MB，0 表示不限制）。
+    ///
+    /// 超出上限时按「占用最大的表先删最旧记录」回收空间，保证文件不再继续增长。
+    pub max_db_mb: u32,
     /// 节点选择策略
     pub strategy: Strategy,
     /// 自动测速目标 `host:port`
@@ -408,6 +418,37 @@ pub struct Config {
     pub geoip_file: Option<String>,
     /// 是否启用 IPv6 双栈（TUN 网卡 IPv6 地址与 ::/0 路由；默认关闭）
     pub ipv6: bool,
+    /// 出站地址族：交给远端节点的目标地址用哪个族（**只影响出站，不影响客户端侧**）。
+    ///
+    /// 与客户端侧的地址族**解耦**：客户端照样用 IPv4 连接（DNS 照样只答 A），
+    /// 守护进程把目标换成该域名的 IPv6 地址交给节点，于是流量从节点的 IPv6 出口出去。
+    /// 出口 IP 的归属地随之改变 —— 同一个节点 IPv4 出口在坏区、IPv6 出口在支持区时，
+    /// 这一项就是把「流从 IPv4 转成 IPv6 出去」的开关。
+    ///
+    /// `auto`（默认）保留客户端选定的地址族；`ipv4` / `ipv6` 强制出站族。
+    pub egress_family: AddressForm,
+    /// **按节点覆盖**的出站地址族（节点名 → `ipv4` / `ipv6`）。
+    ///
+    /// 粒度比全局 `egress_family` 更细：只有列出的节点换族，其余节点照旧
+    /// （跟随全局设置）。典型用法是「只有个别节点的 IPv6 出口落在支持区」，
+    /// 就只给这几个节点写 `node_egress ipv6 <节点名>`，其余节点保持默认不转换。
+    ///
+    /// 表里没有的节点 = 不覆盖（跟随全局）；写 `auto` 等同于删除该覆盖。
+    pub node_egress: BTreeMap<String, AddressForm>,
+    /// 是否启用内置的默认 AI 规则（**默认关闭**，`ai_rules on` 开启）。
+    ///
+    /// 内置规则覆盖当前这些 AI 服务的域名（Gemini / Antigravity / ChatGPT /
+    /// Claude / Grok），命中后走 `proxy node:auto` —— 自动挑选对该服务可用且
+    /// 延迟最低的节点。这组规则**默认只作为默认规则库存在**（规则页可见），
+    /// 不参与路由；打开后才生效，且排在用户规则之后（用户同名规则优先）。
+    pub ai_rules: bool,
+    /// 内置 AI 默认规则的**当前内容**（可在规则页逐条修改 / 删除）。
+    ///
+    /// 默认是 [`crate::router::default_ai_rules`] 的 14 条 `proxy node:auto` 规则；
+    /// 用户在规则页改过之后以这里为准（`to_text()` 写成 `ai_rule` 行落盘）。
+    /// 配置文件里**没有** `ai_rules` / `ai_rule` 指令（旧版配置）时，按默认列表补齐；
+    /// 有 `ai_rules` 但没有 `ai_rule` 行 = 用户把默认规则全删了（空列表，不再补）。
+    pub ai_rule_entries: Vec<Rule>,
     /// 是否允许作为跳板节点注册到云端节点池（默认关闭）
     pub pool_enabled: bool,
     /// 节点池 API 根地址（如 `https://pool.example.com`）
@@ -440,6 +481,8 @@ impl Default for Config {
             db_enabled: true,
             db_path: None,
             history_days: 7,
+            log_retention_minutes: 10,
+            max_db_mb: 0,
             strategy: Strategy::Manual,
             probe_target: "www.gstatic.com:80".to_string(),
             probe_interval: 60,
@@ -453,6 +496,10 @@ impl Default for Config {
             dns_proxy: DnsProxy::Auto,
             geoip_file: None,
             ipv6: false,
+            egress_family: AddressForm::Auto,
+            node_egress: BTreeMap::new(),
+            ai_rules: false,
+            ai_rule_entries: crate::router::default_ai_rules(),
             pool_enabled: false,
             pool_url: None,
             pool_token: None,
@@ -488,19 +535,27 @@ fn validate_bind_address(value: &str, field: &str) -> Result<()> {
 }
 
 impl Config {
-    /// 生效规则 = 例外条目（永远直连，优先级最高）+ 用户规则。
+    /// 生效规则 = 例外条目（永远直连，优先级最高）+ 用户规则 + 内置默认 AI 规则。
     ///
     /// 例外名单（`bypass`）此前只在 PAC / GEO 脚本与全局模式的 Windows
     /// `ProxyOverride` 里生效，**内核路由路径（SOCKS5 / HTTP 入站 / TUN）完全无视它**——
     /// 用户配了例外却照样走代理。这里把例外折算成「直连」规则并放到最前面，
     /// 与 PAC 脚本「例外条目最先输出」的优先级保持一致。
     ///
+    /// 内置默认 AI 规则（[`crate::router::default_ai_rules`]）**默认不启用**
+    /// （配置项 `ai_rules` 默认关闭）：它们只是规则页里的一组默认规则库；
+    /// 写 `ai_rules on` 打开后才参与路由，且排在用户规则**之后** ——
+    /// 用户自己写的同名规则优先。
+    ///
     /// 代理模式会改变参与分流的规则：
     /// - `direct` / `global`：不分流（全部直连 / 全部走代理）；
-    /// - `geo`：只保留例外 + `geoip:cn` 直连（其余走代理）；
+    /// - `geo`：只保留例外 + `geosite:cn` / `geoip:cn` 直连（其余走代理）；
     /// - `rules`：例外 + 用户规则。
+    ///
+    /// 只要不是直连 / 全局模式，且 `ai_rules` 开启，最后会追加内置默认 AI 规则：
+    /// 这些域名命中后走 `proxy node:auto`，自动挑选对该服务可用且最快的节点。
     pub fn effective_rules(&self) -> Vec<Rule> {
-        match self.mode {
+        let mut rules = match self.mode {
             ProxyMode::Direct | ProxyMode::Global => Vec::new(),
             ProxyMode::Geo => {
                 let mut rules = self.bypass_rules();
@@ -519,7 +574,13 @@ impl Config {
                 rules.extend(self.rules.iter().cloned());
                 rules
             }
+        };
+        // 内置默认 AI 规则放在最后：优先级低于用户规则。
+        // 直连 / 全局模式不加 —— 这两种模式本来就不做分流。
+        if self.ai_rules && !matches!(self.mode, ProxyMode::Direct | ProxyMode::Global) {
+            rules.extend(self.ai_rule_entries.iter().cloned());
         }
+        rules
     }
 
     /// 例外条目折算成的「永远直连」规则。
@@ -551,12 +612,26 @@ impl Config {
         }
     }
 
-    /// 参与分流的用户规则（不含例外条目；非「规则分流」模式不参与）。
+    /// 参与分流的用户规则（不含例外条目与内置 AI 规则；非「规则分流」模式不参与）。
     pub fn mode_rules(&self) -> Vec<Rule> {
         match self.mode {
             ProxyMode::Rules => self.rules.clone(),
             _ => Vec::new(),
         }
+    }
+
+    /// 内置默认 AI 规则（**默认规则库**，与是否启用无关）。
+    ///
+    /// 规则页要能看到这些默认规则（即使 `ai_rules` 关闭、它们不参与路由），
+    /// 所以这里始终返回当前的内置规则列表（默认 63 条，可在规则页逐条改/删）；
+    /// 是否参与路由看 `ai_rules`。
+    pub fn builtin_ai_rules(&self) -> Vec<Rule> {
+        self.ai_rule_entries.clone()
+    }
+
+    /// 内置默认 AI 规则当前是否真的参与路由（`ai_rules` 开启且不是直连/全局模式）。
+    pub fn builtin_ai_rules_active(&self) -> bool {
+        self.ai_rules && !matches!(self.mode, ProxyMode::Direct | ProxyMode::Global)
     }
 
 
@@ -585,6 +660,9 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self> {
         let mut config = Config::default();
+        // 是否已经见到过内置 AI 规则相关指令（`ai_rules` / `ai_rule`）。
+        // 见到了就以文件内容为准（默认列表不再补齐）；没见到则保留默认的 14 条。
+        let mut ai_rules_defined = false;
         // 兼容带 UTF-8 BOM 的配置文件（部分 Windows 编辑器会写入 BOM）。
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for (index, raw_line) in text.lines().enumerate() {
@@ -653,6 +731,34 @@ impl Config {
                         )));
                     }
                     config.history_days = days;
+                }
+                "log_retention_minutes" => {
+                    let minutes: u32 = value.parse().map_err(|_| {
+                        Error::config(format!(
+                            "line {line_number}: invalid log_retention_minutes {value:?} \
+                             (expected 0-10080)"
+                        ))
+                    })?;
+                    if minutes > 10_080 {
+                        return Err(Error::config(format!(
+                            "line {line_number}: log_retention_minutes {minutes} is too large \
+                             (max 10080, i.e. 7 days)"
+                        )));
+                    }
+                    config.log_retention_minutes = minutes;
+                }
+                "max_db_mb" => {
+                    let megabytes: u32 = value.parse().map_err(|_| {
+                        Error::config(format!(
+                            "line {line_number}: invalid max_db_mb {value:?} (expected 0-4096)"
+                        ))
+                    })?;
+                    if megabytes > 4096 {
+                        return Err(Error::config(format!(
+                            "line {line_number}: max_db_mb {megabytes} is too large (max 4096)"
+                        )));
+                    }
+                    config.max_db_mb = megabytes;
                 }
                 "strategy" => config.strategy = Strategy::parse(value).map_err(wrap)?,
                 "probe_target" => {
@@ -739,6 +845,54 @@ impl Config {
                             )))
                         }
                     };
+                }
+                "egress_family" => {
+                    // 出站地址族：auto / ipv4 / ipv6（只影响交给节点的目标地址）。
+                    config.egress_family =
+                        AddressForm::parse(value).map_err(wrap)?;
+                }
+                "node_egress" => {
+                    // 按节点覆盖出站地址族：`node_egress <auto|ipv4|ipv6> <节点名>`。
+                    // 族写在前、节点名写在后 —— 节点名里可能带空格，这样才不会被截断。
+                    let (family, name) = value.split_once(char::is_whitespace).ok_or_else(|| {
+                        wrap(Error::config(
+                            "node_egress needs '<auto|ipv4|ipv6> <node name>'".to_string(),
+                        ))
+                    })?;
+                    let family = AddressForm::parse(family.trim()).map_err(wrap)?;
+                    let name = name.trim();
+                    if name.is_empty() {
+                        return Err(wrap(Error::config(
+                            "node_egress node name must not be empty".to_string(),
+                        )));
+                    }
+                    if family == AddressForm::Auto {
+                        // auto = 取消覆盖，跟随全局 egress_family。
+                        config.node_egress.remove(name);
+                    } else {
+                        config.node_egress.insert(name.to_string(), family);
+                    }
+                }
+                "ai_rules" => {
+                    // 内置默认 AI 规则开关（默认关闭，写 `ai_rules on` 开启）。
+                    // 只改开关，不动规则列表：没有 `ai_rule` 行的配置沿用默认 63 条。
+                    config.ai_rules = matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "on" | "true" | "1" | "yes"
+                    );
+                }
+                "ai_rule" => {
+                    // 内置默认 AI 规则的一条（规则页可逐条改 / 删）：
+                    // `ai_rule <matcher> <action> [address_form] [node:<name|auto>]`。
+                    // 第一条 `ai_rule` 行出现时清掉默认列表（以文件内容为准）；
+                    // 特殊值 `ai_rule off` 表示「内置规则列表为空」（全部删掉了）。
+                    if !ai_rules_defined {
+                        config.ai_rule_entries.clear();
+                        ai_rules_defined = true;
+                    }
+                    if !value.eq_ignore_ascii_case("off") {
+                        config.ai_rule_entries.push(Rule::parse(value).map_err(wrap)?);
+                    }
                 }
                 "manual_node" => {
                     // 手动节点：既进生效列表，也单独留一份 URI（订阅刷新时补回来）。
@@ -939,6 +1093,15 @@ impl Config {
         if self.history_days != 7 {
             out.push_str(&format!("history_days {}\n", self.history_days));
         }
+        if self.log_retention_minutes != 10 {
+            out.push_str(&format!(
+                "log_retention_minutes {}\n",
+                self.log_retention_minutes
+            ));
+        }
+        if self.max_db_mb != 0 {
+            out.push_str(&format!("max_db_mb {}\n", self.max_db_mb));
+        }
         if self.strategy != Strategy::Manual {
             out.push_str(&format!("strategy {}\n", self.strategy.as_str()));
         }
@@ -966,6 +1129,26 @@ impl Config {
         }
         if self.ipv6 {
             out.push_str("ipv6 on\n");
+        }
+        if self.egress_family != AddressForm::Auto {
+            out.push_str(&format!("egress_family {}\n", self.egress_family.as_str()));
+        }
+        // 按节点覆盖的出站地址族：族在前、节点名在后（与解析格式一致）。
+        for (name, family) in &self.node_egress {
+            out.push_str(&format!("node_egress {} {}\n", family.as_str(), name));
+        }
+        // 内置 AI 规则：开关 + 当前规则列表（规则页可逐条改 / 删）。
+        // - 开关只在开启时写 `ai_rules on`（默认关闭）；
+        // - 列表非空时逐条写 `ai_rule`；列表为空（用户把内置规则全删了）写 `ai_rule off`。
+        if self.ai_rules {
+            out.push_str("ai_rules on\n");
+        }
+        if self.ai_rule_entries.is_empty() {
+            out.push_str("ai_rule off\n");
+        } else {
+            for rule in &self.ai_rule_entries {
+                out.push_str(&format!("ai_rule {rule}\n"));
+            }
         }
         for server in &self.dns_servers {
             out.push_str(&format!("dns {server}\n"));
@@ -1077,6 +1260,34 @@ impl Config {
             .and_then(|name| self.find_node(name))
     }
 
+    /// 取某节点的出站地址族**覆盖值**。
+    ///
+    /// 没有覆盖时返回 [`AddressForm::Auto`]，表示「跟随全局 `egress_family`」。
+    pub fn node_egress_family(&self, node_name: &str) -> AddressForm {
+        self.node_egress
+            .get(node_name)
+            .copied()
+            .unwrap_or(AddressForm::Auto)
+    }
+
+    /// 某节点**实际生效**的出站地址族：覆盖值优先，没有覆盖时用全局设置。
+    pub fn effective_egress_family(&self, node_name: &str) -> AddressForm {
+        match self.node_egress_family(node_name) {
+            AddressForm::Auto => self.egress_family,
+            form => form,
+        }
+    }
+
+    /// 丢掉已经不存在节点的覆盖项（订阅刷新后调用）。
+    ///
+    /// 节点名是覆盖项的键，节点被删掉后覆盖项留着只会变成永远不生效的垃圾，
+    /// 还会被写回配置文件。
+    pub fn prune_node_egress(&mut self) {
+        let names: Vec<String> = self.nodes.iter().map(|node| node.name.clone()).collect();
+        self.node_egress
+            .retain(|name, _| names.iter().any(|item| item == name));
+    }
+
     /// 用订阅内容替换节点列表：保留同名节点的选中状态。
     pub fn replace_nodes_from_subscription(&mut self, body: &str) -> Result<usize> {
         self.replace_nodes_from_subscription_detailed(body)
@@ -1099,6 +1310,8 @@ impl Config {
         // 订阅刷新只替换订阅来的节点，**手动节点保留**。
         self.nodes = parsed.nodes;
         self.append_manual_nodes();
+        // 节点被换掉后，指向已消失节点的出站族覆盖项不再有意义。
+        self.prune_node_egress();
         Ok((count, parsed.skipped))
     }
 
@@ -2082,6 +2295,135 @@ mod tests {
     /// 全字段往返：任何一个字段在 to_text() 里漏写，这个测试就会红。
     /// 例外名单（bypass）必须在内核路由里生效，且优先级高于同名用户规则。
     #[test]
+    fn ai_rules_directive_toggles_builtin_rules() {
+        // 默认关闭：默认规则库始终可见（规则页要展示），但默认不参与路由。
+        let config = Config::default();
+        assert!(!config.ai_rules);
+        assert!(!config.builtin_ai_rules().is_empty());
+        assert!(!config.builtin_ai_rules_active());
+        assert!(config
+            .effective_rules()
+            .iter()
+            .all(|rule| rule.node.is_none()));
+        // 默认关闭时不写 `ai_rules on`（但内置规则列表会以 `ai_rule` 行落盘）。
+        assert!(!Config::default().to_text().contains("ai_rules on"));
+        assert!(Config::default().to_text().contains("ai_rule "));
+
+        // `ai_rules on` 开启：配置文件往返后仍开启，生效规则里带上内置规则。
+        let parsed = Config::parse("ai_rules on\n").unwrap();
+        assert!(parsed.ai_rules);
+        assert!(parsed.builtin_ai_rules_active());
+        let rules = parsed.effective_rules();
+        let builtin = crate::router::default_ai_rules();
+        assert!(rules.len() >= builtin.len());
+        assert_eq!(&rules[rules.len() - builtin.len()..], &builtin[..]);
+        assert!(parsed.to_text().contains("ai_rules on"));
+
+        // 显式 off 也能解析（并与默认一致）。
+        let off = Config::parse("ai_rules off\n").unwrap();
+        assert!(!off.ai_rules);
+        assert!(off
+            .effective_rules()
+            .iter()
+            .all(|rule| rule.node.is_none()));
+
+        // 直连 / 全局模式不追加内置规则（这两种模式本来就不做分流）。
+        let direct = Config {
+            ai_rules: true,
+            mode: ProxyMode::Direct,
+            ..Config::default()
+        };
+        assert!(direct.effective_rules().is_empty());
+        let global = Config {
+            ai_rules: true,
+            mode: ProxyMode::Global,
+            ..Config::default()
+        };
+        assert!(global.effective_rules().is_empty());
+    }
+
+    /// 内置 AI 规则可逐条改 / 删：`ai_rule` 行是唯一来源，全删后写 `ai_rule off`。
+    #[test]
+    fn ai_rule_entries_round_trip_and_can_be_emptied() {
+        // 默认 63 条 → 改一条 + 删一条 → 落盘再解析应一致。
+        let mut config = Config {
+            ai_rules: true,
+            ..Config::default()
+        };
+        config.ai_rule_entries.retain(|rule| {
+            rule.matcher != crate::router::Matcher::DomainSuffix("claude.ai".to_string())
+        });
+        config.ai_rule_entries.push(
+            Rule::parse("domain:claude.ai proxy node:我的节点").unwrap(),
+        );
+        let text = config.to_text();
+        let parsed = Config::parse(&text).unwrap();
+        assert_eq!(parsed.ai_rule_entries, config.ai_rule_entries);
+        assert!(parsed.ai_rules);
+        // 生效规则里用的是改后的那条（不再是默认的 node:auto）。
+        assert!(parsed.effective_rules().iter().any(|rule| {
+            rule.matcher == crate::router::Matcher::DomainSuffix("claude.ai".to_string())
+                && rule.node == Some(crate::router::NodeSelector::Fixed("我的节点".to_string()))
+        }));
+
+        // 全部删掉：写 `ai_rule off`，解析回来是空列表（不再补默认 63 条）。
+        let mut empty = Config::default();
+        empty.ai_rule_entries.clear();
+        let text = empty.to_text();
+        assert!(text.contains("ai_rule off"));
+        let parsed = Config::parse(&text).unwrap();
+        assert!(parsed.ai_rule_entries.is_empty());
+        assert!(parsed.builtin_ai_rules().is_empty());
+        // 空列表 + ai_rules on：生效规则里没有任何内置规则（用户规则除外）。
+        let mut enabled = Config {
+            ai_rules: true,
+            ..Config::default()
+        };
+        enabled.ai_rule_entries.clear();
+        assert!(enabled
+            .effective_rules()
+            .iter()
+            .all(|rule| rule.node.is_none()));
+
+        // 旧配置（既没有 ai_rules 也没有 ai_rule）：按默认 63 条补齐。
+        let legacy = Config::parse("listen 127.0.0.1:10808\n").unwrap();
+        assert_eq!(legacy.ai_rule_entries.len(), crate::router::default_ai_rules().len());
+    }
+
+    /// 用户规则优先于内置 AI 规则：同名域名用户写的规则先命中。
+    #[test]
+    fn user_rules_override_the_builtin_ai_rules() {
+        let config = Config {
+            mode: ProxyMode::Rules,
+            ai_rules: true,
+            rules: vec![Rule::parse("domain:claude.ai proxy node:我的节点").unwrap()],
+            ..Config::default()
+        };
+        let router = crate::router::Router::new(
+            config.effective_rules(),
+            config.effective_default_action(),
+        );
+        let decision = router.route_decision(&crate::router::Target {
+            host: Some("claude.ai"),
+            ip: None,
+            port: 443,
+            process: None,
+        });
+        assert_eq!(
+            decision.node,
+            Some(crate::router::NodeSelector::Fixed("我的节点".to_string()))
+        );
+        // 没被用户规则覆盖的其它 AI 域名仍命中内置规则（node:auto）。
+        let decision = router.route_decision(&crate::router::Target {
+            host: Some("gemini.google.com"),
+            ip: None,
+            port: 443,
+            process: None,
+        });
+        assert_eq!(decision.node, Some(crate::router::NodeSelector::Auto));
+    }
+
+    #[test]
     fn bypass_entries_become_direct_rules_with_top_priority() {
         let config = Config {
             rules: vec![Rule::parse("domain:example.com proxy").unwrap()],
@@ -2090,7 +2432,7 @@ mod tests {
             ..Config::default()
         };
         let effective = config.effective_rules();
-        // 例外两条排在最前，用户规则在后。
+        // 例外两条排在最前，用户规则在后（内置 AI 规则默认关闭，不参与）。
         assert_eq!(effective.len(), 3);
         assert_eq!(effective[0].action, Action::Direct);
         assert_eq!(effective[1].action, Action::Direct);
@@ -2156,6 +2498,8 @@ mod tests {
             db_enabled: true,
             db_path: Some("custom.db".to_string()),
             history_days: 30,
+            log_retention_minutes: 25,
+            max_db_mb: 32,
             strategy: Strategy::Auto,
             probe_target: "example.com:443".to_string(),
             probe_interval: 120,
@@ -2169,6 +2513,10 @@ mod tests {
             dns_proxy: DnsProxy::On,
             geoip_file: Some("C:/geoip/china.txt".to_string()),
             ipv6: true,
+            egress_family: AddressForm::IPv6,
+            node_egress: BTreeMap::from([("n1".to_string(), AddressForm::IPv6)]),
+            ai_rules: true,
+            ai_rule_entries: vec![Rule::parse("domain:claude.ai proxy node:auto").unwrap()],
             pool_enabled: true,
             pool_url: Some("https://pool.example.com".to_string()),
             pool_token: Some("pool-token".to_string()),
@@ -2195,6 +2543,11 @@ mod tests {
         assert_eq!(parsed.db_enabled, config.db_enabled, "db_enabled");
         assert_eq!(parsed.db_path, config.db_path, "db_path");
         assert_eq!(parsed.history_days, config.history_days, "history_days");
+        assert_eq!(
+            parsed.log_retention_minutes, config.log_retention_minutes,
+            "log_retention_minutes"
+        );
+        assert_eq!(parsed.max_db_mb, config.max_db_mb, "max_db_mb");
         assert_eq!(parsed.strategy, config.strategy, "strategy");
         assert_eq!(parsed.probe_target, config.probe_target, "probe_target");
         assert_eq!(parsed.probe_interval, config.probe_interval, "probe_interval");
@@ -2208,11 +2561,71 @@ mod tests {
         assert_eq!(parsed.dns_proxy, config.dns_proxy, "dns_proxy");
         assert_eq!(parsed.geoip_file, config.geoip_file, "geoip_file");
         assert_eq!(parsed.ipv6, config.ipv6, "ipv6");
+        assert_eq!(parsed.egress_family, config.egress_family, "egress_family");
+        assert_eq!(parsed.node_egress, config.node_egress, "node_egress");
+        assert_eq!(parsed.ai_rules, config.ai_rules, "ai_rules");
+        assert_eq!(
+            parsed.ai_rule_entries, config.ai_rule_entries,
+            "ai_rule_entries"
+        );
         assert_eq!(parsed.pool_enabled, config.pool_enabled, "pool_enabled");
         assert_eq!(parsed.pool_url, config.pool_url, "pool_url");
         assert_eq!(parsed.pool_token, config.pool_token, "pool_token");
         assert_eq!(parsed.pool_name, config.pool_name, "pool_name");
         assert_eq!(parsed.pool_agent_id, config.pool_agent_id, "pool_agent_id");
+    }
+
+    /// 按节点的出站地址族覆盖：解析、往返、优先级。
+    #[test]
+    fn node_egress_overrides_are_parsed_and_round_trip() {
+        let text = "node_egress ipv6 香港 01\nnode_egress ipv4 hk-02\n";
+        let config = Config::parse(text).unwrap();
+        assert_eq!(config.node_egress.get("香港 01"), Some(&AddressForm::IPv6));
+        assert_eq!(config.node_egress.get("hk-02"), Some(&AddressForm::IPv4));
+        // 没有覆盖的节点跟随全局设置。
+        assert_eq!(config.node_egress_family("other"), AddressForm::Auto);
+        assert_eq!(
+            config.effective_egress_family("other"),
+            config.egress_family
+        );
+        // 覆盖优先于全局。
+        assert_eq!(
+            config.effective_egress_family("香港 01"),
+            AddressForm::IPv6
+        );
+        // 写回配置文件后仍能解析出来。
+        let reparsed = Config::parse(&config.to_text()).unwrap();
+        assert_eq!(reparsed.node_egress, config.node_egress);
+    }
+
+    /// `auto` 表示取消该节点的覆盖（跟随全局设置）。
+    #[test]
+    fn node_egress_auto_clears_the_override() {
+        let config = Config::parse("node_egress ipv6 hk-01\nnode_egress auto hk-01\n").unwrap();
+        assert!(config.node_egress.is_empty());
+    }
+
+    /// 缺节点名、族名非法都要报错（不静默忽略）。
+    #[test]
+    fn node_egress_rejects_bad_input() {
+        assert!(Config::parse("node_egress ipv6\n").is_err());
+        assert!(Config::parse("node_egress ipv6   \n").is_err());
+        assert!(Config::parse("node_egress nope hk-01\n").is_err());
+    }
+
+    /// 节点被删掉后，对应的覆盖项一并清掉（不写回配置文件）。
+    #[test]
+    fn prune_node_egress_drops_overrides_of_missing_nodes() {
+        let mut config = Config::parse(
+            "node vless://11111111-1111-1111-1111-111111111111@example.com:443?encryption=none&security=none#hk-01\n\
+             node_egress ipv6 hk-01\n\
+             node_egress ipv6 gone-01\n",
+        )
+        .unwrap();
+        assert_eq!(config.node_egress.len(), 2);
+        config.prune_node_egress();
+        assert_eq!(config.node_egress.len(), 1);
+        assert!(config.node_egress.contains_key("hk-01"));
     }
 
     /// `db off` 语义上就是「不要数据库」，此时自定义路径不再有意义（会一并丢弃）。
@@ -2365,7 +2778,7 @@ mod tests {
             ..Config::default()
         };
 
-        // 规则分流：例外 + 用户规则，默认动作照旧。
+        // 规则分流：例外 + 用户规则（内置 AI 规则默认关闭，不参与），默认动作照旧。
         config.mode = ProxyMode::Rules;
         let rules = config.effective_rules();
         assert_eq!(rules.len(), 2);
@@ -2392,12 +2805,12 @@ mod tests {
             rules[1].matcher,
             crate::router::Matcher::GeoSiteCn
         ));
-        // 最后一条是 geoip:cn，中间的规则全部直连。
+        // 第 3 条（下标 2）是 geoip:cn；前 3 条全部直连。
         assert!(matches!(
-            rules[rules.len() - 1].matcher,
+            rules[2].matcher,
             crate::router::Matcher::GeoCn
         ));
-        assert!(rules[1..rules.len() - 1]
+        assert!(rules[..3]
             .iter()
             .all(|rule| rule.action == Action::Direct));
         // 域名库生效：国内域名直连、国外域名走默认代理。
@@ -2929,5 +3342,24 @@ proxies:
         assert_eq!(percent_decode(&encoded).unwrap(), text);
         assert!(percent_decode("%zz").is_err());
         assert!(percent_decode("%2").is_err());
+    }
+
+    #[test]
+    fn log_retention_and_db_limit_directives_are_parsed() {
+        let config = Config::parse("log_retention_minutes 15\nmax_db_mb 32\n").expect("parse");
+        assert_eq!(config.log_retention_minutes, 15);
+        assert_eq!(config.max_db_mb, 32);
+        // 非法值必须报错，不能静默截断。
+        assert!(Config::parse("log_retention_minutes abc\n").is_err());
+        assert!(Config::parse("max_db_mb abc\n").is_err());
+        assert!(Config::parse("log_retention_minutes 100000\n").is_err());
+        assert!(Config::parse("max_db_mb 100000\n").is_err());
+    }
+
+    #[test]
+    fn default_config_keeps_logs_short_and_db_unlimited() {
+        let config = Config::default();
+        assert_eq!(config.log_retention_minutes, 10);
+        assert_eq!(config.max_db_mb, 0);
     }
 }

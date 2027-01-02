@@ -31,10 +31,14 @@ BE6500 原厂固件默认关闭 SSH，需要借助 Web 管理页的 `set_global_
 
    ```bash
    ssh -p 2222 \
-       -o HostKeyAlgorithms=+ssh-rsa \
+       -o HostKeyAlgorithms=ssh-rsa \
        -o PubkeyAcceptedAlgorithms=+ssh-rsa \
        root@192.168.31.1
    ```
+
+   > `HostKeyAlgorithms` 要写**精确列表** `ssh-rsa`，不能用 `+ssh-rsa`（追加到默认列表）：
+   > 这个 dropbear 在客户端同时 advertise `rsa-sha2-*` 时会在 KEX 阶段直接断开
+   > （`Connection closed by ... port 22`）。
 
 3. 原厂固件重启后 SSH 会关闭。教程里的做法是把拉起 dropbear 的命令写入
    `/etc/crontabs/root`（MiWiFi 上 `/etc/crontabs` 是持久绑定挂载）。本部署脚本
@@ -54,8 +58,8 @@ Linux/
 推荐用单包：
 
 ```bash
-# 在电脑上
-scp -P 2222 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa \
+# 在电脑上（OpenSSH 9+ 默认走 SFTP，小米固件的 dropbear 没有 SFTP，必须加 -O 用传统协议）
+scp -O -P 2222 -o HostKeyAlgorithms=ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa \
     Up/Linux/boomingrouter-be6500.tar.gz root@192.168.31.1:/tmp/
 
 # 在路由器上（ssh 登录后）
@@ -64,6 +68,9 @@ tar -xzf boomingrouter-be6500.tar.gz
 cd boomingrouter-be6500
 sh install.sh
 ```
+
+> 也可以一键发布（在仓库目录执行，密码交互输入）：
+> `.\scripts\deploy-router.ps1 -Model be6500`
 
 也可以不用压缩包，直接把 `Up/Linux` 整个目录传上去后执行 `sh be6500/install.sh`
 （脚本会自动在 `../armv7-unknown-linux-musleabihf` 找到二进制）。
@@ -163,6 +170,34 @@ sh /data/boomingrouter/ensure.sh
 | 日志出现 `tun disabled` / `failed to configure the tun interface` | 内核未启用 TUN 或缺少 CAP_NET_ADMIN；此时仅本地代理可用 |
 | 局域网设备连不上 10808 | 确认 `listen 0.0.0.0:10808`；部分固件防火墙会拦截 LAN→路由器入站，需在防火墙放行 |
 | 升级/恢复出厂后失效 | `/data` 会被清空，需要重新解锁 SSH 并重跑 `install.sh` |
+| `cp: write error: No space left on device`（升级时） | `/data` 只有 128MB，被旧数据库 / 旧日志吃满。先按下面「闪存腾空间」清一遍再重跑 `install.sh`。 |
+
+### 闪存腾空间
+
+`install.sh` 现在会在复制前先算可用空间（需要约「两个二进制 + 1MB」），不够就直接打印
+剩余 / 需要的 KB 与清理命令并退出，不会写坏旧版本。手动清理（都不影响节点配置）：
+
+```sh
+# 0) 先看谁在占
+df -h /data /data/usr
+du -sh /data/boomingrouter/* 2>/dev/null | sort -h | tail -10
+
+# 1) 历史数据库（最大头；下次启动自动重建空库）
+sh /data/boomingrouter/br stop
+rm -f /data/boomingrouter/BOOMRouter.db*
+sh /data/boomingrouter/br start
+
+# 2) 小米自己的历史 syslog（/data/usr 是独立卷；别删 messages 当前文件）
+rm -f /data/usr/log/messages.0 /data/usr/log/messages.1 /data/usr/log/messages.2
+
+# 3) 上次安装中断留下的半截文件与旧日志
+rm -f /data/boomingrouter/bin/*.new
+rm -f /data/boomingrouter/log/daemon.log.1
+rm -rf /tmp/boomingrouter-be6500 /tmp/boomingrouter-be6500.tar.gz
+```
+
+预防：配置里保持 `max_db_mb 16` + `log_retention_minutes 10`（`install.sh` 生成默认配置时已带上），
+采样表已改成只保留最近一轮；定期跑一次上面的 ① ②。
 
 ## 7. 卸载
 
